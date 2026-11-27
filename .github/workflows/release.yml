@@ -4,179 +4,266 @@ on:
   push:
     tags:
       - "studio-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Studio version to preview, for example studio-v1.14.0
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
-  REGISTRY: ghcr.io
-  RELEASE_TAG: ${{ github.ref_name }}
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+  IMAGE_PREFIX: ghcr.io/relayna/relayna-studio
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
       - name: Validate release metadata and notes
-        id: release
+        id: metadata
         run: |
           python3 scripts/validate-release-metadata.py "$RELEASE_TAG" \
             --notes-out release-notes.md --github-output "$GITHUB_OUTPUT"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.9"
 
-      - name: Sync Studio backend dependencies
-        run: make -C studio/backend sync
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: apps/studio/.nvmrc
+          cache: npm
+          cache-dependency-path: apps/studio/package-lock.json
 
-      - name: Run Studio backend tests
-        run: make -C studio/backend test
+      - name: Verify Studio backend
+        run: |
+          uv sync --project studio/backend --locked --extra dev
+          uv run --project studio/backend --locked --extra dev pytest tests -q
+          make -C studio/backend test
 
-      - name: Build and validate the standalone Studio backend wheel
+      - name: Verify Studio frontend
+        run: |
+          make -C apps/studio sync
+          make -C apps/studio coverage
+
+      - name: Build and validate the Studio backend wheel
         run: |
           uv build --wheel --out-dir studio-dist studio/backend
-          uvx twine@6.2.0 check studio-dist/*
+          uvx twine@6.2.0 check --strict studio-dist/*
+          (cd studio-dist && sha256sum *.whl) > SHA256SUMS
 
-      - name: Attest Studio backend wheel provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: studio-dist/*.whl
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Install Syft
-        uses: anchore/sbom-action/download-syft@v0
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Set up Cosign
-        uses: sigstore/cosign-installer@v3
-
-      - name: Extract Studio backend Docker metadata
-        id: studio-backend-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/relayna/relayna-studio-backend
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.release.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
-            type=raw,value=latest
-
-      - name: Build and push Studio backend Docker image
-        id: studio-backend-build
+      - name: Build Studio backend image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: studio/backend/Dockerfile
-          push: true
-          tags: ${{ steps.studio-backend-meta.outputs.tags }}
-          labels: ${{ steps.studio-backend-meta.outputs.labels }}
-          provenance: true
-          sbom: false
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: relayna-studio-backend:release
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.metadata.outputs.version }}
 
-      - name: Generate Studio backend image SBOM
-        run: |
-          syft "${{ env.REGISTRY }}/relayna/relayna-studio-backend@${{ steps.studio-backend-build.outputs.digest }}" \
-            --output "spdx-json=relayna-studio-backend-$RELEASE_TAG.spdx.json"
-
-      - name: Scan Studio backend image with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/relayna/relayna-studio-backend@${{ steps.studio-backend-build.outputs.digest }}
-          severity: HIGH,CRITICAL
-          exit-code: "1"
-          ignore-unfixed: true
-
-      - name: Sign Studio backend image
-        env:
-          COSIGN_YES: "true"
-        run: cosign sign "${{ env.REGISTRY }}/relayna/relayna-studio-backend@${{ steps.studio-backend-build.outputs.digest }}"
-
-      - name: Attest Studio backend image provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-name: ${{ env.REGISTRY }}/relayna/relayna-studio-backend
-          subject-digest: ${{ steps.studio-backend-build.outputs.digest }}
-          push-to-registry: true
-
-      - name: Extract Studio frontend Docker metadata
-        id: studio-frontend-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/relayna/relayna-studio-frontend
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.release.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
-            type=raw,value=latest
-
-      - name: Build and push Studio frontend Docker image
-        id: studio-frontend-build
+      - name: Build Studio frontend image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: apps/studio/Dockerfile
-          push: true
-          tags: ${{ steps.studio-frontend-meta.outputs.tags }}
-          labels: ${{ steps.studio-frontend-meta.outputs.labels }}
-          provenance: true
-          sbom: false
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: relayna-studio-frontend:release
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.metadata.outputs.version }}
 
-      - name: Generate Studio frontend image SBOM
+      - name: Smoke-test Studio images
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
-          syft "${{ env.REGISTRY }}/relayna/relayna-studio-frontend@${{ steps.studio-frontend-build.outputs.digest }}" \
-            --output "spdx-json=relayna-studio-frontend-$RELEASE_TAG.spdx.json"
+          docker run --rm -e VERSION --entrypoint python relayna-studio-backend:release -c \
+            'import importlib.metadata as metadata, os; from relayna_studio.factory import create_app; assert metadata.version("relayna-studio") == os.environ["VERSION"]'
+          docker run --rm -e STUDIO_BACKEND_UPSTREAM=127.0.0.1:8000 relayna-studio-frontend:release nginx -t
 
-      - name: Scan Studio frontend image with Trivy
+      - name: Scan Studio backend image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ${{ env.REGISTRY }}/relayna/relayna-studio-frontend@${{ steps.studio-frontend-build.outputs.digest }}
+          image-ref: relayna-studio-backend:release
           severity: HIGH,CRITICAL
           exit-code: "1"
           ignore-unfixed: true
 
-      - name: Sign Studio frontend image
-        env:
-          COSIGN_YES: "true"
-        run: cosign sign "${{ env.REGISTRY }}/relayna/relayna-studio-frontend@${{ steps.studio-frontend-build.outputs.digest }}"
-
-      - name: Attest Studio frontend image provenance
-        uses: actions/attest-build-provenance@v2
+      - name: Scan Studio frontend image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
-          subject-name: ${{ env.REGISTRY }}/relayna/relayna-studio-frontend
-          subject-digest: ${{ steps.studio-frontend-build.outputs.digest }}
-          push-to-registry: true
+          image-ref: relayna-studio-frontend:release
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate image SBOMs
+        run: |
+          syft docker:relayna-studio-backend:release --output "spdx-json=relayna-studio-backend-$RELEASE_TAG.spdx.json"
+          syft docker:relayna-studio-frontend:release --output "spdx-json=relayna-studio-frontend-$RELEASE_TAG.spdx.json"
 
       - name: Select release assets
         id: assets
         run: |
           {
             echo 'paths<<EOF'
-            echo "studio-dist/*.whl"
+            echo 'studio-dist/*.whl'
             echo "relayna-studio-backend-$RELEASE_TAG.spdx.json"
             echo "relayna-studio-frontend-$RELEASE_TAG.spdx.json"
+            echo SHA256SUMS
             echo EOF
           } >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-release-files
+          overwrite: true
+          path: |
+            ${{ steps.assets.outputs.paths }}
+            release-notes.md
+          if-no-files-found: error
+
+      - name: Save the verified images
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: docker image save -o studio-images.tar relayna-studio-backend:release relayna-studio-frontend:release
+
+      - name: Upload images for publication
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-release-images
+          overwrite: true
+          path: studio-images.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: prepare
+    runs-on: ubuntu-latest
+    concurrency: studio-release
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-release-files
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-release-images
+
+      - name: Verify the wheel and load the checked images
+        run: |
+          (cd studio-dist && sha256sum --check ../SHA256SUMS)
+          docker image load -i studio-images.tar
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage the verified images by digest
+        id: stage
+        run: |
+          for component in backend frontend; do
+            image="$IMAGE_PREFIX-$component"
+            candidate="$image:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            docker tag "relayna-studio-$component:release" "$candidate"
+            docker push "$candidate"
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$candidate")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s_digest=%s\n' "$component" "$digest" >> "$GITHUB_OUTPUT"
+          done
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Sign both Studio images by digest
+        env:
+          COSIGN_YES: "true"
+          BACKEND_DIGEST: ${{ steps.stage.outputs.backend_digest }}
+          FRONTEND_DIGEST: ${{ steps.stage.outputs.frontend_digest }}
+        run: |
+          cosign sign "$IMAGE_PREFIX-backend@$BACKEND_DIGEST"
+          cosign sign "$IMAGE_PREFIX-frontend@$FRONTEND_DIGEST"
+
+      - name: Attest Studio backend image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}-backend
+          subject-digest: ${{ steps.stage.outputs.backend_digest }}
+          push-to-registry: true
+
+      - name: Attest Studio frontend image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE_PREFIX }}-frontend
+          subject-digest: ${{ steps.stage.outputs.frontend_digest }}
+          push-to-registry: true
+
+      - name: Attest Studio backend wheel provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: studio-dist/*.whl
+
+      - name: Promote both checked images
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BACKEND_DIGEST: ${{ steps.stage.outputs.backend_digest }}
+          FRONTEND_DIGEST: ${{ steps.stage.outputs.frontend_digest }}
+        run: |
+          minor="${VERSION%.*}"
+          for component in backend frontend; do
+            image="$IMAGE_PREFIX-$component"
+            if [ "$component" = backend ]; then digest="$BACKEND_DIGEST"; else digest="$FRONTEND_DIGEST"; fi
+            docker buildx imagetools create --prefer-index=false \
+              -t "$image:$VERSION" -t "$image:$minor" -t "$image:latest" "$image@$digest"
+            published=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$VERSION")
+            test "$published" = "$digest"
+            printf '%s@%s\n' "$image" "$digest" >> studio-images.txt
+          done
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           body_path: release-notes.md
-          files: ${{ steps.assets.outputs.paths }}
+          files: |
+            studio-dist/*.whl
+            relayna-studio-*.spdx.json
+            studio-images.txt
+            SHA256SUMS
           fail_on_unmatched_files: true
           make_latest: true

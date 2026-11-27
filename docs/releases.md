@@ -1,17 +1,36 @@
-# Relayna Studio Releases
+# Relayna Studio releases
 
-The standalone repository publishes Studio releases from `studio-vX.Y.Z` tags.
-The backend wheel, two container images, and their SBOMs are published together.
-The backend and frontend share a Studio version. The SDK has its own release
-line and is pinned in `studio/backend/uv.lock`. The Studio wheel declares its
-minimum supported SDK version. When installing a Studio wheel directly, install
-a compatible SDK artifact from [Relayna SDK Releases](https://github.com/Relayna/relayna-sdk/releases)
-or the pinned SDK source alongside it.
+A pushed `studio-vX.Y.Z` tag publishes the paired Studio container images
+to GitHub Container Registry:
 
+- `ghcr.io/relayna/relayna-studio-backend:X.Y.Z`
+- `ghcr.io/relayna/relayna-studio-frontend:X.Y.Z`
 
-Before tagging, update the backend version, frontend version and npm lockfile,
-and add a `## Studio X.Y.Z - YYYY-MM-DD` changelog section. Check metadata with
-`python3 scripts/validate-release-metadata.py studio-vX.Y.Z`.
+The images target `linux/amd64`. The workflow builds, smoke-tests and scans
+both images, then signs and attests their digests before applying the
+version, major/minor and latest tags. [GitHub Releases](https://github.com/Relayna/relayna-studio/releases)
+includes the backend wheel, its checksum, both image SBOMs, and
+`studio-images.txt` with the two immutable image references.
+
+## Preview and publish
+
+Update the backend version, frontend version and npm lockfile together.
+Update the pinned SDK in `studio/backend/uv.lock` when adopting a new SDK
+revision. Add a `## Studio X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`.
+
+```sh
+gh workflow run release.yml -f release_tag=studio-v1.14.0
+```
+
+The preview builds and checks both images and uploads the release files.
+Push a matching tag on the reviewed revision to publish. After the first
+publish, set both packages to public in their package settings if you want
+anonymous pulls. GitHub initially creates container packages as private.
+[Configure GitHub Packages visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+
+Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
+or the pinned SDK source. The Studio wheel declares its SDK compatibility
+floor and the backend image installs the exact SDK lock.
 
 The original [combined release archive](https://github.com/sarattha/relayna/releases) contains existing
 artifacts. The following rollout notes describe those combined releases.

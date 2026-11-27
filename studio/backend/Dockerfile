@@ -12,7 +12,7 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY studio/backend/pyproject.toml studio/backend/uv.lock studio/backend/alembic.ini ./
+COPY studio/backend/pyproject.toml studio/backend/uv.lock studio/backend/alembic.ini studio/backend/README.md ./
 COPY studio/backend/src ./src
 RUN uv sync --locked --no-dev --no-editable
 

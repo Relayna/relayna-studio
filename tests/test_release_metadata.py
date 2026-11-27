@@ -64,6 +64,8 @@ def test_studio_release_checks_both_versions_and_the_sdk_floor(release_checkout:
 def test_studio_release_selects_only_its_artifacts(tmp_path: Path) -> None:
     workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text()
     assert 'tags:\n      - "studio-v*"' in workflow
+    assert "needs: prepare" in workflow
+    assert "github.event_name == 'push' && github.ref_type == 'tag'" in workflow
     assets_step = workflow.split("      - name: Select release assets\n", 1)[1].split("      - name:", 1)[0]
     script = assets_step.split("        run: |\n", 1)[1]
     output = tmp_path / "assets"
@@ -77,4 +79,5 @@ def test_studio_release_selects_only_its_artifacts(tmp_path: Path) -> None:
         "studio-dist/*.whl",
         f"relayna-studio-backend-{tag}.spdx.json",
         f"relayna-studio-frontend-{tag}.spdx.json",
+        "SHA256SUMS",
     ]

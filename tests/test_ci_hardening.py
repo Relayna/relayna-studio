@@ -24,42 +24,22 @@ def test_ci_runs_repository_and_dependency_hardening_checks() -> None:
         assert snippet in ci
 
 
-def test_ci_scans_and_hardens_studio_images_before_and_after_publish() -> None:
-    ci = read_workflow("ci.yml") + read_workflow("release.yml")
+def test_ci_scans_studio_images_and_release_checks_precede_promotion() -> None:
+    ci = read_workflow("ci.yml")
+    for image in ("relayna-studio-backend:latest", "relayna-studio-frontend:latest"):
+        assert image in ci
 
-    image_refs = [
-        "relayna-studio-backend:latest",
-        "relayna-studio-frontend:latest",
-        "relayna-studio-backend@${{ steps.studio-backend-build.outputs.digest }}",
-        "relayna-studio-frontend@${{ steps.studio-frontend-build.outputs.digest }}",
-    ]
-    hardening_steps = [
-        "anchore/sbom-action/download-syft@v0",
-        "sigstore/cosign-installer@v3",
-        "cosign sign",
-        "actions/attest-build-provenance@v2",
-        "provenance: true",
-    ]
-
-    for snippet in image_refs + hardening_steps:
-        assert snippet in ci
-
-
-def test_release_hardens_sdk_artifacts_and_studio_images() -> None:
     release = read_workflow("release.yml")
-
-    image_snippets = [
-        "relayna-studio-backend-$RELEASE_TAG.spdx.json",
-        "relayna-studio-frontend-$RELEASE_TAG.spdx.json",
-        "Scan Studio backend image with Trivy",
-        "Scan Studio frontend image with Trivy",
-        "Sign Studio backend image",
-        "Sign Studio frontend image",
-        "Attest Studio backend image provenance",
-        "Attest Studio frontend image provenance",
-        "id-token: write",
-        "attestations: write",
-    ]
-
-    for snippet in image_snippets:
-        assert snippet in release
+    prepare, publish = release.split("  release:\n", 1)
+    assert "packages: write" not in prepare
+    for component in ("backend", "frontend"):
+        assert f"image-ref: relayna-studio-{component}:release" in prepare
+        assert f"relayna-studio-{component}-$RELEASE_TAG.spdx.json" in prepare
+        assert f"Attest Studio {component} image provenance" in publish
+    assert publish.index("Stage the verified images by digest") < publish.index("cosign sign")
+    assert publish.index("cosign sign") < publish.index("Promote both checked images")
+    assert publish.index("Attest Studio frontend image provenance") < publish.index("Promote both checked images")
+    assert publish.index("Promote both checked images") < publish.index("Create GitHub Release")
+    assert "imagetools create --prefer-index=false" in publish
+    assert "id-token: write" in publish
+    assert "attestations: write" in publish
