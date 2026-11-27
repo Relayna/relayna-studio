@@ -544,7 +544,7 @@ docker build -f apps/studio/Dockerfile -t relayna-studio-frontend .
 Tag releases publish the frontend image to GHCR as:
 
 ```text
-ghcr.io/sarattha/relayna-studio-frontend
+ghcr.io/relayna/relayna-studio-frontend
 ```
 
 The image:
@@ -946,7 +946,7 @@ Checks:
 
 ## Related Docs
 
-- [Getting Started](getting-started.md) for making a downstream service
+- [Getting Started](https://github.com/Relayna/relayna-sdk/blob/main/docs/getting-started.md) for making a downstream service
   Studio-compatible
 - [Studio Backend](studio-backend.md) for backend runtime, PostgreSQL, Redis, and route
   behavior

@@ -1,36 +1,18 @@
-# Contributing
+# Contributing to Relayna Studio
 
-## Local setup
-
-Use Python 3.13 or newer and install the development environment with `uv`:
-
-```bash
-uv sync --extra dev
-```
-
-## Common commands
-
-Run the test suite:
+Use Python 3.13 or later with uv for the backend and the version in
+`apps/studio/.nvmrc` for the frontend.
 
 ```bash
-uv run --extra dev pytest -q
+make -C studio/backend sync
+make -C studio/backend lint
+make -C studio/backend typecheck
+make -C studio/backend test
+make -C apps/studio sync
+make -C apps/studio coverage
+make -C apps/studio build
 ```
 
-Build the distribution artifacts:
-
-```bash
-uv build
-```
-
-Build the docs locally:
-
-```bash
-uv run --extra dev mkdocs serve
-```
-
-## Pull requests
-
-- Keep changes focused and update docs when the public behavior changes.
-- Preserve the documented submodule imports as the public API surface.
-- Add or update tests when behavior or packaging guarantees change.
-- Ensure `uv run --extra dev pytest -q` and `uv build` both pass before opening a PR.
+For backend integration tests, configure disposable PostgreSQL 16 and Redis 7
+using `RELAYNA_STUDIO_TEST_DATABASE_URL` and `RELAYNA_STUDIO_TEST_REDIS_URL`.
+See the [backend documentation](docs/studio-backend.md) for local setup.

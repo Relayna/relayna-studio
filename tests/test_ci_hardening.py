@@ -12,11 +12,10 @@ def test_ci_runs_repository_and_dependency_hardening_checks() -> None:
 
     required_snippets = [
         "name: security hardening",
-        "make security-sdk",
         "make -C studio/backend security",
-        "make security-frontend",
+        "node scripts/audit-dependencies.mjs",
         "aquasecurity/trivy-action@v0.36.0",
-        "gitleaks/gitleaks-action@v2",
+        "gitleaks/releases/download/",
         "semgrep/semgrep-action@v1",
         "config: .semgrep.yml",
     ]
@@ -26,7 +25,7 @@ def test_ci_runs_repository_and_dependency_hardening_checks() -> None:
 
 
 def test_ci_scans_and_hardens_studio_images_before_and_after_publish() -> None:
-    ci = read_workflow("ci.yml")
+    ci = read_workflow("ci.yml") + read_workflow("release.yml")
 
     image_refs = [
         "relayna-studio-backend:latest",
@@ -49,12 +48,6 @@ def test_ci_scans_and_hardens_studio_images_before_and_after_publish() -> None:
 def test_release_hardens_sdk_artifacts_and_studio_images() -> None:
     release = read_workflow("release.yml")
 
-    sdk_snippets = [
-        "relayna-sdk-$RELEASE_TAG.spdx.json",
-        "subject-path: dist/*",
-        "dist/*.tar.gz",
-        "dist/*.whl",
-    ]
     image_snippets = [
         "relayna-studio-backend-$RELEASE_TAG.spdx.json",
         "relayna-studio-frontend-$RELEASE_TAG.spdx.json",
@@ -68,5 +61,5 @@ def test_release_hardens_sdk_artifacts_and_studio_images() -> None:
         "attestations: write",
     ]
 
-    for snippet in sdk_snippets + image_snippets:
+    for snippet in image_snippets:
         assert snippet in release

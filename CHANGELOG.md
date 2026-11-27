@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.14.0 - 2026-11-28
+
+Studio now builds from its own repository using a pinned Relayna SDK.
+This source includes Spooltail task history, execution and trace evidence,
+Gateway and Cell observations, and operator retry and dead-letter replay.
+
 ## 1.14.0 - 2026-11-01
 
 ### Added

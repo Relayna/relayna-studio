@@ -13,3 +13,6 @@ node_modules
 apps/studio/node_modules
 dist
 build
+studio/backend/.venv
+studio/backend/dist
+site

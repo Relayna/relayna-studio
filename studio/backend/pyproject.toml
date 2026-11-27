@@ -48,7 +48,29 @@ requires = ["uv_build>=0.9.6,<0.10.0"]
 build-backend = "uv_build"
 
 [tool.uv.sources]
-relayna = { path = "../..", editable = true }
+relayna = { git = "https://github.com/Relayna/relayna-sdk.git", rev = "10e431c06b841a5cad55318258572b5fdf6e3149" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = [
+    "E",  # pycodestyle errors
+    "W",  # pycodestyle warnings
+    "F",  # pyflakes
+    "I",  # isort
+    "B",  # flake8-bugbear
+    "C4", # flake8-comprehensions
+    "UP", # pyupgrade
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["relayna"]
+known-third-party = ["relayna_studio"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.coverage.run]
 source = ["relayna_studio"]

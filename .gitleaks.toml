@@ -52,3 +52,19 @@ regexes = [
     '''^\s*"css/tokens\.css": "5470cf5c4da1064201161a712ba46a4ff8ae2139934e03ce3da608e3fe8dd7c8",?\s*$''',
     '''^\s*"css/tokens\.css": "8c8c0eb1d2078fcf65ed11dfafa524fa60accf6adba23998c068c82716c148a5",?\s*$''',
 ]
+
+
+[[rules.allowlists]]
+description = "Historical synthetic log-selector assertion"
+condition = "AND"
+paths = ['''^studio/backend/tests/test_studio_logs\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*'\{app="payments-api",correlation_id="corr-123",level="info",namespace="prod",task_id="task-123"\} \|= "processed"'\s*$''']
+
+
+[[rules.allowlists]]
+description = "Historical synthetic Kubernetes service URL in a test assertion"
+condition = "AND"
+paths = ['''^studio/backend/tests/test_studio_registry\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*"http://studio-api\.default\.svc\.local:8000/relayna/capabilities",\s*$''']

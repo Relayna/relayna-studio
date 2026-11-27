@@ -12,7 +12,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEMVER = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-TAG_RE = re.compile(rf"(?:(?P<component>sdk|studio)-)?v(?P<version>{SEMVER})")
+TAG_RE = re.compile(rf"studio-v(?P<version>{SEMVER})")
 
 
 def read_project(path: str) -> dict:
@@ -30,10 +30,13 @@ def version_tuple(version: str) -> tuple[int, ...]:
     return tuple(map(int, version.split(".")))
 
 
-def validate_versions(component: str) -> str:
-    sdk = validate_semver("sdk", read_project("pyproject.toml")["version"])
-    if component == "sdk":
-        return sdk
+def validate_versions() -> str:
+    with (REPO_ROOT / "studio/backend/uv.lock").open("rb") as file:
+        locked_packages = tomllib.load(file)["package"]
+    sdk_versions = {package["version"] for package in locked_packages if package["name"] == "relayna"}
+    if len(sdk_versions) != 1:
+        raise ValueError("Studio requires a single locked SDK version")
+    sdk = validate_semver("sdk", sdk_versions.pop())
 
     backend = read_project("studio/backend/pyproject.toml")
     versions = {
@@ -42,8 +45,6 @@ def validate_versions(component: str) -> str:
             "studio_frontend", json.loads((REPO_ROOT / "apps/studio/package.json").read_text())["version"]
         ),
     }
-    if component == "combined":
-        versions["sdk"] = sdk
     if len(set(versions.values())) != 1:
         formatted = ", ".join(f"{name}={version}" for name, version in versions.items())
         raise ValueError(f"release versions must match: {formatted}")
@@ -56,12 +57,12 @@ def validate_versions(component: str) -> str:
     if len(floors) != 1:
         raise ValueError("Studio requires an explicit 'relayna>=MAJOR.MINOR.PATCH' dependency")
     if version_tuple(sdk) < version_tuple(floors[0]):
-        raise ValueError(f"Studio requires SDK {floors[0]} or newer, but the bundled SDK is {sdk}")
+        raise ValueError(f"Studio requires SDK {floors[0]} or newer, but the locked SDK is {sdk}")
     return versions["studio_backend"]
 
 
-def write_release_notes(component: str, version: str, destination: Path) -> None:
-    prefix = {"combined": "", "sdk": "SDK ", "studio": "Studio "}[component]
+def write_release_notes(version: str, destination: Path) -> None:
+    prefix = "Studio "
     heading = f"## {prefix}{version} -"
     lines: list[str] = []
     capture = False
@@ -80,34 +81,28 @@ def write_release_notes(component: str, version: str, destination: Path) -> None
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", nargs="?", help="vX.Y.Z, sdk-vX.Y.Z, or studio-vX.Y.Z")
-    parser.add_argument("--component", choices=["combined", "sdk", "studio"])
+    parser.add_argument("tag", nargs="?", help="studio-vX.Y.Z")
+    parser.add_argument("--component", choices=["studio"])
     parser.add_argument("--notes-out", type=Path)
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
 
-    component = args.component or "combined"
     expected_version = None
     if args.tag is not None:
         tag = TAG_RE.fullmatch(args.tag)
         if tag is None:
-            raise ValueError(f"invalid release tag {args.tag!r}; expected vX.Y.Z, sdk-vX.Y.Z, or studio-vX.Y.Z")
+            raise ValueError(f"invalid release tag {args.tag!r}; expected studio-vX.Y.Z")
         expected_version = tag["version"]
-        component = tag["component"] or "combined"
-        if args.component and args.component != component:
-            raise ValueError(f"release tag {args.tag!r} selects {component}, not {args.component}")
-    version = validate_versions(component)
+    version = validate_versions()
     if expected_version is not None and expected_version != version:
         raise ValueError(f"release tag {args.tag!r} does not match package version {version!r}")
 
     if args.notes_out:
-        write_release_notes(component, version, args.notes_out)
+        write_release_notes(version, args.notes_out)
     if args.github_output:
         with args.github_output.open("a") as output:
             print(f"version={version}", file=output)
-            print(f"sdk={'false' if component == 'studio' else 'true'}", file=output)
-            print(f"studio={'false' if component == 'sdk' else 'true'}", file=output)
-    print(f"release metadata ok: {'v' if component == 'combined' else f'{component}-v'}{version}")
+    print(f"release metadata ok: studio-v{version}")
     return 0
 
 

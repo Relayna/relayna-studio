@@ -5,7 +5,7 @@ This guide covers the deployable `relayna-studio` backend packaged under
 registered Relayna services for the Studio frontend.
 
 If you are integrating a downstream service with the SDK first, start with
-[Getting Started](getting-started.md).
+[Getting Started](https://github.com/Relayna/relayna-sdk/blob/main/docs/getting-started.md).
 
 ## Role In The Architecture
 
@@ -277,7 +277,7 @@ docker build -f studio/backend/Dockerfile -t relayna-studio-backend .
 Tag releases publish the backend image to GHCR as:
 
 ```text
-ghcr.io/sarattha/relayna-studio-backend
+ghcr.io/relayna/relayna-studio-backend
 ```
 
 For the local Gateway development issuer, enable Docker host networking so the
@@ -1087,7 +1087,7 @@ active lease summaries from the SDK task lease store:
 - missing or stale heartbeat timestamps also mark worker health `stale`
 
 Use this to distinguish a stopped worker from a running worker that is stuck on
-one or more expired leases. See [Runtime Controls](runtime-controls.md) for the
+one or more expired leases. See [Runtime Controls](https://github.com/Relayna/relayna-sdk/blob/main/docs/runtime-controls.md) for the
 service-side lease and heartbeat provider examples.
 
 ## Relationship To Downstream Services
@@ -1102,7 +1102,7 @@ The backend works best when downstream services:
 - keep `service_id`, task IDs, correlation IDs, and base URLs stable
 
 That service-side integration, including worker heartbeat wiring for Studio, is
-covered in [Getting Started](getting-started.md).
+covered in [Getting Started](https://github.com/Relayna/relayna-sdk/blob/main/docs/getting-started.md).
 
 ## Recovery orchestration
 

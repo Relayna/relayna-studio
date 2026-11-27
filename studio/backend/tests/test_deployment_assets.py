@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -35,6 +36,7 @@ def test_dockerfiles_exist_for_backend_and_frontend_images() -> None:
 def test_backend_image_and_compose_ship_migrations_and_hybrid_dependencies() -> None:
     dockerfile = (REPO_ROOT / "studio/backend/Dockerfile").read_text()
     compose = (REPO_ROOT / "studio/compose.yaml").read_text()
+    assert "uv sync --locked --no-dev --no-editable" in dockerfile
     assert "ALEMBIC_CONFIG=/app/studio-backend/alembic.ini" in dockerfile
     assert "COPY --from=build /app/studio/backend/src /app/studio-backend/src" in dockerfile
     assert "postgres:16-alpine" in compose
@@ -44,12 +46,18 @@ def test_backend_image_and_compose_ship_migrations_and_hybrid_dependencies() -> 
     assert "http://127.0.0.1:8000/readyz" in compose
 
 
-def test_postgresql_dependencies_remain_studio_backend_only() -> None:
-    sdk_project = (REPO_ROOT / "pyproject.toml").read_text().lower()
-    backend_project = (REPO_ROOT / "studio/backend/pyproject.toml").read_text().lower()
-    for dependency in ("asyncpg", "sqlalchemy", "alembic"):
-        assert dependency not in sdk_project
-        assert dependency in backend_project
+def test_backend_uses_the_locked_standalone_sdk() -> None:
+    pyproject = tomllib.loads((REPO_ROOT / "studio/backend/pyproject.toml").read_text())
+    source = pyproject["tool"]["uv"]["sources"]["relayna"]
+    assert source["git"] == "https://github.com/Relayna/relayna-sdk.git"
+    assert re.fullmatch(r"[a-f0-9]{40}", source["rev"])
+
+    lock = tomllib.loads((REPO_ROOT / "studio/backend/uv.lock").read_text())
+    sdk = next(package for package in lock["package"] if package["name"] == "relayna")
+    sdk_url = sdk["source"]["git"]
+    assert sdk_url.startswith(source["git"] + "?")
+    assert sdk_url.endswith("#" + source["rev"])
+    assert any(dependency.startswith("relayna>=") for dependency in pyproject["project"]["dependencies"])
 
 
 def test_backend_docker_documentation_mounts_local_oidc_credentials() -> None:

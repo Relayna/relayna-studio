@@ -1,8 +1,7 @@
-site_name: relayna
-site_description: Public documentation for relayna
-site_url: https://sarattha.github.io/relayna/
-repo_url: https://github.com/sarattha/relayna
-repo_name: sarattha/relayna
+site_name: Relayna Studio
+site_description: Documentation for Relayna Studio
+repo_url: https://github.com/Relayna/relayna-studio
+repo_name: Relayna/relayna-studio
 theme:
   name: material
   custom_dir: docs/overrides
@@ -33,8 +32,6 @@ theme:
   font: false
 nav:
   - Overview: index.md
-  - Getting Started: getting-started.md
-  - Spooltail Backend: spooltail.md
   - Studio Backend: studio-backend.md
   - Studio Persistence: studio-persistence.md
   - Studio Observability Profiles: studio-observability-profiles.md
@@ -44,18 +41,8 @@ nav:
   - Studio Load Testing: studio-load-testing.md
   - Studio Entra Authentication: studio-entra-auth.md
   - Studio Entra Deployment Checklist: studio-entra-deployment-checklist.md
-  - Redis Topologies: redis-topologies.md
-  - Redis Keys: redis-keys.md
-  - Migration v1 to v2: migration-v1-to-v2.md
-  - JSON Transport Migration: json-transport-migration.md
-  - Components: components.md
-  - Runtime Controls: runtime-controls.md
-  - Observability: observability.md
   - AKS Observability: aks-observability.md
-  - Execution Graphs: execution-graphs.md
-  - Workflow Topology: workflow-topology-plan.md
   - Releases: releases.md
-  - Development: development.md
 markdown_extensions:
   - admonition
   - toc:

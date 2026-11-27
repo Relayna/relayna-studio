@@ -19,13 +19,11 @@ run_step() {
   "$@"
 }
 
-run_step make format
-run_step make lint
-run_step make typecheck
-run_step make test
 run_step make -C studio/backend format
 run_step make -C studio/backend lint
 run_step make -C studio/backend typecheck
 run_step make -C studio/backend test
+
+run_step uv run --project studio/backend --extra dev pytest tests -q
 
 echo "code-change-verification: all commands passed."
