@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "node scripts/check-node-version.mjs && vite",
     "build": "node scripts/check-node-version.mjs && tsc -b && vite build",
+    "format:check": "editorconfig-checker src scripts index.html vite.config.ts",
+    "lint": "oxlint src scripts vite.config.ts",
     "preview": "node scripts/check-node-version.mjs && vite preview",
     "test": "node scripts/check-node-version.mjs && vitest run",
     "coverage": "node scripts/check-node-version.mjs && vitest run --coverage"
@@ -17,7 +19,7 @@
     "@xyflow/react": "^12.3.6",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^7.18.1"
+    "react-router-dom": "^7.18.5"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.6.3",
@@ -26,7 +28,9 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^6.0.2",
     "@vitest/coverage-v8": "^4.1.8",
+    "editorconfig-checker": "7.0.0",
     "jsdom": "^25.0.1",
+    "oxlint": "1.96.0",
     "typescript": "^5.7.2",
     "vite": "^8.0.16",
     "vitest": "^4.1.8"

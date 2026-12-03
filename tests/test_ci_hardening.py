@@ -16,8 +16,7 @@ def test_ci_runs_repository_and_dependency_hardening_checks() -> None:
         "node scripts/audit-dependencies.mjs",
         "aquasecurity/trivy-action@v0.36.0",
         "gitleaks/releases/download/",
-        "semgrep/semgrep-action@v1",
-        "config: .semgrep.yml",
+        "semgrep scan --config .semgrep.yml --error",
     ]
 
     for snippet in required_snippets:

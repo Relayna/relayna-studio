@@ -14,6 +14,14 @@ help: ## Show this help
 sync: ## Install frontend dependencies from package-lock.json
 	$(NPM) ci
 
+.PHONY: format-check
+format-check: ## Verify Studio frontend indentation and whitespace
+	$(NPM) run format:check
+
+.PHONY: lint
+lint: ## Run Oxlint on Studio frontend code
+	$(NPM) run lint
+
 .PHONY: dev
 dev: ## Run the Studio frontend dev server
 	$(NPM) run dev

@@ -28,6 +28,10 @@ sync: ## Create/refresh the Studio backend development environment
 format: ## Re-format the Studio backend package with Ruff
 	$(RUFF) format $(PY_PATHS) $(RUFF_FLAGS)
 
+.PHONY: format-check
+format-check: ## Verify Studio backend formatting without editing files
+	$(RUFF) format --check $(PY_PATHS) $(RUFF_FLAGS)
+
 .PHONY: lint
 lint: ## Run Ruff in lint-only mode for the Studio backend package
 	$(RUFF) check $(PY_PATHS) $(RUFF_FLAGS)

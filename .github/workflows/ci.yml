@@ -65,16 +65,7 @@ jobs:
         run: make -C studio/backend db-migration-cycle
 
       - name: Run Studio backend format check
-        run: make -C studio/backend format
-
-      - name: Verify Studio backend formatting left no changes
-        run: git diff --exit-code
-
-      - name: Run Studio backend autofix check
-        run: make -C studio/backend fix
-
-      - name: Verify Studio backend fixes left no changes
-        run: git diff --exit-code
+        run: make -C studio/backend format-check
 
       - name: Run Studio backend lint
         run: make -C studio/backend lint
@@ -121,6 +112,12 @@ jobs:
       - name: Sync Studio frontend dependencies
         run: make -C apps/studio sync
 
+      - name: Run Studio frontend format check
+        run: make -C apps/studio format-check
+
+      - name: Run Studio frontend lint
+        run: make -C apps/studio lint
+
       - name: Enforce Studio frontend tests and coverage
         run: make -C apps/studio coverage
 
@@ -138,18 +135,16 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
 
-
   security:
     name: security hardening
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
     steps:
       - name: Check out repository
+        id: checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -159,39 +154,43 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: apps/studio/.nvmrc
-          cache: npm
-          cache-dependency-path: apps/studio/package-lock.json
-
       - name: Sync Studio backend dependencies
         run: make -C studio/backend sync
 
       - name: Audit Studio backend dependencies
         run: make -C studio/backend security
 
-      - name: Sync Studio frontend dependencies
-        run: make -C apps/studio sync
+      - name: Set up Node.js
+        id: setup-node
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: apps/studio/.nvmrc
+
+      - name: Test the Studio frontend audit policy
+        if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
+        working-directory: apps/studio
+        run: node --test scripts/*.node-test.mjs
 
       - name: Audit Studio frontend dependencies
-        run: |
-          cd apps/studio
-          node --test scripts/*.node-test.mjs
-          node scripts/audit-dependencies.mjs
+        if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
+        working-directory: apps/studio
+        run: node scripts/audit-dependencies.mjs
 
       - name: Scan repository filesystem with Trivy
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
+          skip-dirs: studio/backend/.venv
           severity: HIGH,CRITICAL
           exit-code: "1"
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
 
       - name: Detect committed secrets
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         env:
           GITLEAKS_VERSION: 8.30.1
           GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
@@ -205,6 +204,9 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --redact --log-opts='--full-history HEAD' .
 
       - name: Run Semgrep
-        uses: semgrep/semgrep-action@v1
-        with:
-          config: .semgrep.yml
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          docker run --rm --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
+            --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/src \
+            semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 \
+            semgrep scan --config .semgrep.yml --error --metrics=off
