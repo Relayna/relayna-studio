@@ -1,0 +1,12 @@
+{
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "eslint/no-control-regex": "warn",
+    "eslint/no-unsafe-finally": "warn",
+    "eslint/no-unsafe-optional-chaining": "warn",
+    "eslint/no-unused-vars": "warn",
+    "unicorn/no-useless-fallback-in-spread": "warn"
+  }
+}
