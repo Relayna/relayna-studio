@@ -150,6 +150,21 @@ session settings, route policy, and deployment guidance.
   - keep retention and health intervals intentional rather than relying on
     defaults
 
+## Observability profile reads
+
+From Studio 1.16.0 a registry listing collects distinct Loki, Prometheus and
+Tempo profile IDs and reads all referenced settings in one PostgreSQL query.
+A listing with no bindings skips that query. Each service keeps its selector
+and environment checks. Materializing the registry does not decrypt profile
+credentials. A provider request still resolves its credentials separately.
+Changes to a shared profile are visible on the next listing.
+
+A service-specific Loki fallback looks up that service directly. Searches
+without a service filter retain the registry-wide fallback. The integration
+test `test_registry_batches_shared_profiles_per_request_and_observes_rotation`
+counts profile queries for 40 services sharing two profiles and verifies
+that a second read sees a changed revision.
+
 ## Optional provider failure isolation
 
 Loki, Prometheus, and Tempo are optional investigation dependencies. Their

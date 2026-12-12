@@ -120,7 +120,10 @@ export function TaskSearchPage() {
     setError(null);
     try {
       const ids = services.services.filter((service) => service.environment === environment && (!nextQuery.service_id || service.service_id === nextQuery.service_id)).map((service) => service.service_id);
-      const scoped = environment ? await scopedResults(ids, nextQuery.cursor, nextQuery.limit || 50, (serviceId, cursor) => searchTasks({ ...nextQuery, service_id: serviceId, cursor, limit: 50 }), (item) => `${item.last_seen_at || ""}|${item.task_id}`) : null;
+      const scoped = environment ? await scopedResults(ids, nextQuery.cursor, nextQuery.limit || 50, (serviceId, cursor) => {
+        if (version !== requestVersion.current) return Promise.resolve({ items: [] });
+        return searchTasks({ ...nextQuery, service_id: serviceId, cursor, limit: 50 });
+      }, (item) => `${item.last_seen_at || ""}|${item.task_id}`) : null;
       const payload = scoped || await searchTasks(nextQuery);
       if (version !== requestVersion.current) return;
       if (scoped?.errors.length) setError(`Partial search: ${scoped.errors.map((item) => `${item.service_id}: ${item.detail}`).join("; ")}`);

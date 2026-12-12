@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.16.0 - 2026-12-12
+
+- Fetch shared observability profiles in one PostgreSQL query per registry
+  listing. Changes to profile bindings take effect on the next request.
+- Look up only the requested service for service-specific Loki fallback.
+- Reuse up to four concurrent reads per environment-scoped search. Task Search
+  and Failed Tasks skip queued reads and cursor requests when a view changes.
+- Add a repeatable local latency benchmark and regression tests for uneven
+  service latency, pagination, stale reads, query counts and profile rotation.
+
+Use both Studio 1.16.0 images together. The SDK pin, SQL schema, search
+parameters and pagination format are unchanged.
+
 ## Studio 1.15.0 - 2026-12-12
 
 - Move section links into collapsible navigation and keep the environment,

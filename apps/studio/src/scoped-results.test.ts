@@ -3,6 +3,34 @@ import { scopedResults } from "./scoped-results";
 import { requestJson, setStudioCsrfToken } from "./api";
 
 describe("scoped task reads", () => {
+  it("reuses each of four read slots immediately and breaks ties independently of completion order", async () => {
+    vi.useFakeTimers();
+    try {
+      const ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+      let active = 0;
+      let peak = 0;
+      const order = vi.fn(() => "same timestamp");
+      const read = vi.fn(async (sid: string) => {
+        peak = Math.max(peak, ++active);
+        await new Promise((resolve) => setTimeout(resolve, sid === "a" ? 100 : 10));
+        active--;
+        if (sid === "b") throw new Error("Unavailable");
+        return { items: [sid] };
+      });
+      const pending = scopedResults(ids, null, 10, read, order);
+      expect(read).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(read).toHaveBeenCalledTimes(8);
+      expect(peak).toBe(4);
+      await vi.advanceTimersByTimeAsync(80);
+      const result = await pending;
+      expect(result.items).toEqual(["h", "g", "f", "e", "d", "c", "a"]);
+      expect(result.errors).toEqual([{ service_id: "b", detail: "Unavailable" }]);
+      expect(result.next_cursor).toBeNull();
+      expect(order).toHaveBeenCalledTimes(7);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("follows each service cursor and merges all pages without omissions", async () => {
     const rows: Record<string, string[]> = { prodA: ["9", "6", "3"], prodB: ["8", "7", "2", "1"] };
     const read = vi.fn(async (sid: string, cursor: string | null) => {
@@ -14,6 +42,30 @@ describe("scoped task reads", () => {
     const third = await scopedResults(Object.keys(rows), second.next_cursor, 3, read, String);
     expect([...first.items, ...second.items, ...third.items]).toEqual(["9", "8", "7", "6", "3", "2", "1"]);
     expect(third.next_cursor).toBeNull();
+  });
+
+  it("retries a failed continuation without replaying earlier rows or completed services", async () => {
+    let failed = false;
+    const read = vi.fn(async (sid: string, cursor: string | null) => {
+      if (sid === "steady") return { items: ["3", "1"] };
+      if (sid === "empty") return { items: [] };
+      if (!cursor) return { items: ["4"], next_cursor: "resume" };
+      if (!failed) {
+        failed = true;
+        throw new Error("Unavailable");
+      }
+      return { items: ["2"] };
+    });
+    const ids = ["empty", "steady", "flaky"];
+    const first = await scopedResults(ids, null, 2, read, String);
+    expect(first.items).toEqual(["4", "3"]);
+    expect(first.errors).toEqual([{ service_id: "flaky", detail: "Unavailable" }]);
+    expect(first.next_cursor).toBeTruthy();
+    read.mockClear();
+    const second = await scopedResults(ids, first.next_cursor, 2, read, String);
+    expect(second.items).toEqual(["2", "1"]);
+    expect(second.next_cursor).toBeNull();
+    expect(read.mock.calls).toEqual([["steady", null], ["flaky", "resume"]]);
   });
 
   it("keeps successful results and identifies unavailable services", async () => {

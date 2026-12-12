@@ -765,6 +765,46 @@ GET /studio/tasks/{service_id}/{task_id}/traces
 
 ### Task search and task detail
 
+With an environment selected, Task Search and Failed Tasks enumerate
+matching services and merge their pages in descending order. A free slot
+starts the next service immediately, up to four reads per operation. A
+filter or scope change stops new reads for the superseded query. In-flight
+reads can finish and their obsolete results are ignored. Service errors
+remain visible alongside any usable results.
+
+### Measuring scoped reads
+
+From `apps/studio`, run the local scheduling probe with the pinned Node version.
+
+```sh
+node scripts/measure-scoped-reads.mjs
+```
+
+Each fleet size runs 20 times. The first service waits 100 ms and the others
+wait 10 ms. Only the last service returns a match. The probe reports the
+median and 95th percentile in milliseconds. **Match** measures arrival of the
+matching response inside the helper. **Page** measures completion of the
+merged page, which is when the UI can display the result. Network, database
+and rendering time are excluded. The probe checks the result and enforces
+the four-read ceiling without imposing wall-clock thresholds on CI.
+
+In a local comparison with Node 24.22.1, the complete-page timings were as follows.
+
+| Services | 1.14.0 median | 1.14.0 p95 | 1.16.0 median | 1.16.0 p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 101.3 | 103.2 | 101.6 | 106.8 |
+| 4 | 101.0 | 103.4 | 101.5 | 103.3 |
+| 12 | 124.2 | 147.7 | 101.3 | 102.8 |
+| 40 | 208.0 | 214.5 | 136.1 | 149.6 |
+
+The largest gains occur when one slow read used to delay later groups.
+If all services take the same time, the same number of four-slot rounds
+is still required. For production comparisons, measure from submit to the
+first rendered match and to the settled page, separating partial responses
+and grouping requests by fleet size. Avoid recording task IDs or payloads.
+
+### Task identity and evidence
+
 The UI addresses tasks as:
 
 ```text
