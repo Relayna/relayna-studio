@@ -83,10 +83,10 @@ The header is available on every page:
 | Control | What it does |
 | --- | --- |
 | Relayna mark and name | Returns to the operational overview. |
-| **Overview** | Opens incident-oriented service health and failed-task summaries. |
+| **Overview** | Shows service health. The badge counts degraded, stale and unreachable services in scope. |
 | **Services** | Opens registry status, service search, registration, and editing. |
 | **Task Search** | Opens indexed cross-service task search. |
-| **Failed Tasks** | Opens terminal failures; the badge is the current alert count. |
+| **Failed Tasks** | Opens terminal failures for review. |
 | **Incident Inbox** | Groups terminal failures into triage cohorts with durable ownership and lifecycle history. |
 | **Environment** | Scopes service and task views. `All environments` removes the scope. |
 | **Find task** | Accepts a task ID and sends it to Task Search in the selected environment. |
@@ -98,6 +98,11 @@ The header is available on every page:
 Frontend role visibility is a usability control, not the security boundary.
 The backend independently enforces the same policy and requires the current
 session's CSRF token for unsafe calls.
+
+When the initial registry read fails, Overview withholds service counts and
+offers **Retry registry**. A later refresh failure keeps the last successful
+snapshot and shows its timestamp. Environment-scoped Task Search and Failed
+Tasks require an initial registry snapshot before they can enumerate services.
 
 ## Register A Service Step By Step
 
@@ -344,9 +349,12 @@ change is required. See [UI verification evidence](qa/studio-monitor-workspace/R
 
 ![Task Search filters and results](assets/images/studio/v1.11.0/task-search.png)
 
-The filters cover task ID, service ID, environment, status, workflow ID,
-correlation ID, failure state, sort order, and page size. **Search** writes the
-filters to the URL and runs the query. **Clear** resets them. **Open Task
+Use the environment selector and filter by task ID, service ID, correlation ID,
+status, stage or time range. Enter dates in the browser's local time zone.
+For example, 17:00 in Bangkok corresponds to 10:00 UTC on the same day.
+**Search** converts the range to absolute timestamps for the URL and API.
+Older links and saved searches with no offset use the viewer's local time.
+**Clear** resets the filters within the selected environment. **Open Task
 Detail** opens the canonical service/task route. **Load Next Page** follows the
 returned cursor without discarding current filters. **Back to Service** appears
 when search was opened from a service.
@@ -431,7 +439,7 @@ requires the [Incident Inbox schema migration](studio-persistence.md#incident-in
 | Email notification fields | Configure enabled state, recipient list, retry attempts, base delay, and maximum delay. |
 | **Save Wait** | Saves the notification retry/wait configuration. |
 | Failure filters | Narrow by service, environment, investigation status, or cursor. |
-| **Apply Filters** | Reloads the terminal-failure registry with current filters. |
+| **Apply Filters** | Closes the earlier detail and reloads the list. Select a current failure before taking an action. |
 | **View** | Opens the failure payload and operator actions. |
 | **Load Next Page** | Follows the failure cursor. |
 | **Close** | Closes failure detail. |
