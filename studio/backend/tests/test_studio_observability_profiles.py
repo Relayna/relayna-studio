@@ -5,7 +5,7 @@ import json
 import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from relayna_studio._observability_profiles import (
+    _PREFIX,
     _check_binding,
     _cipher,
     _create_profile_router,
@@ -37,6 +38,7 @@ from relayna_studio.registry import (
     LokiLogConfig,
     PrometheusMetricsConfig,
     ServiceRecord,
+    ServiceRegistryService,
     StudioOutboundUrlPolicy,
     TempoTraceConfig,
 )
@@ -46,7 +48,7 @@ from relayna_studio.traces import (
     TempoTraceProvider,
     create_studio_traces_router,
 )
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 POLICY = StudioOutboundUrlPolicy(allowed_hosts=[".internal"])
 MODELS = {"loki": LokiLogConfig, "prometheus": PrometheusMetricsConfig, "tempo": TempoTraceConfig}
@@ -314,6 +316,99 @@ async def profile_database():
 
 
 @pytest.mark.asyncio
+async def test_registry_batches_shared_profiles_per_request_and_observes_rotation(profile_database, monkeypatch):
+    monkeypatch.setenv("RELAYNA_STUDIO_SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    profiles = _ProfileStore(profile_database, POLICY)
+    logs = await profiles.save(payload(auth_mode="bearer", token="synthetic-original"))
+    traces = await profiles.save(payload(provider="tempo", base_url="http://traces.internal"))
+    records = PostgresServiceRegistryStore(profile_database)
+    registry = ServiceRegistryService(store=records, profile_store=profiles, outbound_policy=POLICY)
+    for index in range(40):
+        service_id = f"worker-{index:02}"
+        service = record(
+            log_config=config(profile_id=logs["id"], service_selector_labels={"app": service_id}),
+            trace_config=config("tempo", profile_id=traces["id"]),
+        )
+        await records.create(
+            service.model_copy(update={"service_id": service_id, "base_url": f"http://{service_id}.internal"})
+        )
+
+    async def read_registry():
+        reads = []
+
+        def count_read(conn, cursor, statement, parameters, context, executemany):
+            if operator_settings.name in statement:
+                reads.append(parameters)
+
+        event.listen(profile_database.engine.sync_engine, "before_cursor_execute", count_read)
+        try:
+            items = await registry.list_services()
+        finally:
+            event.remove(profile_database.engine.sync_engine, "before_cursor_execute", count_read)
+        assert len(reads) == 1
+        assert sorted(reads[0][0]) == sorted([_PREFIX + logs["id"], _PREFIX + traces["id"]])
+        assert [item.service_id for item in items] == [f"worker-{i:02}" for i in range(40)]
+        assert all(item.log_config.service_selector_labels == {"app": item.service_id} for item in items)
+        assert all(item.trace_config.base_url == "http://traces.internal" for item in items)
+        assert all(
+            "credential" not in item.model_dump_json() and "synthetic-" not in item.model_dump_json() for item in items
+        )
+        return items
+
+    before = await read_registry()
+    await profiles.save(
+        payload(
+            revision=1,
+            auth_mode="bearer",
+            token="synthetic-rotated",
+            base_url="http://updated.internal",
+            tenant_id="tenant2",
+        ),
+        logs["id"],
+    )
+    # A list refresh must work even if credentials cannot be decrypted by this process.
+    with monkeypatch.context() as isolated:
+        isolated.delenv("RELAYNA_STUDIO_SETTINGS_ENCRYPTION_KEY")
+        after = await read_registry()
+    assert all(item.log_config._profile_revision == 1 for item in before)
+    assert all(item.log_config._profile_revision == 2 for item in after)
+    assert all(
+        item.log_config.base_url == "http://updated.internal" and item.log_config.tenant_id == "tenant2"
+        for item in after
+    )
+    _, headers = await profiles.resolve(before[0].log_config, "prod")
+    assert headers["Authorization"] == "Bearer synthetic-rotated"
+
+
+@pytest.mark.asyncio
+async def test_registry_skips_unbound_reads_and_keeps_damaged_bindings_editable():
+    database = MagicMock()
+    session = database.sessions.return_value.__aenter__.return_value
+    result = MagicMock()
+    result.tuples.return_value.all.return_value = [
+        (_PREFIX + "other-env", document(environment="stage")),
+        (_PREFIX + "other-provider", document(provider="tempo")),
+        (_PREFIX + "blocked", document(base_url="https://outside.invalid")),
+        (_PREFIX + "valid", document(provider="prometheus")),
+    ]
+    session.execute = AsyncMock(return_value=result)
+    profiles = _ProfileStore(database, POLICY)
+    unbound = [record(), record(log_config=config(profile_id=None))]
+    assert await profiles._records(unbound) == unbound
+    database.sessions.assert_not_called()
+    damaged = [
+        record(log_config=config(profile_id=key), metrics_config=config("prometheus", profile_id="valid"))
+        for key in ("missing", "other-env", "other-provider", "blocked")
+    ]
+    assert await _ProfileStore(None, POLICY)._records(damaged) == damaged
+    result = await profiles._records(damaged + unbound)
+    session.execute.assert_awaited_once()
+    assert [item.log_config for item in result] == [item.log_config for item in damaged + unbound]
+    assert all(item.metrics_config.base_url == "http://telemetry.internal/base" for item in result[:4])
+    assert all(item.metrics_config.base_url == "http://stale.internal" for item in damaged)
+
+
+@pytest.mark.asyncio
 async def test_durable_profiles_rotation_linking_audit_and_revision(profile_database, monkeypatch):
     monkeypatch.setenv("RELAYNA_STUDIO_SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
     store = _ProfileStore(profile_database, POLICY)
@@ -412,7 +507,7 @@ async def test_profile_write_conflicts_credentials_and_binding_delete_race(profi
 
 @pytest.mark.asyncio
 async def test_admin_api_roundtrip_and_linked_registry_behavior(profile_database):
-    from relayna_studio.registry import CreateServiceRequest, ServiceRegistryService, UpdateServiceRequest
+    from relayna_studio.registry import CreateServiceRequest, UpdateServiceRequest
 
     store = _ProfileStore(profile_database, POLICY)
     async with httpx.AsyncClient(

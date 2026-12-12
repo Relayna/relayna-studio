@@ -741,7 +741,7 @@ class ServiceRegistryService:
 
     async def list_services(self) -> list[ServiceRecord]:
         records = await self._store.list_records()
-        return [await self._profile_store.record(record) for record in records] if self._profile_store else records
+        return await self._profile_store._records(records) if self._profile_store else records
 
     async def get_service(self, service_id: str) -> ServiceRecord:
         normalized_service_id = service_id.strip()

@@ -20,7 +20,7 @@ from .logs import (
     StudioLogProviderNotConfiguredError,
     StudioLogQuery,
 )
-from .registry import ServiceRecord, ServiceRegistryService
+from .registry import ServiceNotFoundError, ServiceRecord, ServiceRegistryService
 
 if TYPE_CHECKING:
     from .events import StudioControlPlaneEvent, StudioEventStore
@@ -633,10 +633,14 @@ class StudioSearchService(StudioSearchIndexer):
         if self.log_query_service is None or not _eligible_for_loki_fallback(query):
             return []
 
-        services = await self.registry_service.list_services()
         service_filter = _normalize_optional_string(query.service_id)
-        if service_filter is not None:
-            services = [service for service in services if service.service_id == service_filter]
+        if service_filter is None:
+            services = await self.registry_service.list_services()
+        else:
+            try:
+                services = [await self.registry_service.get_service(service_filter)]
+            except ServiceNotFoundError:
+                return []
 
         documents_by_id: dict[str, StudioTaskSearchDocument] = {}
         for service in services:

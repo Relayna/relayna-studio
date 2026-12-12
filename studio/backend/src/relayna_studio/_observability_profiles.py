@@ -16,8 +16,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
-from sqlalchemy import delete, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import String, any_, cast, delete, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 
 from .audit_context import current_actor_user_id
 from .database import StudioDatabase, _append_audit, operator_settings, services
@@ -335,6 +335,12 @@ class _ProfileStore:
                 session, action="observability_profile.delete", target_type="operator_setting", target_id=profile_id
             )
 
+    def _bound_config(self, config: Any, environment: str, profile: dict[str, Any]) -> Any:
+        if profile["environment"] != environment or profile["provider"] != config.provider:
+            raise HTTPException(503, "The service's observability profile has an incompatible scope.")
+        self.policy.validate_url(profile["base_url"], label="Observability profile endpoint")
+        return _effective(config, profile)
+
     async def resolve(self, config: Any, environment: str, *, credentials: bool = True) -> tuple[Any, dict[str, str]]:
         headers = {"Accept": "application/json"}
         if config.profile_id:
@@ -344,10 +350,7 @@ class _ProfileStore:
                 if exc.status_code != 404:
                     raise
                 raise HTTPException(503, "The service's observability profile is missing.") from None
-            if profile["environment"] != environment or profile["provider"] != config.provider:
-                raise HTTPException(503, "The service's observability profile has an incompatible scope.")
-            self.policy.validate_url(profile["base_url"], label="Observability profile endpoint")
-            config = _effective(config, profile)
+            config = self._bound_config(config, environment, profile)
             if credentials:
                 secret = self._credentials(profile)
                 if profile["auth_mode"] == "bearer":
@@ -360,13 +363,42 @@ class _ProfileStore:
             headers["X-Scope-OrgID"] = config.tenant_id
         return config, headers
 
+    async def _records(self, records: list[ServiceRecord]) -> list[ServiceRecord]:
+        """Materialize a registry snapshot without caching profiles across requests."""
+        keys = {
+            _PREFIX + config.profile_id
+            for record in records
+            for field in _CONFIGS.values()
+            if (config := getattr(record, field)) is not None and config.profile_id
+        }
+        if not keys or self.database is None:
+            return records
+
+        # One array parameter keeps large registries below the PostgreSQL bind limit.
+        async with self.database.sessions() as session:
+            rows = await session.execute(
+                select(operator_settings.c.setting_key, operator_settings.c.value).where(
+                    operator_settings.c.setting_key == any_(cast(sorted(keys), ARRAY(String)))
+                )
+            )
+            profiles = dict(rows.tuples().all())
+        return [await self._record(record, strict=False, profiles=profiles) for record in records]
+
     async def record(self, record: ServiceRecord, *, strict: bool = False) -> ServiceRecord:
+        return await self._record(record, strict=strict, profiles=None)
+
+    async def _record(
+        self, record: ServiceRecord, *, strict: bool, profiles: dict[str, dict[str, Any]] | None
+    ) -> ServiceRecord:
         changes = {}
         for field in _CONFIGS.values():
             config = getattr(record, field)
             if config is not None and config.profile_id:
                 try:
-                    changes[field], _ = await self.resolve(config, record.environment, credentials=False)
+                    if profiles is None:
+                        changes[field], _ = await self.resolve(config, record.environment, credentials=False)
+                    elif profile := profiles.get(_PREFIX + config.profile_id):
+                        changes[field] = self._bound_config(config, record.environment, profile)
                 except (HTTPException, OutboundUrlPolicyError):
                     # Keep damaged bindings visible/editable in the registry. The
                     # provider resolves strictly before every authenticated request.

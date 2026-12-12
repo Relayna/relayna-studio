@@ -913,6 +913,27 @@ def test_task_search_only_uses_loki_fallback_for_single_identifier_searches(quer
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+async def test_scoped_loki_fallback_reads_only_requested_service_and_ignores_missing_services() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    logs = FakeTaskLogQueryService()
+    search = StudioSearchService(
+        registry_service=registry,
+        event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
+        store=RedisStudioSearchStore(redis, prefix="studio:search"),
+        log_query_service=logs,
+    )
+    for sid in ["payments-api", "billing-api"]:
+        await _create_service(registry, sid, log_config=_make_log_config())
+    redis.mget_calls.clear()
+    for sid in [" payments-api ", "missing"]:
+        results = await search.search_tasks(StudioTaskSearchQuery(task_id="task-123", service_id=sid))
+        assert results.count == 0
+    assert [sid for sid, _ in logs.calls] == ["payments-api"]
+    assert not any("studio:services" in key for batch in redis.mget_calls for key in batch)
+
+
 def test_task_search_loki_fallback_ignores_log_provider_errors() -> None:
     async def scenario() -> None:
         redis = FakeRedis()
