@@ -976,6 +976,77 @@ describe("App", () => {
     vi.unstubAllGlobals();
   });
 
+  it("identifies an unavailable registry in the header when the first load fails", async () => {
+    const baseImpl = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === "/studio/services" ? jsonResponse({ detail: "Registry offline" }, 503) : baseImpl!(input, init),
+    );
+    render(<App />);
+    const banner = within(await screen.findByRole("banner"));
+    expect(await banner.findByTitle("Registry unavailable")).toHaveTextContent("Registry unavailable");
+    expect(banner.queryByTitle("Loading registry")).not.toBeInTheDocument();
+  });
+
+  it("keeps the current destination visible and returns focus when collapsing the sidebar", async () => {
+    window.history.replaceState({}, "", "/services/payments-api?environment=prod");
+    render(<App />);
+
+    const navigation = await screen.findByRole("navigation", { name: "Primary navigation" });
+    const servicesLink = within(navigation).getByRole("link", { name: "Services" });
+    expect(servicesLink).toHaveAttribute("aria-current", "page");
+    expect(servicesLink).toHaveAttribute("href", "/services?environment=prod");
+    expect(within(navigation).getByRole("link", { name: "Access" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Skip to workspace" })).toHaveAttribute("href", "#studio-content");
+    expect(screen.getByRole("main")).toHaveAttribute("id", "studio-content");
+    servicesLink.focus();
+    fireEvent.keyDown(servicesLink, { key: "Escape" });
+
+    const toggle = screen.getByRole("button", { name: /Expand navigation, current section Services/ });
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveTextContent("Services");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("navigation", { name: "Primary navigation" })).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(navigation).toBeVisible();
+  });
+
+  it("focuses the active link on small screens and closes the menu on Escape, navigation and resize", async () => {
+    const media = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", () => media);
+    const resize = (matches: boolean) => act(() => {
+      media.matches = matches;
+      media.dispatchEvent(Object.assign(new Event("change"), { matches }));
+    });
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123?environment=prod");
+    render(<App />);
+    const toggle = await screen.findByRole("button", { name: /Expand navigation, current section Task Search/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(screen.getByRole("banner")).getByLabelText("Environment")).toHaveValue("prod");
+    fireEvent.click(toggle);
+    const navigation = within(screen.getByRole("navigation", { name: "Primary navigation" }));
+    const current = navigation.getByRole("link", { name: "Task Search" });
+    expect(current).toHaveFocus();
+    fireEvent.keyDown(current, { key: "Escape" });
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+    fireEvent.click(navigation.getByRole("link", { name: "Services" }));
+    await waitFor(() => expect(toggle).toHaveTextContent("Services"));
+    expect(window.location.search).toBe("?environment=prod");
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    resize(false);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    resize(true);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    resize(false);
+    resize(true);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("switches the header theme and keeps it through navigation and reload", async () => {
     localStorage.removeItem("relayna.studio.theme");
     const view = render(<App />);
@@ -1042,6 +1113,9 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "New Service" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
     expect(screen.getByText("Read-only")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Service setup" }));
+    expect(screen.getByRole("link", { name: "Open Export" })).toHaveAttribute("href", "/studio/gateway/services");
+    expect(screen.queryByRole("button", { name: "Manage observability profiles" })).not.toBeInTheDocument();
   });
 
   it("renders the administrator access-management route", async () => {
@@ -2491,9 +2565,13 @@ describe("App", () => {
   it("opens the service editor with an allowlisted default base URL", async () => {
     render(<App />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "New Service" }));
-
+    const opener = await screen.findByRole("button", { name: "New Service" });
+    fireEvent.click(opener);
+    expect(screen.getByLabelText("Service id")).toHaveFocus();
     expect(screen.getByLabelText("Base URL")).toHaveValue("https://service.example.test");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(opener).toHaveFocus();
+    expect(screen.queryByRole("heading", { name: "Register Service" })).not.toBeInTheDocument();
   });
 
   it("clears trace config when the trace provider is disabled", () => {
@@ -2518,6 +2596,8 @@ describe("App", () => {
     const editor = editorHeading.closest("section");
     expect(editor).not.toBeNull();
     const form = within(editor as HTMLElement);
+    expect(form.getByLabelText("Service id")).toBeDisabled();
+    expect(form.getByLabelText("Name")).toHaveFocus();
 
     const textUpdates: Array<[string, string]> = [
       ["Name", "Payments Updated"],
@@ -2648,10 +2728,19 @@ describe("App", () => {
     expect(searchSection).not.toBeNull();
     const search = within(searchSection as HTMLElement);
     fireEvent.change(search.getByLabelText("Keyword"), { target: { value: "payments" } });
+    const toggle = search.getByRole("button", { name: "More filters" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(search.queryByRole("combobox", { name: "Registry" })).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
     fireEvent.change(search.getByLabelText("Environment"), { target: { value: "prod" } });
     fireEvent.change(search.getByLabelText("Registry"), { target: { value: "healthy" } });
     fireEvent.change(search.getByLabelText("Runtime Health"), { target: { value: "stale" } });
     fireEvent.change(search.getByLabelText("Tag"), { target: { value: "core" } });
+    fireEvent.keyDown(search.getByLabelText("Tag"), { key: "Escape" });
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveTextContent("More filters (3)");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(search.getByRole("button", { name: "Search Services" }));
     expect(await search.findByText("matched fields: structured filters only")).toBeInTheDocument();
 
@@ -2662,6 +2751,10 @@ describe("App", () => {
     fireEvent.click(search.getByRole("button", { name: "Clear" }));
     expect(search.getByLabelText("Keyword")).toHaveValue("");
     expect(search.queryByText("Unable to search services.")).not.toBeInTheDocument();
+    expect(toggle).toHaveTextContent(/^More filters$/);
+    fireEvent.click(toggle);
+    expect(search.getByLabelText("Tag")).toHaveValue("");
+    expect(search.getByLabelText("Environment")).toHaveValue("prod");
   });
 
   it("keeps the edit context visible when service deletion fails", async () => {

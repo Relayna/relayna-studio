@@ -42,8 +42,12 @@ export function ServicesPage() {
   const scopedServices = servicesState.services.filter((service) => !environment || service.environment === environment);
   const searchVersion = useRef(0);
   const { isAdmin } = useStudioAuth();
-  const profilesState = useObservabilityProfiles(isAdmin);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filterToggle = useRef<HTMLButtonElement>(null);
   const [showEditor, setShowEditor] = useState(false);
+  const profilesState = useObservabilityProfiles(isAdmin && (setupOpen || showEditor));
+  const editorOpener = useRef<HTMLButtonElement | null>(null);
   const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ServiceDraft>(servicesState.emptyDraft);
   const editorRef = useRef<HTMLDivElement | null>(null);
@@ -74,7 +78,8 @@ export function ServicesPage() {
     servicesState.clearMessages();
   }
 
-  function startEdit(service: ServiceRecord) {
+  function startEdit(service: ServiceRecord, opener: HTMLButtonElement) {
+    editorOpener.current = opener;
     setShowEditor(true);
     setEditingServiceId(service.service_id);
     setDraft(servicesState.serviceToDraft(service));
@@ -83,6 +88,7 @@ export function ServicesPage() {
 
   function closeEditor() {
     setShowEditor(false);
+    editorOpener.current?.focus();
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -164,6 +170,7 @@ export function ServicesPage() {
     setSearchResults(null);
   }
 
+  const activeFilterCount = [searchDraft.status, searchDraft.health, searchDraft.tag.trim()].filter(Boolean).length;
   const unreachableCount = scopedServices.filter((service) => service.health?.overall_status === "unreachable").length;
   const staleOrDegradedCount = scopedServices.filter((service) =>
     service.health ? ["stale", "degraded"].includes(service.health.overall_status) : false,
@@ -172,8 +179,8 @@ export function ServicesPage() {
 
   useEffect(() => {
     if (showEditor) {
-      editorRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
-      editorRef.current?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+      editorRef.current?.scrollIntoView?.({ block: "start" });
+      editorRef.current?.querySelector<HTMLInputElement>("input:enabled")?.focus({ preventScroll: true });
     }
   }, [editingServiceId, showEditor]);
 
@@ -182,16 +189,27 @@ export function ServicesPage() {
       {servicesState.error ? <NoticeBanner tone="error">{servicesState.error}</NoticeBanner> : null}
       {servicesState.notice ? <NoticeBanner>{servicesState.notice}</NoticeBanner> : null}
 
-      {isAdmin && <ObservabilityProfileManager state={profilesState} />}
       <SectionCard
         title="Registry Overview"
         subtitle="Registered services and their current health."
         className="studio-section-card--compact"
         action={
-          <button type="button" onClick={() => void servicesState.reload()} style={secondaryButtonStyle}>
-            <StudioIcon name="refresh" />
-            Reload List
-          </button>
+          <div className="studio-action-row">
+            <button type="button" onClick={() => void servicesState.reload()} style={secondaryButtonStyle}>
+              <StudioIcon name="refresh" />
+              Reload List
+            </button>
+            <button
+              type="button"
+              aria-expanded={setupOpen}
+              aria-controls="service-setup"
+              onClick={() => setSetupOpen(!setupOpen)}
+              style={secondaryButtonStyle}
+            >
+              Service setup
+              <StudioIcon name={setupOpen ? "clear" : "next"} />
+            </button>
+          </div>
         }
       >
         <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
@@ -202,32 +220,43 @@ export function ServicesPage() {
         </div>
       </SectionCard>
 
-      <details><summary>Gateway setup and export</summary>      <SectionCard
-        title="Gateway Import"
-        subtitle="Export registered services for Gateway Admin."
-        className="studio-section-card--compact"
-        action={
-          <a href="/studio/gateway/services" style={{ ...secondaryButtonStyle, textDecoration: "none" }}>
-            <StudioIcon name="open" />
-            Open Export
-          </a>
-        }
-      >
-        <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
-          <MetricCard label="Exportable" value={String(scopedServices.length)} className="studio-metric-card--compact" />
-          <MetricCard label="Route Prefix" value="/services/*" className="studio-metric-card--compact" />
-          <MetricCard label="Owner" value="Gateway" className="studio-metric-card--compact" />
-          <MetricCard label="Credentials" value="Excluded" className="studio-metric-card--compact" />
-        </div>
-      </SectionCard></details>
+      <div id="service-setup" className="studio-stack-sm" hidden={!setupOpen}>
+        {isAdmin && setupOpen && <ObservabilityProfileManager state={profilesState} />}
+        <SectionCard
+          title="Gateway Import"
+          subtitle="Export registered services for Gateway Admin."
+          className="studio-section-card--compact"
+          action={
+            <a href="/studio/gateway/services" style={{ ...secondaryButtonStyle, textDecoration: "none" }}>
+              <StudioIcon name="open" />
+              Open Export
+            </a>
+          }
+        >
+          <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
+            <MetricCard label="Exportable" value={String(scopedServices.length)} className="studio-metric-card--compact" />
+            <MetricCard label="Route Prefix" value="/services/*" className="studio-metric-card--compact" />
+            <MetricCard label="Owner" value="Gateway" className="studio-metric-card--compact" />
+            <MetricCard label="Credentials" value="Excluded" className="studio-metric-card--compact" />
+          </div>
+        </SectionCard>
+      </div>
 
       <SectionCard
         title="Service Search"
-        subtitle="Find services by name, id, environment, registry state, runtime health, or tag."
         className="studio-section-card--compact"
       >
-        <form onSubmit={handleServiceSearch} className="studio-form-grid studio-form-grid--service-search">
-          <label className="studio-filter-field studio-filter-field--wide">
+        <form
+          className="studio-service-search"
+          onSubmit={handleServiceSearch}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && filtersOpen) {
+              setFiltersOpen(false);
+              filterToggle.current?.focus();
+            }
+          }}
+        >
+          <label className="studio-filter-field">
             <span>Keyword</span>
             <input
               value={searchDraft.query}
@@ -236,55 +265,68 @@ export function ServicesPage() {
               style={inputStyle}
             />
           </label>
-          <label className="studio-filter-field">
-            <span>Environment</span>
-            <input
-              value={environment}
-              onChange={(event) => { const params = new URLSearchParams(scopeParams); if (event.target.value) params.set("environment", event.target.value); else params.delete("environment"); setScopeParams(params); }}
-              placeholder="mock, prod"
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>Registry</span>
-            <select
-              value={searchDraft.status}
-              onChange={(event) => setSearchDraft((current) => ({ ...current, status: event.target.value }))}
-              style={inputStyle}
-            >
-              <option value="">Any registry state</option>
-              <option value="registered">Registered</option>
-              <option value="healthy">Healthy</option>
-              <option value="unavailable">Unavailable</option>
-              <option value="disabled">Disabled</option>
-            </select>
-          </label>
-          <label className="studio-filter-field">
-            <span>Runtime Health</span>
-            <select
-              value={searchDraft.health}
-              onChange={(event) => setSearchDraft((current) => ({ ...current, health: event.target.value }))}
-              style={inputStyle}
-            >
-              <option value="">Any health</option>
-              <option value="healthy">Healthy</option>
-              <option value="degraded">Degraded</option>
-              <option value="stale">Stale</option>
-              <option value="unreachable">Unreachable</option>
-              <option value="disabled">Disabled</option>
-              <option value="unknown">Unknown</option>
-            </select>
-          </label>
-          <label className="studio-filter-field">
-            <span>Tag</span>
-            <input
-              value={searchDraft.tag}
-              onChange={(event) => setSearchDraft((current) => ({ ...current, tag: event.target.value }))}
-              placeholder="core, checkout"
-              style={inputStyle}
-            />
-          </label>
-          <div className="studio-search-actions">
+          <button
+            type="button"
+            ref={filterToggle}
+            aria-expanded={filtersOpen}
+            aria-controls="service-filters"
+            onClick={() => setFiltersOpen(!filtersOpen)}
+            style={secondaryButtonStyle}
+          >
+            <StudioIcon name="filter" />
+            More filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
+          </button>
+          <div id="service-filters" className="studio-form-grid studio-form-grid--service-search" hidden={!filtersOpen}>
+            <label className="studio-filter-field">
+              <span>Environment</span>
+              <input
+                value={environment}
+                onChange={(event) => { const params = new URLSearchParams(scopeParams); if (event.target.value) params.set("environment", event.target.value); else params.delete("environment"); setScopeParams(params); }}
+                placeholder="mock, prod"
+                style={inputStyle}
+              />
+            </label>
+            <label className="studio-filter-field">
+              <span>Registry</span>
+              <select
+                value={searchDraft.status}
+                onChange={(event) => setSearchDraft((current) => ({ ...current, status: event.target.value }))}
+                style={inputStyle}
+              >
+                <option value="">Any registry state</option>
+                <option value="registered">Registered</option>
+                <option value="healthy">Healthy</option>
+                <option value="unavailable">Unavailable</option>
+                <option value="disabled">Disabled</option>
+              </select>
+            </label>
+            <label className="studio-filter-field">
+              <span>Runtime Health</span>
+              <select
+                value={searchDraft.health}
+                onChange={(event) => setSearchDraft((current) => ({ ...current, health: event.target.value }))}
+                style={inputStyle}
+              >
+                <option value="">Any health</option>
+                <option value="healthy">Healthy</option>
+                <option value="degraded">Degraded</option>
+                <option value="stale">Stale</option>
+                <option value="unreachable">Unreachable</option>
+                <option value="disabled">Disabled</option>
+                <option value="unknown">Unknown</option>
+              </select>
+            </label>
+            <label className="studio-filter-field">
+              <span>Tag</span>
+              <input
+                value={searchDraft.tag}
+                onChange={(event) => setSearchDraft((current) => ({ ...current, tag: event.target.value }))}
+                placeholder="core, checkout"
+                style={inputStyle}
+              />
+            </label>
+          </div>
+          <div className="studio-action-row">
             <button type="submit" style={primaryButtonStyle}>
               <StudioIcon name="search" />
               Search Services
@@ -831,9 +873,16 @@ export function ServicesPage() {
       <SectionCard
         title="Registered Services"
         subtitle="Open a service to inspect health, activity, topology and failed messages."
-        className="studio-section-card--featured"
+        className="studio-section-card--compact"
         action={isAdmin ? (
-          <button type="button" onClick={startCreate} style={secondaryButtonStyle}>
+          <button
+            type="button"
+            onClick={(event) => {
+              editorOpener.current = event.currentTarget;
+              startCreate();
+            }}
+            style={primaryButtonStyle}
+          >
             <StudioIcon name="add" />
             New Service
           </button>
@@ -883,7 +932,7 @@ export function ServicesPage() {
                             <StudioIcon name="open" />
                             View
                           </Link>
-                          {isAdmin ? <button type="button" onClick={() => startEdit(service)} style={secondaryButtonStyle}>
+                          {isAdmin ? <button type="button" onClick={(event) => startEdit(service, event.currentTarget)} style={secondaryButtonStyle}>
                             <StudioIcon name="edit" />
                             Edit
                           </button> : null}
@@ -923,7 +972,7 @@ export function ServicesPage() {
                     </Link>
                     {isAdmin ? <button
                       type="button"
-                      onClick={() => startEdit(service)}
+                      onClick={(event) => startEdit(service, event.currentTarget)}
                       aria-label={`Edit ${service.service_id}`}
                       style={secondaryButtonStyle}
                     >

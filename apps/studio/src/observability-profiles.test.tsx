@@ -158,6 +158,24 @@ describe("observability profiles", () => {
     expect(screen.getByRole("option", { name: "Unavailable profile — choose another or detach" })).toBeInTheDocument();
   });
 
+  it("shows inventory first and loads setup profiles only on demand", async () => {
+    saved = [profile()];
+    render(<MemoryRouter><ServicesPage /></MemoryRouter>);
+    expect(screen.getAllByRole("heading")[0]).toHaveTextContent("Registry Overview");
+    expect(screen.getByRole("heading", { name: "Registered Services" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Gateway Import" })).not.toBeInTheDocument();
+    expect(api.requestJson).not.toHaveBeenCalled();
+    const setup = screen.getByRole("button", { name: "Service setup" });
+    fireEvent.click(setup);
+    expect(setup).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("link", { name: "Open Export" })).toBeVisible();
+    open();
+    expect(await screen.findByText("Shared loki")).toBeVisible();
+    fireEvent.click(setup);
+    expect(setup).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("heading", { name: "Observability Profiles" })).not.toBeInTheDocument();
+  });
+
   it("integrates with service registration, locks inherited endpoints, clears cross-environment bindings, and hides admin UI for readers", async () => {
     saved = [profile(), profile("prometheus"), profile("tempo")];
     const view = render(<MemoryRouter><ServicesPage /></MemoryRouter>);
@@ -165,12 +183,14 @@ describe("observability profiles", () => {
     await screen.findByRole("option", { name: "Shared loki" });
     change("Loki saved profile", "loki"); change("Prometheus saved profile", "prometheus"); change("Tempo saved profile", "tempo");
     expect(screen.getByLabelText("Log base URL")).toHaveAttribute("readonly");
-    fireEvent.change(screen.getAllByLabelText("Environment")[1], { target: { value: "stage" } });
+    const editor = within(screen.getByRole("heading", { name: "Register Service" }).closest("section")!);
+    fireEvent.change(editor.getByLabelText("Environment"), { target: { value: "stage" } });
     expect(screen.getByLabelText("Loki saved profile")).toHaveValue("");
     expect(screen.getByLabelText("Prometheus saved profile")).toHaveValue("");
     expect(screen.getByLabelText("Tempo saved profile")).toHaveValue("");
     view.unmount(); auth.isAdmin = false;
     render(<MemoryRouter><ServicesPage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "Service setup" }));
     expect(screen.queryByText("Observability Profiles")).not.toBeInTheDocument();
   });
 });
