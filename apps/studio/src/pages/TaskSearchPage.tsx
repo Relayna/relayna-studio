@@ -17,6 +17,27 @@ import {
 } from "../ui";
 import type { StudioTaskSearchQuery, StudioTaskSearchResponse } from "../types";
 
+// Keep the absolute instant in query state until the operator edits a field.
+// Reconstructing it from the local display loses the second hour of a DST fold.
+function localField(value?: string) {
+  if (!value || !/(Z|[+-]\d{2}:\d{2})$/i.test(value)) return value || "";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, -1);
+}
+
+function utcInstant(value: string) {
+  // Older bookmarks and saved searches used offset-free datetime-local values.
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)(Z|[+-]\d{2}:\d{2})?$/i.exec(value);
+  const date = new Date(value);
+  if (!match || !Number.isFinite(date.getTime())) return null;
+  const instant = date.toISOString();
+  const wallTime = match[1];
+  // Date silently normalizes invalid dates and skipped hours at DST transitions.
+  const normalized = match[2] ? new Date(wallTime + "Z").toISOString() : localField(instant);
+  return normalized.startsWith(wallTime) ? instant : null;
+}
+
 function buildInitialQuery(searchParams: URLSearchParams): StudioTaskSearchQuery {
   return {
     service_id: searchParams.get("service_id") || "",
@@ -44,10 +65,36 @@ export function TaskSearchPage() {
 
   const backServiceId = useMemo(() => searchParams.get("service_id") || query.service_id || "", [query.service_id, searchParams]);
 
+  function normalizeWindow(params: URLSearchParams) {
+    const from = params.get("from");
+    const to = params.get("to");
+    const start = from && utcInstant(from);
+    const end = to && utcInstant(to);
+    const invalid = (from && !start) || (to && !end);
+    if (invalid || (start && end && start > end)) {
+      requestVersion.current++;
+      setResult(null);
+      setLoading(false);
+      setError(invalid ? "Choose valid dates and times in the displayed time zone." : "From must be earlier than or equal to To.");
+      return null;
+    }
+    const normalized = new URLSearchParams(params);
+    if (start) normalized.set("from", start);
+    if (end) normalized.set("to", end);
+    return normalized;
+  }
+
   useEffect(() => {
     if (services.loading && environment) return;
     const next = buildInitialQuery(searchParams);
     setQuery(next);
+    setError(null);
+    const normalized = normalizeWindow(searchParams);
+    if (!normalized) return;
+    if (normalized.toString() !== searchParams.toString()) {
+      setSearchParams(normalized, { replace: true });
+      return;
+    }
     if (Object.entries(next).some(([key, value]) => !["limit", "cursor"].includes(key) && value)) void loadSearch(next);
     else { requestVersion.current++; setResult(null); setLoading(false); }
     return () => { requestVersion.current++; };
@@ -61,8 +108,10 @@ export function TaskSearchPage() {
         nextParams.set(key, value.trim());
       }
     }
-    if (nextParams.toString() === searchParams.toString()) void loadSearch(nextQuery);
-    else setSearchParams(nextParams);
+    const normalized = normalizeWindow(nextParams);
+    if (!normalized) return;
+    if (normalized.toString() === searchParams.toString()) void loadSearch(buildInitialQuery(normalized));
+    else setSearchParams(normalized);
   }
 
   async function loadSearch(nextQuery: StudioTaskSearchQuery) {
@@ -113,11 +162,11 @@ export function TaskSearchPage() {
 
   return (
     <div className="studio-stack-lg">
-      {error ? <NoticeBanner tone="error">{error}</NoticeBanner> : null}
+      {error ? <NoticeBanner tone="error"><span role="alert">{error}</span></NoticeBanner> : null}
 
       <SectionCard
         title="Task Search"
-        subtitle="Find a task by its ID, correlation, status or time window."
+        subtitle={`Find a task by its ID, correlation, status or time window. Local time zone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`}
         action={
           backServiceId ? (
             <Link to={`/services/${encodeURIComponent(backServiceId)}`} style={{ ...secondaryButtonStyle, textDecoration: "none" }}>
@@ -177,7 +226,8 @@ export function TaskSearchPage() {
             <span>From (local time)</span>
             <input
               type="datetime-local"
-              value={query.from || ""}
+              step="any"
+              value={localField(query.from)}
               onChange={(event) => setQuery((current) => ({ ...current, from: event.target.value }))}
               style={inputStyle}
             />
@@ -186,7 +236,8 @@ export function TaskSearchPage() {
             <span>To (local time)</span>
             <input
               type="datetime-local"
-              value={query.to || ""}
+              step="any"
+              value={localField(query.to)}
               onChange={(event) => setQuery((current) => ({ ...current, to: event.target.value }))}
               style={inputStyle}
             />
@@ -207,7 +258,7 @@ export function TaskSearchPage() {
           </div>
         </form>
 
-        {savedSearches.length ? <label className="studio-filter-field"><span>Saved searches</span><select style={inputStyle} value="" onChange={(event) => setSearchParams(new URLSearchParams(event.target.value))}><option value="">Load a saved search</option>{savedSearches.map((saved) => <option key={saved} value={saved}>{decodeURIComponent(saved.split("&").join(" · "))}</option>)}</select></label> : null}
+        {savedSearches.length ? <label className="studio-filter-field"><span>Saved searches</span><select style={inputStyle} value="" onChange={(event) => setSearchParams(new URLSearchParams(event.target.value))}><option value="">Load a saved search</option>{savedSearches.map((saved) => <option key={saved} value={saved}>{Array.from(new URLSearchParams(saved), ([name, value]) => `${name}=${value}`).join(" · ")}</option>)}</select></label> : null}
         {loading ? <p style={mutedTextStyle}>Searching retained task summaries...</p> : null}
         {!loading && result ? (
           <div className="studio-stack-md">
