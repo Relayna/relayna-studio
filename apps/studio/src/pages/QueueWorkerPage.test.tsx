@@ -246,7 +246,7 @@ describe("queue and worker cockpit", () => {
     });
     expect(screen.queryByText("orders.tasks")).not.toBeInTheDocument();
   });
-  it("discloses registry failures and an empty scope", () => {
+  it("discloses registry failures without claiming the scope is empty", () => {
     registry.mockReturnValue({
       services: [],
       loading: false,
@@ -256,7 +256,7 @@ describe("queue and worker cockpit", () => {
     expect(
       screen.getByText(/Registry unavailable: registry failed/),
     ).toBeInTheDocument();
-    expect(screen.getByText("No services in this scope")).toBeInTheDocument();
+    expect(screen.queryByText("No services in this scope")).not.toBeInTheDocument();
     expect(fetcher).not.toHaveBeenCalled();
   });
   it("automatically refreshes visible pages", async () => {

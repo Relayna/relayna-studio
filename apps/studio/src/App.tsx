@@ -1,9 +1,9 @@
-import { lazy, Suspense } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { lazy, Suspense, type ReactNode } from "react";
+import { BrowserRouter, Navigate, Route, Routes, useSearchParams } from "react-router-dom";
 
-import { StudioServicesProvider } from "./services-context";
+import { StudioServicesProvider, useStudioServices } from "./services-context";
 import { StudioAuthProvider } from "./auth-context";
-import { AppChrome, AppHeader } from "./ui";
+import { AppChrome, AppHeader, NoticeBanner, secondaryButtonStyle } from "./ui";
 
 const QueueWorkerPage = lazy(() => import("./pages/QueueWorkerPage").then((module) => ({ default: module.QueueWorkerPage })));
 const DlqPage = lazy(() => import("./pages/DlqPage").then((module) => ({ default: module.DlqPage })));
@@ -36,6 +36,23 @@ const RecoveryCenterPage = lazy(() => import("./pages/RecoveryCenterPage").then(
 
 const HealthPage = lazy(() => import("./pages/HealthPage").then((module) => ({ default: module.HealthPage })));
 
+// Environment-scoped queries enumerate the registry. An unavailable registry
+// must never turn into a successful query against zero services.
+function ScopedTasks({ children }: { children: ReactNode }) {
+  const [params] = useSearchParams();
+  const registry = useStudioServices();
+  if (params.get("environment") && !registry.updatedAt) {
+    if (registry.loading) return <p role="status">Loading service registry…</p>;
+    return (
+      <NoticeBanner tone="error">
+        <p role="alert">Cannot determine which services to search. {registry.error}</p>
+        <button type="button" style={secondaryButtonStyle} onClick={() => void registry.reload()}>Retry registry</button>
+      </NoticeBanner>
+    );
+  }
+  return children;
+}
+
 export function App() {
   return (
     <StudioAuthProvider>
@@ -52,11 +69,11 @@ export function App() {
                 <Route path="/services/:serviceId/topology" element={<TopologyPage />} />
                 <Route path="/services/:serviceId/load-tests" element={<LoadTestingPage />} />
                 <Route path="/services/:serviceId/dlq" element={<DlqPage />} />
-                <Route path="/failed-tasks" element={<FailedTasksPage />} />
+                <Route path="/failed-tasks" element={<ScopedTasks><FailedTasksPage /></ScopedTasks>} />
                 <Route path="/incidents" element={<IncidentInboxPage />} />
                 <Route path="/recovery" element={<RecoveryCenterPage />} />
                 <Route path="/recovery/:planId" element={<RecoveryCenterPage />} />
-                <Route path="/tasks/search" element={<TaskSearchPage />} />
+                <Route path="/tasks/search" element={<ScopedTasks><TaskSearchPage /></ScopedTasks>} />
                 <Route path="/tasks/:serviceId/:taskId" element={<TaskDetailPage />} />
                 <Route path="/reliability" element={<ReliabilityPage />} />
 

@@ -22,6 +22,7 @@ export function OverviewPage() {
   const scopedServices = environment
     ? servicesState.services.filter((service) => service.environment === environment)
     : servicesState.services;
+  const hasSnapshot = Boolean(servicesState.updatedAt);
   const incidents = scopedServices.filter((service) =>
     incidentStatuses.has(service.health?.overall_status || "unknown"),
   );
@@ -33,7 +34,18 @@ export function OverviewPage() {
 
   return (
     <div className="studio-stack-lg">
-      {servicesState.error ? <NoticeBanner tone="error">{servicesState.error}</NoticeBanner> : null}
+      {servicesState.error ? (
+        <NoticeBanner tone="error">
+          <div role="alert">
+            <strong>{hasSnapshot ? "Service health may be stale" : "Service health unavailable"}</strong>
+            <p>{servicesState.error}</p>
+            {hasSnapshot ? <p>Showing the last successful registry refresh from {formatTimestamp(servicesState.updatedAt)}.</p> : null}
+          </div>
+          <button type="button" style={secondaryButtonStyle} disabled={servicesState.loading} onClick={() => void servicesState.reload()}>
+            Retry registry
+          </button>
+        </NoticeBanner>
+      ) : null}
 
       <section className="studio-operations-header" aria-labelledby="operations-title">
         <div>
@@ -53,12 +65,14 @@ export function OverviewPage() {
         </div>
       </section>
 
-      <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
-        <MetricCard label="Scoped services" value={String(scopedServices.length)} className="studio-metric-card--compact" />
-        <MetricCard label="Needs attention" value={String(incidents.length)} className="studio-metric-card--compact" />
-        <MetricCard label="Healthy" value={String(healthy)} className="studio-metric-card--compact" />
-        <MetricCard label="Unknown" value={String(unknown)} className="studio-metric-card--compact" />
-      </div>
+      {hasSnapshot ? (
+        <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
+          <MetricCard label="Scoped services" value={String(scopedServices.length)} className="studio-metric-card--compact" />
+          <MetricCard label="Needs attention" value={String(incidents.length)} className="studio-metric-card--compact" />
+          <MetricCard label="Healthy" value={String(healthy)} className="studio-metric-card--compact" />
+          <MetricCard label="Unknown" value={String(unknown)} className="studio-metric-card--compact" />
+        </div>
+      ) : null}
 
       <SectionCard
         title="Service incidents"
@@ -70,8 +84,8 @@ export function OverviewPage() {
           </Link>
         }
       >
-        {servicesState.loading ? <p>Loading service health…</p> : null}
-        {!servicesState.loading && !incidents.length ? (
+        {servicesState.loading ? <p role="status">Loading service health…</p> : null}
+        {hasSnapshot && !servicesState.loading && !servicesState.error && !incidents.length ? (
           <EmptyState
             title="No active service incidents"
             body="No degraded, stale, or unreachable services are visible in the selected environment."
