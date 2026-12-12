@@ -432,9 +432,14 @@ button:hover {
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
 }
 
-.studio-form-grid--task-search {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+.studio-form-grid.studio-form-grid--task-search {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
 }
+
+.studio-search-options { grid-column: 1 / -1; }
+.studio-search-options summary { cursor: pointer; color: var(--studio-primary); width: fit-content; }
+.studio-search-options[open] summary { margin-bottom: 12px; }
 
 .studio-service-search {
   display: grid;
@@ -729,8 +734,9 @@ button:hover {
 
 .studio-search-actions {
   display: grid;
-  grid-column: span 2;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-column: 3;
+  grid-row: 1;
+  grid-template-columns: repeat(3, auto);
   gap: 10px;
 }
 
@@ -979,9 +985,20 @@ button:hover {
     grid-column: auto;
   }
 
-  .studio-search-actions {
-    grid-column: auto;
+  .studio-form-grid.studio-form-grid--task-search {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
+
+  .studio-search-actions {
+    display: flex;
+    flex-wrap: wrap;
+    grid-column: 1 / -1;
+    grid-row: auto;
+    gap: 6px;
+  }
+
+  .studio-search-actions button { flex: 1 1 auto; padding-inline: 8px; }
 
   .studio-desktop-only {
     display: none;
@@ -1436,3 +1453,32 @@ summary { cursor: pointer; font-weight: 600; padding: 12px 4px; }
 .studio-doctor-json { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
 
 .observability-profile-fields > label { display: grid; gap: 6px; min-width: 0; }
+
+@media (max-width: 600px) {
+  .studio-inventory { gap: 12px; }
+  .studio-inventory > .studio-section-card > .studio-section-header .studio-section-subtitle { display: none; }
+  .studio-inventory > .studio-section-card > .studio-section-header {
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .studio-inventory .studio-metrics-grid--compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .studio-inventory .studio-metric-card--compact {
+    min-height: 42px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 9px;
+  }
+  .studio-inventory .studio-metric-card--compact .studio-metric-card__value {
+    margin: 0;
+    font-size: 1rem;
+  }
+  .studio-service-search { grid-template-columns: minmax(0, 1fr) auto; }
+  .studio-service-search > .studio-filter-field { grid-column: 1; }
+  .studio-service-search > button { grid-column: 2; }
+}

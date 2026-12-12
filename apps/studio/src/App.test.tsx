@@ -3227,6 +3227,7 @@ describe("App", () => {
 
     fireEvent.change(await screen.findByLabelText("Service ID"), { target: { value: "payments-api" } });
     fireEvent.change(screen.getByLabelText("Task ID"), { target: { value: "task-123" } });
+    fireEvent.click(screen.getByText("More filters"));
     fireEvent.change(screen.getByLabelText("Correlation ID"), { target: { value: "corr-123" } });
     fireEvent.change(screen.getByLabelText("Status"), { target: { value: "running" } });
     fireEvent.change(screen.getByLabelText("Stage"), { target: { value: "authorize" } });

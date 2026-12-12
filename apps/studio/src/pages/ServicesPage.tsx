@@ -39,6 +39,7 @@ export function ServicesPage() {
   const [scopeParams, setScopeParams] = useSearchParams();
   const environment = scopeParams.get("environment") || "";
   const servicesState = useStudioServices();
+  const hasSnapshot = Boolean(servicesState.updatedAt);
   const scopedServices = servicesState.services.filter((service) => !environment || service.environment === environment);
   const searchVersion = useRef(0);
   const { isAdmin } = useStudioAuth();
@@ -185,8 +186,8 @@ export function ServicesPage() {
   }, [editingServiceId, showEditor]);
 
   return (
-    <div className="studio-stack-lg">
-      {servicesState.error ? <NoticeBanner tone="error">{servicesState.error}</NoticeBanner> : null}
+    <div className="studio-stack-lg studio-inventory">
+      {servicesState.error ? <NoticeBanner tone="error"><span role="alert">{servicesState.error}</span></NoticeBanner> : null}
       {servicesState.notice ? <NoticeBanner>{servicesState.notice}</NoticeBanner> : null}
 
       <SectionCard
@@ -213,10 +214,10 @@ export function ServicesPage() {
         }
       >
         <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
-          <MetricCard label="Services" value={String(scopedServices.length)} className="studio-metric-card--compact" />
-          <MetricCard label="Unreachable" value={String(unreachableCount)} className="studio-metric-card--compact" />
-          <MetricCard label="Stale / Degraded" value={String(staleOrDegradedCount)} className="studio-metric-card--compact" />
-          <MetricCard label="Disabled" value={String(disabledCount)} className="studio-metric-card--compact" />
+          <MetricCard label="Services" value={hasSnapshot ? String(scopedServices.length) : "—"} className="studio-metric-card--compact" />
+          <MetricCard label="Unreachable" value={hasSnapshot ? String(unreachableCount) : "—"} className="studio-metric-card--compact" />
+          <MetricCard label="Stale / Degraded" value={hasSnapshot ? String(staleOrDegradedCount) : "—"} className="studio-metric-card--compact" />
+          <MetricCard label="Disabled" value={hasSnapshot ? String(disabledCount) : "—"} className="studio-metric-card--compact" />
         </div>
       </SectionCard>
 
@@ -234,7 +235,7 @@ export function ServicesPage() {
           }
         >
           <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
-            <MetricCard label="Exportable" value={String(scopedServices.length)} className="studio-metric-card--compact" />
+            <MetricCard label="Exportable" value={hasSnapshot ? String(scopedServices.length) : "—"} className="studio-metric-card--compact" />
             <MetricCard label="Route Prefix" value="/services/*" className="studio-metric-card--compact" />
             <MetricCard label="Owner" value="Gateway" className="studio-metric-card--compact" />
             <MetricCard label="Credentials" value="Excluded" className="studio-metric-card--compact" />
@@ -889,10 +890,13 @@ export function ServicesPage() {
         ) : null}
       >
         {servicesState.loading ? <p style={mutedTextStyle}>Loading services...</p> : null}
-        {!servicesState.loading && !servicesState.error && servicesState.services.length === 0 ? (
+        {hasSnapshot && !servicesState.loading && !servicesState.error && servicesState.services.length === 0 ? (
           <EmptyState title="No services registered" body="Create the first service entry to give Studio a control-plane inventory." />
         ) : null}
-        {servicesState.services.length > 0 ? (
+        {hasSnapshot && !servicesState.error && servicesState.services.length > 0 && !scopedServices.length ? (
+          <p style={mutedTextStyle}>No services in this environment. Choose another environment to see registered services.</p>
+        ) : null}
+        {scopedServices.length > 0 ? (
           <>
             <div className="studio-table-wrap studio-desktop-only">
               <table className="studio-table">

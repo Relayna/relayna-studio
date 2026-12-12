@@ -66,8 +66,22 @@ describe("Registry availability", () => {
   );
 
   it("keeps the registration prompt hidden when the registry is unavailable", async () => {
-    mount("/services", unavailable);
+    const registry = vi.fn(empty).mockImplementationOnce(unavailable);
+    mount("/services", registry);
     await screen.findByText("Registry unreachable");
+    expect(screen.queryByText("No services registered")).not.toBeInTheDocument();
+    expect(screen.queryByText("0")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Registry unreachable");
+    fireEvent.click(screen.getByRole("button", { name: "Reload List" }));
+    await screen.findByText("No services registered");
+    expect(screen.getAllByText("0").length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("distinguishes an empty environment from an empty registry", async () => {
+    mount("/services?environment=prod", () =>
+      Response.json({ services: [{ service_id: "orders", name: "Orders", environment: "test" }] }),
+    );
+    await screen.findByText(/No services in this environment/);
     expect(screen.queryByText("No services registered")).not.toBeInTheDocument();
   });
 });
