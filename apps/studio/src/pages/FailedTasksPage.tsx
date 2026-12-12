@@ -170,7 +170,10 @@ function FailedTaskList({ environment }: { environment: string }) {
     setError(null);
     try {
       const ids = services.services.filter((service) => service.status !== "disabled" && service.environment === environment && (!nextQuery.service_id || service.service_id === nextQuery.service_id)).map((service) => service.service_id);
-      const payload = environment ? await scopedResults(ids, nextQuery.cursor, Number(nextQuery.limit) || 50, (serviceId, cursor) => fetchFailedTasks({ ...nextQuery, service_id: serviceId, cursor, limit: "50" }), (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks(nextQuery);
+      const payload = environment ? await scopedResults(ids, nextQuery.cursor, Number(nextQuery.limit) || 50, (serviceId, cursor) => {
+        if (version !== listVersion.current) return Promise.resolve({ items: [] });
+        return fetchFailedTasks({ ...nextQuery, service_id: serviceId, cursor, limit: "50" });
+      }, (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks(nextQuery);
       if (version !== listVersion.current) return;
       const visible = payload.items.filter((item) => !environment || services.servicesById.get(item.service_id)?.environment === environment);
       setReadErrors((payload.errors || []).map((item) => `${item.service_id || "Service"}: ${item.detail}`));
