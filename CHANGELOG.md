@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.15.0 - 2026-12-12
+
+- Move section links into collapsible navigation and keep the environment,
+  global search and account tools together. Add a keyboard skip link.
+- Put inventory first in Services. Open **Service setup** for Gateway export
+  and administrator profiles, and **More filters** for secondary criteria.
+- Open failed-task evidence beside the list on desktop and above the results
+  on narrow screens. Highlight the selected row and restore keyboard focus
+  when closing. Show batch actions when an operator selects failures.
+- Show task identity and status before telemetry controls.
+
+Use both Studio 1.15.0 images together. Routes, permissions and storage
+remain compatible with 1.14.1.
+
 ## Studio 1.14.1 - 2026-12-12
 
 - Clear outdated failure details when filters change, and ignore late results

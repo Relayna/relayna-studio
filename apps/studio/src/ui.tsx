@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { NavLink, useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { Link } from "./scoped-link";
 
 import { StudioBrandLogo, StudioThemeToggle } from "./studio-theme";
@@ -928,11 +928,46 @@ export function InlineCodeBox({ value, minHeight = 180, label }: { value: string
 
 export function AppChrome({ children }: { children: ReactNode }) {
   return (
-    <main className="studio-app">
-      <div className="studio-shell">{children}</div>
-    </main>
+    <div className="studio-app">
+      <div className="studio-shell">
+        <a href="#studio-content" className="studio-skip">Skip to workspace</a>
+        <AppHeader />
+        <main id="studio-content" tabIndex={-1}>{children}</main>
+      </div>
+    </div>
   );
 }
+
+const navigationGroups = [
+  {
+    title: "Operations",
+    items: [
+      { path: "/", label: "Overview", icon: "services" },
+      { path: "/services", label: "Services", icon: "topology" },
+      { path: "/queues", label: "Queues & Workers", icon: "tasks" },
+      { path: "/reliability", label: "Reliability", icon: "enable" },
+    ],
+  },
+  {
+    title: "Investigation",
+    items: [
+      { path: "/tasks/search", label: "Task Search", icon: "search" },
+      { path: "/incidents", label: "Incident Inbox", icon: "filter" },
+      { path: "/failed-tasks", label: "Failed Tasks", icon: "dlq" },
+      { path: "/recovery", label: "Recovery", icon: "refresh" },
+    ],
+  },
+  {
+    title: "System",
+    items: [
+      { path: "/health", label: "Health", icon: "health" },
+      { path: "/access", label: "Access", icon: "edit" },
+    ],
+  },
+] as const;
+
+const navigationItems = navigationGroups.flatMap(group => [...group.items]);
+const narrowNavigation = "(max-width: 960px)";
 
 export function AppHeader() {
   const navigate = useNavigate();
@@ -942,6 +977,49 @@ export function AppHeader() {
   const servicesState = useStudioServices();
   const auth = useStudioAuth();
   const [globalQuery, setGlobalQuery] = useState("");
+  const [narrow, setNarrow] = useState(() => Boolean(window.matchMedia?.(narrowNavigation).matches));
+  const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const navigationToggle = useRef<HTMLButtonElement>(null);
+  const navigation = useRef<HTMLElement>(null);
+  const expanded = narrow ? mobileOpen : !collapsed;
+  const activePath = location.pathname.startsWith("/tasks/") ? "/tasks/search" : "/" + location.pathname.split("/")[1];
+  const current = navigationItems.find(item => item.path === activePath);
+  const registryStatus = servicesState.updatedAt
+    ? `Registry updated ${new Date(servicesState.updatedAt).toLocaleString()}`
+    : servicesState.error ? "Registry unavailable" : "Loading registry";
+
+  useEffect(() => {
+    const media = window.matchMedia?.(narrowNavigation);
+    if (!media) return;
+    function resize(event: MediaQueryListEvent) {
+      setNarrow(event.matches);
+      setMobileOpen(false);
+    }
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.key]);
+
+  useEffect(() => {
+    if (mobileOpen) navigation.current?.querySelector<HTMLAnchorElement>('[aria-current]')?.focus();
+  }, [mobileOpen]);
+
+  function toggleNavigation() {
+    if (narrow) setMobileOpen(!mobileOpen);
+    else setCollapsed(!collapsed);
+  }
+
+  function handleEscape(event: KeyboardEvent) {
+    if (event.key === "Escape" && expanded) {
+      toggleNavigation();
+      navigationToggle.current?.focus();
+    }
+  }
+
   const environments = Array.from(new Set([...servicesState.services.map((service) => service.environment), ...(environment ? [environment] : [])])).sort();
   const alertCount = servicesState.services.filter((service) =>
     (!environment || service.environment === environment) && ["degraded", "stale", "unreachable"].includes(service.health?.overall_status || ""),
@@ -954,35 +1032,28 @@ export function AppHeader() {
   }
 
   return (
-    <header className="studio-header">
-      <Link to={scopedPath("/")} className="studio-brand" aria-label="Relayna Studio overview">
-        <span className="studio-brand__identity">
-          <picture>
-            <StudioBrandLogo className="studio-brand__logo" />
-          </picture>
-          <small title={servicesState.updatedAt ? `Registry updated ${new Date(servicesState.updatedAt).toLocaleString()}` : "Loading registry"}>{servicesState.error ? "Registry stale · refresh failed" : "Studio control plane"}</small>
-        </span>
-      </Link>
-      <nav className="studio-primary-nav" aria-label="Primary navigation">
-        <NavLink to={scopedPath("/")} end>
-          Overview
-          {alertCount ? <span className="studio-alert-count" aria-label={`${alertCount} service alerts`}>{alertCount}</span> : null}
-        </NavLink>
-        <NavLink to={scopedPath("/services")}>Services</NavLink>
-        <NavLink to={scopedPath("/queues")}>Queues & Workers</NavLink>
-
-        <NavLink to={scopedPath("/reliability")}>Reliability</NavLink>
-        <NavLink to={scopedPath("/tasks/search")}>Task Search</NavLink>
-        <NavLink to={scopedPath("/incidents")}>Incident Inbox</NavLink>
-        <NavLink to={scopedPath("/failed-tasks")}>
-          Failed Tasks
-
-        </NavLink>
-        <NavLink to={scopedPath("/health")}>Health</NavLink>
-        {auth.isAdmin ? <NavLink to={scopedPath("/access")}>Access</NavLink> : null}
-        <NavLink to={scopedPath("/recovery")}>Recovery</NavLink>
-      </nav>
-      <div className="studio-header__tools">
+    <>
+      <header className="studio-topbar">
+        <Link to="/" className="studio-brand" aria-label="Relayna Studio overview">
+          <StudioBrandLogo className="studio-brand__logo" />
+          <small title={registryStatus}>
+            {servicesState.error ? (servicesState.updatedAt ? "Registry stale · refresh failed" : "Registry unavailable") : "Studio control plane"}
+          </small>
+        </Link>
+        <button
+          ref={navigationToggle}
+          type="button"
+          className="studio-nav-toggle"
+          aria-controls="studio-navigation"
+          aria-expanded={expanded}
+          aria-label={expanded ? "Collapse navigation" : `Expand navigation, current section ${current?.label ?? "Studio"}`}
+          title={expanded ? "Collapse navigation" : "Expand navigation"}
+          onClick={toggleNavigation}
+          onKeyDown={handleEscape}
+        >
+          <StudioIcon name={expanded ? "back" : "tasks"} />
+          {expanded ? narrow && <span>Collapse navigation</span> : <span>{current?.label}</span>}
+        </button>
         <label className="studio-environment-scope">
           <span>Environment</span>
           <select
@@ -1021,8 +1092,38 @@ export function AppHeader() {
           <StudioThemeToggle />
           <button type="button" onClick={() => void auth.signOut()}>Sign out</button>
         </div>
-      </div>
-    </header>
+      </header>
+      <nav
+        id="studio-navigation"
+        aria-label="Primary navigation"
+        className="studio-sidebar"
+        ref={navigation}
+        hidden={!expanded}
+        onKeyDown={handleEscape}
+      >
+        {navigationGroups.map(group => (
+          <div className="studio-nav-group" key={group.title}>
+            <span>{group.title}</span>
+            {group.items.map(item => item.path === "/access" && !auth.isAdmin ? null : (
+              <Link
+                key={item.path}
+                to={item.path}
+                aria-current={activePath === item.path ? "page" : undefined}
+                onClick={() => {
+                  if (narrow) navigationToggle.current?.focus();
+                }}
+              >
+                <StudioIcon name={item.icon} />
+                {item.label}
+                {item.path === "/" && alertCount > 0 && (
+                  <span className="studio-alert-count" aria-label={`${alertCount} service alerts`}>{alertCount}</span>
+                )}
+              </Link>
+            ))}
+          </div>
+        ))}
+      </nav>
+    </>
   );
 }
 

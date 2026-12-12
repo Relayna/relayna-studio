@@ -30,8 +30,13 @@ it("submits, saves and pages the same UTC instants, including a repeated search"
   const end = "2026-04-08T17:15";
   const expected = { from: new Date(start).toISOString(), to: new Date(end).toISOString() };
   expect(screen.getByText(/Local time zone/)).toHaveTextContent(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const filters = screen.getByText("More filters");
+  fireEvent.click(filters);
+  expect(filters.closest("details")).toHaveAttribute("open");
   fireEvent.change(from(), { target: { value: start } });
   fireEvent.change(to(), { target: { value: end } });
+  fireEvent.click(filters);
+  expect(filters).toHaveTextContent("More filters (2 set)");
   submit();
   await screen.findByText("Matches:");
   expect(Object.fromEntries(new URLSearchParams(window.location.search))).toMatchObject(expected);

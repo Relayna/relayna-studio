@@ -3,7 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useSearchParams } from "react-r
 
 import { StudioServicesProvider, useStudioServices } from "./services-context";
 import { StudioAuthProvider } from "./auth-context";
-import { AppChrome, AppHeader, NoticeBanner, secondaryButtonStyle } from "./ui";
+import { AppChrome, NoticeBanner, secondaryButtonStyle } from "./ui";
 
 const QueueWorkerPage = lazy(() => import("./pages/QueueWorkerPage").then((module) => ({ default: module.QueueWorkerPage })));
 const DlqPage = lazy(() => import("./pages/DlqPage").then((module) => ({ default: module.DlqPage })));
@@ -59,7 +59,6 @@ export function App() {
       <BrowserRouter>
         <StudioServicesProvider>
           <AppChrome>
-            <AppHeader />
             <Suspense fallback={<div className="studio-route-loading" role="status">Loading Studio workspace…</div>}>
               <Routes>
                 <Route path="/" element={<OverviewPage />} />

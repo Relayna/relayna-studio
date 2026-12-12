@@ -160,6 +160,7 @@ export function TaskSearchPage() {
     setError(null);
   }
 
+  const additionalFilters = [query.correlation_id, query.status, query.stage, query.from, query.to].filter(Boolean).length;
   return (
     <div className="studio-stack-lg">
       {error ? <NoticeBanner tone="error"><span role="alert">{error}</span></NoticeBanner> : null}
@@ -195,53 +196,58 @@ export function TaskSearchPage() {
               style={inputStyle}
             />
           </label>
-          <label className="studio-filter-field">
-            <span>Correlation ID</span>
-            <input
-              value={query.correlation_id || ""}
-              onChange={(event) => setQuery((current) => ({ ...current, correlation_id: event.target.value }))}
-              placeholder="correlation_id"
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>Status</span>
-            <input
-              value={query.status || ""}
-              onChange={(event) => setQuery((current) => ({ ...current, status: event.target.value }))}
-              placeholder="status"
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>Stage</span>
-            <input
-              value={query.stage || ""}
-              onChange={(event) => setQuery((current) => ({ ...current, stage: event.target.value }))}
-              placeholder="stage"
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>From (local time)</span>
-            <input
-              type="datetime-local"
-              step="any"
-              value={localField(query.from)}
-              onChange={(event) => setQuery((current) => ({ ...current, from: event.target.value }))}
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>To (local time)</span>
-            <input
-              type="datetime-local"
-              step="any"
-              value={localField(query.to)}
-              onChange={(event) => setQuery((current) => ({ ...current, to: event.target.value }))}
-              style={inputStyle}
-            />
-          </label>
+          <details className="studio-search-options">
+            <summary>More filters{additionalFilters ? ` (${additionalFilters} set)` : ""}</summary>
+            <div className="studio-form-grid studio-form-grid--triple">
+              <label className="studio-filter-field">
+                <span>Correlation ID</span>
+                <input
+                  value={query.correlation_id || ""}
+                  onChange={(event) => setQuery((current) => ({ ...current, correlation_id: event.target.value }))}
+                  placeholder="correlation_id"
+                  style={inputStyle}
+                />
+              </label>
+              <label className="studio-filter-field">
+                <span>Status</span>
+                <input
+                  value={query.status || ""}
+                  onChange={(event) => setQuery((current) => ({ ...current, status: event.target.value }))}
+                  placeholder="status"
+                  style={inputStyle}
+                />
+              </label>
+              <label className="studio-filter-field">
+                <span>Stage</span>
+                <input
+                  value={query.stage || ""}
+                  onChange={(event) => setQuery((current) => ({ ...current, stage: event.target.value }))}
+                  placeholder="stage"
+                  style={inputStyle}
+                />
+              </label>
+              <label className="studio-filter-field">
+                <span>From (local time)</span>
+                <input
+                  type="datetime-local"
+                  step="any"
+                  value={localField(query.from)}
+                  onChange={(event) => setQuery((current) => ({ ...current, from: event.target.value }))}
+                  style={inputStyle}
+                />
+              </label>
+              <label className="studio-filter-field">
+                <span>To (local time)</span>
+                <input
+                  type="datetime-local"
+                  step="any"
+                  value={localField(query.to)}
+                  onChange={(event) => setQuery((current) => ({ ...current, to: event.target.value }))}
+                  style={inputStyle}
+                />
+              </label>
+            </div>
+          </details>
           <div className="studio-search-actions">
             <button type="button" style={secondaryButtonStyle} onClick={() => {
               const saved = Array.from(new Set([...savedSearches, searchParams.toString()])).filter(Boolean).slice(-10);

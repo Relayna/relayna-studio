@@ -78,7 +78,12 @@ describes the fixture setup, viewports, and verification.
 
 ![Studio operational overview](assets/images/studio/v1.11.0/overview.png)
 
-The header is available on every page:
+In Studio 1.15.0 the toolbar keeps **Environment**, **Find task** and
+account controls together. On desktop, collapse the sidebar to give the
+workspace more room. At 960 px and below, the navigation button shows the
+current section. Open it to choose another destination. Escape closes the
+menu and restores focus. Keyboard users can choose **Skip to workspace**
+at the start of the page.
 
 | Control | What it does |
 | --- | --- |
@@ -121,7 +126,11 @@ Before you start, confirm these facts:
 
 Choose **Services**. Review **Registry Overview** and the registered-services
 table before creating a duplicate. Use **Service Search** when the registry is
-large.
+large. **More filters** reveals the environment, registry, runtime health
+and tag fields. Open **Service setup** to export the Gateway catalog or,
+as an administrator, manage shared observability profiles. The page loads
+profiles when an administrator opens setup or the registration editor.
+A dash in a health count means the registry has yet to return a snapshot.
 
 ![Studio services registry](assets/images/studio/v1.11.0/services-registry.png)
 
@@ -349,8 +358,9 @@ change is required. See [UI verification evidence](qa/studio-monitor-workspace/R
 
 ![Task Search filters and results](assets/images/studio/v1.11.0/task-search.png)
 
-Use the environment selector and filter by task ID, service ID, correlation ID,
-status, stage or time range. Enter dates in the browser's local time zone.
+Use the environment selector and filter by task ID or service ID.
+**More filters** adds correlation ID, status, stage and time range.
+The count beside it includes criteria that remain set when collapsed. Enter dates in the browser's local time zone.
 For example, 17:00 in Bangkok corresponds to 10:00 UTC on the same day.
 **Search** converts the range to absolute timestamps for the URL and API.
 Older links and saved searches with no offset use the viewer's local time.
@@ -360,6 +370,9 @@ returned cursor without discarding current filters. **Back to Service** appears
 when search was opened from a service.
 
 ### Task detail
+
+Check the status, task identity and failure summary first. The shared
+telemetry window and the cross-service lookup appear below that evidence.
 
 | Control | Effect |
 | --- | --- |
@@ -376,7 +389,7 @@ when search was opened from a service.
 
 ### Incident Inbox
 
-Choose **Incident Inbox** in the header or **Open Incident Inbox** on Overview.
+Choose **Incident Inbox** in navigation or **Open Incident Inbox** on Overview.
 The largest observed failure cohort appears first. Environment scopes the
 backend query; status defaults to open and acknowledged incidents. Cohort pages
 contain at most 100 incidents. The observed-failure total covers the entire
@@ -432,13 +445,24 @@ requires the [Incident Inbox schema migration](studio-persistence.md#incident-in
 
 ### Failed Tasks
 
+Start with service ID, task ID and investigation status. **More filters**
+reveals the queue, DLQ, error type, status, worker and page size. **View**
+highlights a failure and focuses its detail beside the list, or above the
+results at narrow widths. Check the service, task and failure IDs before
+taking action. Use **Close** or Escape in the detail to return focus to
+the selected row.
+
+Administrators can select up to 20 failures for review or up to 200 from a
+single service for a recovery plan. The corresponding bulk action appears
+once a row is checked. Email settings are below the results.
+
 ![Failed-task registry and incident actions](assets/images/studio/v1.11.0/failed-tasks.png)
 
 | Control | Effect |
 | --- | --- |
-| Email notification fields | Configure enabled state, recipient list, retry attempts, base delay, and maximum delay. |
+| Email notification fields | Enable or disable email and set the batch wait interval. |
 | **Save Wait** | Saves the notification retry/wait configuration. |
-| Failure filters | Narrow by service, environment, investigation status, or cursor. |
+| Failure filters | Narrow results within the selected environment. |
 | **Apply Filters** | Closes the earlier detail and reloads the list. Select a current failure before taking an action. |
 | **View** | Opens the failure payload and operator actions. |
 | **Load Next Page** | Follows the failure cursor. |
@@ -837,7 +861,7 @@ the UI should degrade rather than invent client-side service calls.
 The global Failed Tasks page reads `/studio/failed-tasks` through the Studio
 backend and is meant for cross-service terminal failure triage. Operators can
 filter by service, queue, DLQ, task, worker, error type, status,
-investigation-state, failure window, and page size.
+investigation status, and page size.
 
 Each list item keeps the Studio `service_id` attached to the task reference so
 links remain unambiguous in a federated deployment. When the backend returns
