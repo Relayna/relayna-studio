@@ -840,7 +840,7 @@ export function ServicesPage() {
         ) : null}
       >
         {servicesState.loading ? <p style={mutedTextStyle}>Loading services...</p> : null}
-        {!servicesState.loading && servicesState.services.length === 0 ? (
+        {!servicesState.loading && !servicesState.error && servicesState.services.length === 0 ? (
           <EmptyState title="No services registered" body="Create the first service entry to give Studio a control-plane inventory." />
         ) : null}
         {servicesState.services.length > 0 ? (

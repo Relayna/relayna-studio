@@ -309,11 +309,16 @@ export function IncidentInboxPage() {
             <option value="resolved">Resolved</option>
           </select>
         </label>
-        <span>
+        <span role="status">
           {environment || "All environments"}
-          {inbox
-            ? ` · ${inbox.total_incidents} incidents · ${inbox.observed_failures} observed failures in the full scan`
-            : ""}
+          {inbox && (
+            <>
+              {" · "}{inbox.total_incidents} incidents{" · "}
+              {inbox.complete
+                ? `${inbox.observed_failures} observed failures in the full scan`
+                : `At least ${inbox.observed_failures} observed failures in the partial scan`}
+            </>
+          )}
         </span>
       </div>
       {error ? (

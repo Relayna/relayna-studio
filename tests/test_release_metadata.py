@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,19 @@ def run_validator(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProc
         capture_output=True,
         text=True,
     )
+
+
+def test_current_studio_release_has_matching_lockfiles_and_notes(tmp_path: Path) -> None:
+    frontend = REPO_ROOT / "apps/studio"
+    version = json.loads((frontend / "package.json").read_text())["version"]
+    npm_lock = json.loads((frontend / "package-lock.json").read_text())
+    assert npm_lock["version"] == npm_lock["packages"][""]["version"] == version
+    uv_lock = tomllib.loads((REPO_ROOT / "studio/backend/uv.lock").read_text())
+    assert [p["version"] for p in uv_lock["package"] if p["name"] == "relayna-studio"] == [version]
+    notes = tmp_path / "notes.md"
+    result = run_validator(f"studio-v{version}", "--notes-out", str(notes))
+    assert result.returncode == 0, result.stderr
+    assert notes.read_text().strip()
 
 
 @pytest.fixture

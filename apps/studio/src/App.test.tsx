@@ -3147,8 +3147,8 @@ describe("App", () => {
       correlation_id: "corr-123",
       status: "running",
       stage: "authorize",
-      from: "2026-04-08T09:00",
-      to: "2026-04-08T11:00",
+      from: new Date("2026-04-08T09:00").toISOString(),
+      to: new Date("2026-04-08T11:00").toISOString(),
     });
     expect(screen.getByRole("link", { name: "Open Task Detail" })).toBeInTheDocument();
     expect(screen.getByText(/correlation=corr-123/)).toBeInTheDocument();

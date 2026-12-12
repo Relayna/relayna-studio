@@ -227,9 +227,10 @@ button:hover {
   top: 12px;
   z-index: 30;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   min-height: 68px;
-  gap: 18px;
+  gap: 8px 18px;
   margin-top: 12px;
   padding: 10px 14px;
   border: 1px solid var(--studio-border);
@@ -270,8 +271,19 @@ button:hover {
 
 .studio-primary-nav {
   display: flex;
+  order: 3;
+  width: 100%;
+  overflow-x: auto;
   align-items: center;
   gap: 4px;
+}
+
+@media (min-width: 961px) {
+  .studio-brand__identity { padding: 0; }
+  .studio-brand__logo { width: 134px; }
+  .studio-primary-nav { flex-wrap: wrap; }
+  .studio-environment-scope, .studio-user-menu span { max-width: 24vw; min-width: 0; }
+  .studio-environment-scope select { min-width: 0; }
 }
 
 .studio-primary-nav a {
@@ -1110,13 +1122,9 @@ button:hover {
     margin-top: 10px;
     padding: 10px 12px;
     border-radius: 18px;
-    flex-wrap: wrap;
   }
 
   .studio-primary-nav {
-    order: 3;
-    width: 100%;
-    overflow-x: auto;
     padding-bottom: 2px;
   }
 
@@ -1254,7 +1262,9 @@ button:hover {
 .studio-header input, .studio-header select { max-width: 100%; }
 button:disabled { cursor: not-allowed; opacity: .5; }
 input[type="datetime-local"] { min-width: 0; width: 100%; box-sizing: border-box; }
-[data-service-editor] { scroll-margin-top: 110px; }
+/* The editor scrolls to its heading on open. Keep it clear at any zoom level. */
+.studio-shell:has([data-service-editor]) .studio-header { position: static; }
+[data-service-editor] { scroll-margin-top: 12px; }
 @media (max-width: 960px) {
   .studio-environment-scope { display: grid; }
   .studio-header__tools { width: 100%; margin-left: 0; gap: 10px; }

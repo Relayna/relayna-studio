@@ -19,7 +19,7 @@ Update the pinned SDK in `studio/backend/uv.lock` when adopting a new SDK
 revision. Add a `## Studio X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`.
 
 ```sh
-gh workflow run release.yml -f release_tag=studio-v1.14.0
+gh workflow run release.yml -f release_tag=studio-v1.14.1
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -31,6 +31,14 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.14.1
+
+Use matching 1.14.1 Studio images. The SDK stays on the pinned 1.14.0 revision
+and PostgreSQL stays at `0003_recovery`. No configuration change is needed.
+Check that a new time-filtered search opens at the same instant in a second
+time zone. Older links without an offset use the viewer's local clock.
+If you roll back to both 1.14.0 images, re-enter time filters in that UI.
 
 The original [combined release archive](https://github.com/sarattha/relayna/releases) contains existing
 artifacts. The following rollout notes describe those combined releases.

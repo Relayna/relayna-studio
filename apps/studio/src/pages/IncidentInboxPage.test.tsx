@@ -259,6 +259,22 @@ describe("Incident Inbox", () => {
     expect(screen.queryByLabelText("Merge target")).not.toBeInTheDocument();
   });
 
+  it("announces a lower bound rather than a full scan when coverage is incomplete", async () => {
+    mocks.fetchIncidentInbox.mockResolvedValue({
+      ...inbox,
+      complete: false,
+      coverage: [
+        ...coverage,
+        { ...coverage[0], service_id: "orders", status: "truncated" },
+      ],
+    });
+    page();
+    const summary = await screen.findByText(/At least 388 observed failures in the partial scan/);
+    expect(summary).toHaveAttribute("role", "status");
+    expect(screen.getByText(/1\/2 enabled services fully scanned/)).toBeInTheDocument();
+    expect(screen.queryByText(/in the full scan/)).not.toBeInTheDocument();
+  });
+
   it("preserves unavailable and empty states without claiming no failures", async () => {
     mocks.fetchIncidentInbox.mockResolvedValue({
       ...inbox,

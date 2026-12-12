@@ -665,7 +665,7 @@ export function QueueWorkerPage() {
         Refreshes every 30 seconds while visible. A successful snapshot can
         still contain partial, unsupported or unavailable sources.
       </p>
-      {!services.length && !state.loading ? (
+      {!services.length && !state.loading && !state.error ? (
         <EmptyState
           title="No services in this scope"
           body="Select a registered service or change the environment filter to inspect queue and worker evidence."

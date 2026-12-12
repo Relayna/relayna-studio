@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.14.1 - 2026-12-12
+
+- Clear outdated failure details when filters change, and ignore late results
+  from previous selections so actions stay tied to the displayed failure.
+- Convert local Task Search windows to absolute timestamps. Previously saved
+  links without an offset still open in the browser's local time zone.
+- Distinguish a registry outage from an empty result, retain the last successful
+  overview with a warning and retry control, and identify partial incident scans.
+- Keep navigation and account controls within laptop screens and reveal the
+  registration heading and first label when opening the editor.
+
+Deploy both Studio components together. The SDK pin and database revision
+are unchanged.
+
 ## Studio 1.14.0 - 2026-11-28
 
 Studio now builds from its own repository using a pinned Relayna SDK.
