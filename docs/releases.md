@@ -19,7 +19,7 @@ Update the pinned SDK in `studio/backend/uv.lock` when adopting a new SDK
 revision. Add a `## Studio X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`.
 
 ```sh
-gh workflow run release.yml -f release_tag=studio-v1.14.1
+gh workflow run release.yml -f release_tag=studio-v1.15.0
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -31,6 +31,14 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.15.0
+
+Deploy both 1.15.0 images and refresh open browser tabs. Check navigation
+with a keyboard and at a phone width, open **Services** and inspect a failure
+in **Failed Tasks**. Existing bookmarks, user roles and search links still
+work. PostgreSQL remains at `0003_recovery`. To roll back, restore both
+1.14.1 images and refresh the browser.
 
 ## Upgrading to Studio 1.14.1
 
