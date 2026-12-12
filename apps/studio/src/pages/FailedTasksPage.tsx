@@ -60,17 +60,27 @@ export function formatBatchWait(seconds: number) {
   return `${Math.round(seconds / 86400)} days`;
 }
 
+function sameFailure(left: FailedTaskSummary, right: FailedTaskSummary) {
+  return left.service_id === right.service_id && left.failure_id === right.failure_id;
+}
+
 export function FailedTasksPage() {
+  const [params] = useSearchParams();
+  const environment = params.get("environment") || "";
+  // A late write response from another environment must never revive its detail.
+  return <FailedTaskList key={environment} environment={environment} />;
+}
+
+function FailedTaskList({ environment }: { environment: string }) {
   const navigate = useNavigate();
   const [recoveryItems, setRecoveryItems] = useState<FailedTaskSummary[]>([]);
   const { isAdmin, user } = useStudioAuth();
   const services = useStudioServices();
-  const [params] = useSearchParams();
-  const environment = params.get("environment") || "";
   const [checkedFailures, setCheckedFailures] = useState<string[]>([]);
   const [pending, setPending] = useState(false);
   const mutationLock = useRef(false);
   const listVersion = useRef(0);
+  const appliedQuery = useRef(initialQuery);
   const detailVersion = useRef(0);
   const [readErrors, setReadErrors] = useState<string[]>([]);
   const [unavailable, setUnavailable] = useState(false);
@@ -93,10 +103,7 @@ export function FailedTasksPage() {
 
   useEffect(() => {
     if (environment && services.loading) return;
-    const scopedQuery = { ...initialQuery };
-    setQuery(scopedQuery); setSelected(null);
-    setRecoveryItems([]);
-    void load(scopedQuery);
+    void load(appliedQuery.current);
     void loadEmailSettings();
     return () => { listVersion.current++; detailVersion.current++; };
   }, [environment, environment ? services.loading : false]);
@@ -114,21 +121,49 @@ export function FailedTasksPage() {
     }
   }
 
-  async function load(nextQuery: FailedTaskQueryState, append = false) {
+  function clearDetail() {
+    detailVersion.current++;
+    setDetailLoading(false);
+    setSelected(null);
+    setInvestigationNote("");
+    setRetryNote("");
+    setRetryTargetQueue("");
+    setOverridePayload("");
+  }
+
+  function showDetail(detail: FailedTaskDetail) {
+    setSelected(detail);
+    setInvestigationNote(detail.investigation_note || "");
+    setRetryNote(detail.retry_note || "");
+    setRetryTargetQueue(detail.queue_name || "");
+    setOverridePayload("");
+  }
+
+  async function load(nextQuery: FailedTaskQueryState, append = false, refreshed?: FailedTaskDetail) {
     const version = ++listVersion.current;
+    if (!append) {
+      appliedQuery.current = nextQuery;
+      clearDetail();
+      setCheckedFailures([]);
+      setRecoveryItems([]);
+      setItems([]);
+      setNextCursor(null);
+      setReadErrors([]);
+    }
     setLoading(true);
     setError(null);
     try {
       const ids = services.services.filter((service) => service.status !== "disabled" && service.environment === environment && (!nextQuery.service_id || service.service_id === nextQuery.service_id)).map((service) => service.service_id);
       const payload = environment ? await scopedResults(ids, nextQuery.cursor, Number(nextQuery.limit) || 50, (serviceId, cursor) => fetchFailedTasks({ ...nextQuery, service_id: serviceId, cursor, limit: "50" }), (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks(nextQuery);
       if (version !== listVersion.current) return;
-      if (!append) setCheckedFailures([]);
       const visible = payload.items.filter((item) => !environment || services.servicesById.get(item.service_id)?.environment === environment);
       setReadErrors((payload.errors || []).map((item) => `${item.service_id || "Service"}: ${item.detail}`));
       setUnavailable(Boolean(payload.errors?.length && !payload.scanned_services?.length));
       setItems((current) => (append ? [...current, ...visible] : visible));
       setNextCursor(payload.next_cursor || null);
-
+      if (refreshed && selected && sameFailure(refreshed, selected) && visible.some((item) => sameFailure(item, refreshed))) {
+        showDetail(refreshed);
+      }
     } catch (fetchError) {
       if (version !== listVersion.current) return;
       setUnavailable(true);
@@ -139,19 +174,17 @@ export function FailedTasksPage() {
   }
 
   async function openDetail(item: FailedTaskSummary) {
-    const version = ++detailVersion.current;
+    clearDetail();
+    const version = detailVersion.current;
     setDetailLoading(true);
-    setSelected(null);
     setError(null);
     try {
       const detail = await fetchFailedTaskDetail(item.service_id, item.failure_id);
       if (version !== detailVersion.current) return;
-      setSelected(detail);
-      setInvestigationNote(detail.investigation_note || "");
-      setRetryNote(detail.retry_note || "");
-      setRetryTargetQueue(detail.queue_name || "");
-      setOverridePayload("");
+      if (!sameFailure(item, detail)) throw new Error("The returned detail does not match the selected failure.");
+      showDetail(detail);
     } catch (fetchError) {
+      if (version !== detailVersion.current) return;
       setError(fetchError instanceof Error ? fetchError.message : "Unable to load failed task detail.");
     } finally {
       if (version === detailVersion.current) setDetailLoading(false);
@@ -160,9 +193,8 @@ export function FailedTasksPage() {
 
   async function submitFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const nextQuery = { ...query, cursor: null };
-    setQuery(nextQuery);
-    await load(nextQuery);
+    if (mutationLock.current) return;
+    await load(query);
   }
 
   const recoveryFlags = selected && services.servicesById.get(selected.service_id)?.capabilities?.feature_flags;
@@ -188,10 +220,10 @@ export function FailedTasksPage() {
     await mutate(async () => {
       const failures: string[] = [];
       for (const item of targets) {
-        try { await markFailedTaskInvestigated(item.service_id, item.failure_id, { investigated_by: operator, note: investigationNote }); }
+        try { await markFailedTaskInvestigated(item.service_id, item.failure_id, { investigated_by: operator }); }
         catch (error) { failures.push(`${item.failure_id}: ${error instanceof Error ? error.message : "Operation failed"}`); }
       }
-      await load({ ...query, cursor: null });
+      await load(appliedQuery.current);
       if (failures.length) setError(`${targets.length - failures.length} reviewed. ${failures.join("; ")}`);
       else setNotice(`Reviewed ${targets.length} failures.`);
     });
@@ -205,9 +237,7 @@ export function FailedTasksPage() {
       investigated_by: operator,
       note: investigationNote,
     });
-    setSelected(detail);
-    setQuery((current) => ({ ...current, cursor: null }));
-    await load({ ...query, cursor: null });
+    await load(appliedQuery.current, false, detail);
   }
 
   async function uninvestigate() {
@@ -215,9 +245,7 @@ export function FailedTasksPage() {
       return;
     }
     const detail = await markFailedTaskUninvestigated(selected.service_id, selected.failure_id);
-    setSelected(detail);
-    setQuery((current) => ({ ...current, cursor: null }));
-    await load({ ...query, cursor: null });
+    await load(appliedQuery.current, false, detail);
   }
 
   async function retry() {
@@ -242,13 +270,16 @@ export function FailedTasksPage() {
         retried_by: operator,
         note: retryNote,
       });
-      const detail = await fetchFailedTaskDetail(selected.service_id, selected.failure_id);
-      setSelected(detail);
-      setQuery((current) => ({ ...current, cursor: null }));
-    await load({ ...query, cursor: null });
     } catch (retryError) {
       setError(retryError instanceof Error ? retryError.message : "Unable to retry failed task.");
+      return;
     }
+    // The write succeeded. Never leave the old retry controls active if
+    // reading the replacement evidence fails.
+    clearDetail();
+    const detail = await fetchFailedTaskDetail(selected.service_id, selected.failure_id).catch(() => undefined);
+    await load(appliedQuery.current, false, detail);
+    if (!detail) setNotice("Retry submitted. Reopen the failure to check its latest evidence.");
   }
 
   async function remove() {
@@ -256,9 +287,7 @@ export function FailedTasksPage() {
       return;
     }
     await deleteFailedTask(selected.service_id, selected.failure_id);
-    setSelected(null);
-    setQuery((current) => ({ ...current, cursor: null }));
-    await load({ ...query, cursor: null });
+    await load(appliedQuery.current);
   }
 
   function downloadSelected() {
@@ -374,14 +403,14 @@ export function FailedTasksPage() {
             <option value="">All</option>
           </select></label>
           <label className="studio-filter-field"><span>Page size</span><input value={query.limit} onChange={(event) => setQuery((current) => ({ ...current, limit: event.target.value }))} placeholder="50" style={inputStyle} /></label>
-          <button type="submit" style={primaryButtonStyle}>
+          <button type="submit" disabled={pending} style={primaryButtonStyle}>
             <StudioIcon name="filter" />
             Apply Filters
           </button>
         </form>
 
         {loading ? <p style={mutedTextStyle}>Loading failed tasks...</p> : null}
-        {readErrors.length ? <NoticeBanner tone="error"><strong>{unavailable ? "Failed tasks unavailable" : "Partial results"}</strong><ul>{readErrors.map((message) => <li key={message}>{message}</li>)}</ul><button type="button" style={secondaryButtonStyle} disabled={loading} onClick={() => void load({ ...query, cursor: null })}>Retry service reads</button></NoticeBanner> : null}
+        {readErrors.length ? <NoticeBanner tone="error"><strong>{unavailable ? "Failed tasks unavailable" : "Partial results"}</strong><ul>{readErrors.map((message) => <li key={message}>{message}</li>)}</ul><button type="button" style={secondaryButtonStyle} disabled={loading || pending} onClick={() => void load(appliedQuery.current)}>Retry service reads</button></NoticeBanner> : null}
         {!loading && !items.length && !unavailable ? <p style={mutedTextStyle}>{nextCursor ? "No matches on this page in the selected scope. Continue to the next page." : "No failed tasks matched the current filters."}</p> : null}
         {isAdmin ? <button type="button" style={secondaryButtonStyle} disabled={pending || !checkedFailures.length} onClick={() => void reviewSelected()}>Mark selected investigated ({checkedFailures.length}/20)</button> : null}
         {isAdmin ? <div className="studio-action-row"><button type="button" style={primaryButtonStyle} disabled={!recoveryItems.length || pending} onClick={() => navigate(`/recovery${environment ? `?environment=${encodeURIComponent(environment)}` : ""}`, { state: { recovery: { service_id: recoveryItems[0]?.service_id, failure_ids: recoveryItems.map((item) => item.failure_id) } } })}>Prepare recovery ({recoveryItems.length}/200)</button>{recoveryItems.length ? <button type="button" style={secondaryButtonStyle} onClick={() => setRecoveryItems([])}>Clear recovery selection</button> : null}<span className="studio-inline-meta">Recovery selection pins one service and environment.</span></div> : null}
@@ -412,11 +441,8 @@ export function FailedTasksPage() {
             <button
               type="button"
               style={secondaryButtonStyle}
-              onClick={() => {
-                const nextQuery = { ...query, cursor: nextCursor };
-                setQuery(nextQuery);
-                void load(nextQuery, true);
-              }}
+              disabled={loading || pending}
+              onClick={() => void load({ ...appliedQuery.current, cursor: nextCursor }, true)}
             >
               Load Next Page
             </button>
@@ -424,18 +450,18 @@ export function FailedTasksPage() {
         </div>
       </SectionCard>
 
+      {detailLoading ? <p role="status" style={mutedTextStyle}>Loading failure detail…</p> : null}
       {selected ? (
         <SectionCard
           title="Failure Detail"
-          subtitle={`${selected.service_name || selected.service_id} · ${selected.failure_id}`}
+          subtitle={`${selected.service_id} · ${selected.task_id || "unattributed"} · ${selected.failure_id}`}
           action={
-            <button type="button" style={secondaryButtonStyle} disabled={pending} onClick={() => { detailVersion.current++; setSelected(null); }}>
+            <button type="button" style={secondaryButtonStyle} disabled={pending} onClick={clearDetail}>
               <StudioIcon name="clear" />
               Close
             </button>
           }
         >
-          {detailLoading ? <p style={mutedTextStyle}>Loading detail...</p> : null}
           <div className="studio-action-row">
             <button type="button" style={secondaryButtonStyle} onClick={() => void copySelected(selected.body)}>
               <StudioIcon name="copy" />

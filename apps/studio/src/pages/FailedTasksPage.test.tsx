@@ -1,0 +1,133 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { FailedTasksPage } from "./FailedTasksPage";
+
+const api = vi.hoisted(() => ({
+  fetchFailedTaskEmailSettings: vi.fn().mockResolvedValue(null),
+  fetchFailedTasks: vi.fn(),
+  fetchFailedTaskDetail: vi.fn(),
+  markFailedTaskInvestigated: vi.fn(),
+  retryFailedTask: vi.fn(),
+}));
+vi.mock("../api", () => api);
+vi.mock("../auth-context", () => ({
+  useStudioAuth: () => ({ isAdmin: true, user: { email: "admin@example.test" } }),
+}));
+vi.mock("../services-context", () => ({
+  useStudioServices: () => ({
+    services: [],
+    servicesById: new Map([["payments", {
+      environment: "prod",
+      capabilities: { supported_routes: ["failed_tasks.investigate", "failed_tasks.retry", "failed_tasks.delete"] },
+    }]]),
+  }),
+}));
+
+function failure(id: string) {
+  return {
+    service_id: "payments", task_id: "task-" + id, failure_id: id, queue_name: "capture",
+    status: "DLQ", payload_available: true, investigation_status: "unreviewed", retry_status: "not_retried",
+  };
+}
+
+function mount() {
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<MemoryRouter><FailedTasksPage /></MemoryRouter>);
+}
+
+const view = () => screen.findAllByRole("button", { name: /^View/ });
+const apply = () => fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+describe("Failed task identity", () => {
+  it("revokes all actions and selections while replacing results, even on a failed read", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] }).mockRejectedValueOnce(new Error("List unavailable"));
+    api.fetchFailedTaskDetail.mockResolvedValueOnce(failure("A"));
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByText("Failure Detail");
+    fireEvent.click(screen.getByLabelText("Recover A"));
+    fireEvent.click(screen.getByLabelText("Select A"));
+    fireEvent.change(screen.getByPlaceholderText("Task id"), { target: { value: "task-B" } });
+    apply();
+    expect(screen.queryByText("Failure Detail")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Select A")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Prepare recovery \(1/)).not.toBeInTheDocument();
+    await screen.findByText("List unavailable");
+    expect(screen.queryByRole("button", { name: /^View/ })).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])("ignores a late detail after filtering (rejected=%s)", async (rejected) => {
+    let finish!: () => void;
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] }).mockResolvedValueOnce({ items: [failure("B")] });
+    api.fetchFailedTaskDetail.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => rejected ? reject(new Error("Late failure")) : resolve(failure("A"));
+    })).mockResolvedValueOnce(failure("B"));
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByRole("status");
+    fireEvent.change(screen.getByPlaceholderText("Task id"), { target: { value: "task-B" } });
+    apply();
+    fireEvent.click((await view())[0]);
+    await screen.findByText("payments · task-B · B");
+    await act(async () => finish());
+    expect(screen.queryByText("Late failure")).not.toBeInTheDocument();
+    expect(screen.getByText("payments · task-B · B")).toBeInTheDocument();
+  });
+
+  it("rejects evidence returned for a different service with the same failure id", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] });
+    api.fetchFailedTaskDetail.mockResolvedValueOnce({ ...failure("A"), service_id: "different" });
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByText(/does not match the selected failure/);
+    expect(screen.queryByText("Failure Detail")).not.toBeInTheDocument();
+  });
+
+  it("drops a detail absent from the refreshed list and never sends its private note in bulk", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A"), failure("B")] }).mockResolvedValueOnce({ items: [] });
+    api.fetchFailedTaskDetail.mockResolvedValueOnce({ ...failure("A"), investigation_note: "Only A" });
+    api.markFailedTaskInvestigated.mockResolvedValueOnce(failure("B"));
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByDisplayValue("Only A");
+    fireEvent.click(screen.getByLabelText("Select B"));
+    fireEvent.click(screen.getByRole("button", { name: /Mark selected investigated/ }));
+    await screen.findByText("Reviewed 1 failures.");
+    expect(api.markFailedTaskInvestigated).toHaveBeenCalledWith("payments", "B", { investigated_by: "admin@example.test" });
+    expect(screen.queryByText("Failure Detail")).not.toBeInTheDocument();
+  });
+
+  it("does not revive an investigated failure that no longer matches the applied filters", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] }).mockResolvedValueOnce({ items: [failure("B")] });
+    api.fetchFailedTaskDetail.mockResolvedValueOnce(failure("A"));
+    api.markFailedTaskInvestigated.mockResolvedValueOnce({ ...failure("A"), investigation_status: "investigated" });
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByText("Failure Detail");
+    fireEvent.change(screen.getByPlaceholderText("Task id"), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Mark Investigated" }));
+    await screen.findByLabelText("Select B");
+    expect(api.fetchFailedTasks).toHaveBeenLastCalledWith(expect.objectContaining({ task_id: "" }));
+    expect(screen.queryByText("Failure Detail")).not.toBeInTheDocument();
+  });
+
+  it("does not offer another retry when the command succeeds but reading the evidence fails", async () => {
+    api.fetchFailedTasks.mockResolvedValue({ items: [failure("A")] });
+    api.fetchFailedTaskDetail.mockResolvedValueOnce(failure("A")).mockRejectedValueOnce(new Error("offline"));
+    api.retryFailedTask.mockResolvedValueOnce({});
+    mount();
+    fireEvent.click((await view())[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(api.fetchFailedTasks).toHaveBeenCalledTimes(2));
+    await screen.findByText(/Retry submitted/);
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+});
