@@ -46,6 +46,43 @@ afterEach(() => {
 });
 
 describe("Failed task identity", () => {
+  it("moves focus to the matching evidence and restores the exact trigger on dismiss", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A"), failure("B")] });
+    api.fetchFailedTaskDetail.mockResolvedValue(failure("B"));
+    mount();
+    const [first, second] = await view();
+    expect(second).toHaveAccessibleName("View payments failure B");
+    for (const dismiss of ["Close", "Escape"]) {
+      fireEvent.click(second);
+      const panel = await screen.findByRole("region", { name: "Failure B on payments" });
+      expect(panel).toHaveFocus();
+      expect(first).toHaveAttribute("aria-pressed", "false");
+      expect(second).toHaveAttribute("aria-pressed", "true");
+      if (dismiss === "Close") fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      else fireEvent.keyDown(screen.getByLabelText("Investigation note"), { key: "Escape" });
+      expect(panel).not.toBeInTheDocument();
+      expect(second).toHaveFocus();
+      expect(second).toHaveAttribute("aria-pressed", "false");
+    }
+  });
+
+  it("counts collapsed criteria and only offers bulk actions for a selection", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] });
+    mount();
+    await view();
+    const toggle = screen.getByText("More filters");
+    expect(toggle.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(toggle);
+    fireEvent.change(screen.getByLabelText("Queue"), { target: { value: "payments" } });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveTextContent("More filters (1 set)");
+    expect(screen.queryByText(/Mark selected investigated/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Select A"));
+    expect(screen.getByText("Mark selected investigated (1/20)")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Select A"));
+    expect(screen.queryByText(/Mark selected investigated/)).not.toBeInTheDocument();
+  });
+
   it("revokes all actions and selections while replacing results, even on a failed read", async () => {
     api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] }).mockRejectedValueOnce(new Error("List unavailable"));
     api.fetchFailedTaskDetail.mockResolvedValueOnce(failure("A"));

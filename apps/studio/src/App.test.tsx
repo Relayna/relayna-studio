@@ -2851,10 +2851,10 @@ describe("App", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("checkbox", { name: "Recover failure-1" }));
     fireEvent.click(screen.getByRole("button", { name: "Clear recovery selection" }));
-    expect(screen.getByRole("button", { name: "Prepare recovery (0/200)" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /^Prepare recovery/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("checkbox", { name: "Recover failure-1" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Recover failure-1" }));
-    expect(screen.getByRole("button", { name: "Prepare recovery (0/200)" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /^Prepare recovery/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("checkbox", { name: "Recover failure-1" }));
     fireEvent.click(screen.getByRole("button", { name: "Prepare recovery (1/200)" }));
     await screen.findByRole("heading", { name: "Prepare a recovery plan" });
@@ -2872,7 +2872,7 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "Email Notifications" })).toBeInTheDocument();
     expect(await screen.findByText("RuntimeError")).toBeInTheDocument();
     expect(screen.getByText("boom")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    fireEvent.click(screen.getByRole("button", { name: /^View .+ failure / }));
 
     expect(await screen.findByText("Failure Detail")).toBeInTheDocument();
     expect(screen.getByDisplayValue(/task-123/)).toBeInTheDocument();
@@ -2898,7 +2898,7 @@ describe("App", () => {
 
     expect(await screen.findByText("Unable to load email notification settings.")).toBeInTheDocument();
     expect(await screen.findByText("RuntimeError")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    fireEvent.click(screen.getByRole("button", { name: /^View .+ failure / }));
     expect(await screen.findByText("Unable to load failed task detail.")).toBeInTheDocument();
   });
 
@@ -2942,7 +2942,7 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Failed Tasks" })).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "View" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^View .+ failure / }));
     expect(await screen.findByText("Failure Detail")).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText("Optional JSON payload override"), {
@@ -3041,6 +3041,7 @@ describe("App", () => {
     await waitFor(() => expect(listCalls).toBe(2));
 
     fireEvent.change(screen.getByPlaceholderText("Service id"), { target: { value: "payments-api" } });
+    fireEvent.click(screen.getByText("More filters"));
     fireEvent.change(screen.getByPlaceholderText("Queue"), { target: { value: "payments.stage" } });
     fireEvent.change(screen.getByPlaceholderText("DLQ"), { target: { value: "payments.dlq" } });
     fireEvent.change(screen.getByPlaceholderText("Error type"), { target: { value: "RuntimeError" } });
@@ -3052,7 +3053,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
     await waitFor(() => expect(listCalls).toBe(3));
 
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    fireEvent.click(screen.getByRole("button", { name: /^View .+ failure / }));
     expect(await screen.findByText("Failure Detail")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Copy Payload" }));
     fireEvent.click(screen.getByRole("button", { name: "Copy Error" }));
@@ -3931,7 +3932,7 @@ describe("App", () => {
       return original(input, init);
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true); Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
-    render(<App />); fireEvent.click(await screen.findByRole("button", { name: "View" })); await screen.findByText("Failure Detail");
+    render(<App />); fireEvent.click(await screen.findByRole("button", { name: /^View .+ failure / })); await screen.findByText("Failure Detail");
     fireEvent.click(screen.getByRole("button", { name: "Copy Error" })); await screen.findByText("Clipboard unavailable. Use Download JSON instead.");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue("blocked") } });
     fireEvent.click(screen.getByRole("button", { name: "Copy Payload" })); await screen.findByText("Unable to copy. Use Download JSON instead.");

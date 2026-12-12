@@ -1045,15 +1045,6 @@ export function TaskDetailPage() {
         }
       >
         <p role="status" style={mutedTextStyle}>{usesSpooltailHistory ? "Showing broker history. Reload to check for new events." : streamState}</p>
-        <label className="studio-filter-field"><span>Shared telemetry window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
-          const mode = event.target.value as TaskLogWindowMode;
-          if (!mode || !taskDetail) return;
-          setTaskLogWindowMode(mode); setTaskMetricWindowMode(mode);
-          const window = getTaskLogWindowForMode(mode, "", "");
-          if (taskLogs && taskDetail.service.log_config) void loadTaskLogs(serviceId, taskId, taskDetail.task_ref.correlation_id, window);
-          if (taskMetrics && taskDetail.service.metrics_config) void loadTaskMetrics(serviceId, taskId, window);
-        }}><option value="">Choose a shared window</option><option value="auto">Task lifetime</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option></select></label>
-        <button type="button" style={secondaryButtonStyle} disabled={loading} onClick={() => void loadTaskDetail(true)}>Load related tasks across services</button>
         {loading ? <p style={mutedTextStyle}>Loading task detail...</p> : null}
         {!loading && !taskDetail ? <p style={mutedTextStyle}>No task detail is available for this task.</p> : null}
         {taskDetail ? (
@@ -1074,6 +1065,15 @@ export function TaskDetailPage() {
                 <p>{failedTask ? "Inspect timeline and DLQ evidence before retrying." : "Follow live timeline updates for the next transition."}</p>
               </div>
             </section>
+            <label className="studio-filter-field"><span>Shared telemetry window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
+              const mode = event.target.value as TaskLogWindowMode;
+              if (!mode || !taskDetail) return;
+              setTaskLogWindowMode(mode); setTaskMetricWindowMode(mode);
+              const window = getTaskLogWindowForMode(mode, "", "");
+              if (taskLogs && taskDetail.service.log_config) void loadTaskLogs(serviceId, taskId, taskDetail.task_ref.correlation_id, window);
+              if (taskMetrics && taskDetail.service.metrics_config) void loadTaskMetrics(serviceId, taskId, window);
+            }}><option value="">Choose a shared window</option><option value="auto">Task lifetime</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option></select></label>
+            <button type="button" style={secondaryButtonStyle} disabled={loading} onClick={() => void loadTaskDetail(true)}>Load related tasks across services</button>
             <div className="studio-metrics-grid">
               <MetricCard label="Status" value={latestStatusValue} />
               <MetricCard label="History Events" value={String(historyCount)} />
