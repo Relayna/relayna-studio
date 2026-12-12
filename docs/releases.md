@@ -19,7 +19,7 @@ Update the pinned SDK in `studio/backend/uv.lock` when adopting a new SDK
 revision. Add a `## Studio X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`.
 
 ```sh
-gh workflow run release.yml -f release_tag=studio-v1.15.0
+gh workflow run release.yml -f release_tag=studio-v1.16.0
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -31,6 +31,15 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.16.0
+
+Deploy matching 1.16.0 Studio images. Check a service using a shared
+observability profile, run a scoped task search and switch environments
+while a request is in progress. Confirm the new scope supplies the visible
+results. Existing API parameters, saved searches and cursors remain valid.
+The SDK pin and `0003_recovery` schema are unchanged. Both images can be
+reverted to 1.15.0 together.
 
 ## Upgrading to Studio 1.15.0
 
