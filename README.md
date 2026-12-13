@@ -4,7 +4,7 @@ Find a task across Relayna services, follow its execution and decide whether it
 is safe to retry. Studio brings the service registry, task history, telemetry
 and recovery controls into one operator console.
 
-[Try the console](docs/operator-tour.md) · [Start a connected instance](docs/getting-started.md) · [Documentation map](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1160)
+[Try the console](docs/operator-tour.md) · [Documentation site](https://relayna.github.io/relayna-studio/) · [Start a connected instance](docs/getting-started.md) · [Guide index](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1160)
 
 [![Studio Task Detail showing the Reports API timeout, correlation batch-17 and one dead-letter message](docs/assets/images/studio/v1.16.0/task.png)](docs/assets/images/studio/v1.16.0/task.png)
 
