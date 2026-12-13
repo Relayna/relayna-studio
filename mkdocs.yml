@@ -1,5 +1,5 @@
 site_name: Relayna Studio
-site_description: Documentation for Relayna Studio
+site_description: Register services, investigate task failures and verify recovery in Relayna Studio
 repo_url: https://github.com/Relayna/relayna-studio
 repo_name: Relayna/relayna-studio
 theme:
@@ -30,25 +30,41 @@ theme:
         icon: material/weather-sunny
         name: Switch to light mode
   font: false
+plugins:
+  - search
+exclude_docs: |
+  /internal
+  /execplans
+  /qa
+  /overrides
 nav:
   - Overview: index.md
-  - Studio Backend: studio-backend.md
-  - Studio Persistence: studio-persistence.md
-  - Studio Observability Profiles: studio-observability-profiles.md
-  - Studio Frontend: studio-frontend.md
-  - Studio Recovery Center: studio-recovery-center.md
-  - Studio Reliability Goals: studio-reliability.md
-  - Studio Load Testing: studio-load-testing.md
-  - Studio Entra Authentication: studio-entra-auth.md
-  - Studio Entra Deployment Checklist: studio-entra-deployment-checklist.md
-  - AKS Observability: aks-observability.md
-  - Releases: releases.md
+  - Get started:
+      - Local tour and task investigation: operator-tour.md
+      - Start a connected instance: getting-started.md
+  - Operate services:
+      - Frontend and controls: studio-frontend.md
+      - Observability profiles: studio-observability-profiles.md
+      - Recovery Center: studio-recovery-center.md
+      - Reliability goals: studio-reliability.md
+      - Load testing: studio-load-testing.md
+  - Deploy and maintain:
+      - Backend and API: studio-backend.md
+      - Entra authentication: studio-entra-auth.md
+      - Entra deployment checklist: studio-entra-deployment-checklist.md
+      - PostgreSQL and Redis: studio-persistence.md
+      - AKS observability: aks-observability.md
+      - Releases and upgrades: releases.md
 markdown_extensions:
   - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.superfences
+  - pymdownx.tasklist
   - toc:
       permalink: true
-extra_javascript:
-  - https://unpkg.com/mermaid@11/dist/mermaid.min.js
-  - assets/mermaid-init.js
+validation:
+  links:
+    anchors: warn
 extra_css:
   - assets/stylesheets/extra.css

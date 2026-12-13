@@ -1,10 +1,10 @@
 # Recovery Center
 
-Recovery Center is Studio-owned orchestration over the existing single-failure
-retry endpoint. It requires PostgreSQL; Redis-only Studio returns `503` for
-recovery operations. The SDK, task envelopes, and RabbitMQ/Redis formats are
-unchanged. The user explicitly approved this additive production-perimeter
-change; the Studio route, frontend, and feature freeze manifests record it.
+Recovery Center coordinates individual failed-task retries and stores plans
+in PostgreSQL. [Investigate the failure](operator-tour.md#decide-whether-to-retry)
+before preparing a plan. Administrators need a service advertising both
+`failed_tasks.detail` and `failed_tasks.retry`. A retained DLQ message by
+itself is insufficient.
 
 ## Recover a cohort
 

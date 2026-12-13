@@ -76,22 +76,19 @@ send traffic only after `/readyz` succeeds.
 
 ## Alembic operations
 
-Run commands from `studio/backend/` with the database URL set:
-
-```bash
-export RELAYNA_STUDIO_DATABASE_URL='postgresql+asyncpg://user:password@db/relayna_studio'
-make db-current
-make db-upgrade
-make db-downgrade
-```
+From `studio/backend/`, set `RELAYNA_STUDIO_DATABASE_URL` through your
+secret manager. First inspect the target with `make db-current`. For a planned
+upgrade, confirm the target database, backup and release before running
+`make db-upgrade`. Check `make db-current` again. Studio 1.16.0 expects
+`0003_recovery (head)`. A downgrade is a separate destructive rollback.
 
 The backend image contains `alembic`, `alembic.ini`, and all revision files, so
 the same operation can optionally be a one-shot deployment job:
 
 ```bash
 docker run --rm \
-  -e RELAYNA_STUDIO_DATABASE_URL="$RELAYNA_STUDIO_DATABASE_URL" \
-  ghcr.io/relayna/relayna-studio-backend:1.14.0 \
+  -e RELAYNA_STUDIO_DATABASE_URL \
+  ghcr.io/relayna/relayna-studio-backend:1.16.0 \
   alembic upgrade head
 ```
 

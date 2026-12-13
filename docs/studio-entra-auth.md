@@ -1,8 +1,9 @@
 # Studio Entra Authentication
 
-Relayna Studio 1.6.0 requires Microsoft Entra authentication for every human
-user. Authentication is implemented as a backend-for-frontend flow: the Studio
-backend performs the authorization-code exchange and the browser receives only
+Studio defaults to Microsoft Entra authentication for human users.
+For isolated shared sandboxes see [operator login](#sandbox-operator-login).
+
+The Studio backend performs the authorization-code exchange and the browser receives only
 an opaque Studio session cookie. Entra tokens never enter frontend storage.
 
 ## Roles And Account States
@@ -73,15 +74,15 @@ Bootstrap configuration never reactivates a blocked member.
 | `RELAYNA_STUDIO_LOGIN_TTL_SECONDS` | `600` | Single-use login transaction lifetime. |
 | `RELAYNA_STUDIO_SESSION_COOKIE_SECURE` | `true` | Adds the cookie `Secure` attribute; set `false` only for local HTTP. |
 
-See `.env.studio.example` at the repository root for a complete deployment
-template.
+See `.env.studio.example` at the repository root for development placeholders.
+Check [Compose settings](getting-started.md#prepare-the-browser-origin-and-credentials) before use.
 
 ## Route Policy
 
 The following routes intentionally remain outside browser sessions:
 
 - `GET /studio/gateway/services`
-- `POST /studio/ingest/events`
+- `POST /studio/ingest/events` and `POST /studio/ingest/reliability-alerts`
 - `/metrics`
 - `/healthz`, `/readyz`, and `/livez`
 
@@ -96,12 +97,13 @@ screen. It deliberately does not invoke Entra global logout.
 
 ## Local Development With The Gateway Issuer
 
-Use the committed development issuer in the sibling `relayna-gateway` checkout;
-do not add a frontend auth bypass. The issuer has selectable admin and pending
+Use the committed development issuer in the sibling
+[Gateway checkout](https://github.com/Relayna/relayna-gateway). The issuer has selectable admin and pending
 identities and exercises the real Studio callback, token validation, member,
 session, and CSRF paths.
 
-First generate a short-lived Studio certificate in a temporary directory:
+From the Studio repository root, generate a short-lived Studio certificate.
+Use a fresh temporary directory. Stop if the path already exists.
 
 ```bash
 cd ../relayna-gateway
@@ -120,8 +122,9 @@ RELAYNA_DEV_OIDC_BROWSER_REDIRECT_URI=http://127.0.0.1:5173/studio/auth/callback
 node scripts/entra/development-oidc.mjs
 ```
 
-From the Relayna repository, run Redis, the Studio backend with the local
-values in `.env.studio.example`, and the Vite frontend. The issuer's
+In separate terminals at the Studio repository root, follow
+[Run from source](getting-started.md#run-from-source) with dedicated PostgreSQL
+and Redis and the development Entra settings from `.env.studio.example`. The issuer's
 `Gateway Administrator` persona is the bootstrap administrator
 (`gateway.admin@relayna.dev`, object ID ending in `0002`); `Pending Service
 Owner` exercises approval and readonly assignment. Local HTTP requires

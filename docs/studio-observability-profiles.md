@@ -1,7 +1,7 @@
 # Reusable observability profiles
 
 Studio administrators can save Loki, Prometheus, and Tempo connections once and
-select them when registering or editing services. Open **Services → Observability
+select them when registering or editing services. Open **Services → Service setup → Observability
 Profiles → Manage observability profiles** to create, edit, test, or delete a
 connection.
 

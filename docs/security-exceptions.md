@@ -13,7 +13,7 @@ or a dependency-audit exception file here with:
 - tracking link
 - expiration date
 
-## Active Exceptions
+## Historical exceptions
 
 ### GHSA-qwww-vcr4-c8h2
 
@@ -25,7 +25,7 @@ or a dependency-audit exception file here with:
   `react-router` 8.3.0; that release also requires Node 22.22 or newer and
   newer React peer versions. The exception remains narrow: every other high or
   critical npm finding fails CI.
-- Tracking link: https://github.com/sarattha/relayna/pull/111
+- Tracking link: https://github.com/Relayna/relayna/pull/111
 - Expiration date: 2026-08-28
 - Enforcement: `apps/studio/security-audit-exceptions.json` limits npm audit,
   while `.trivyignore.yaml` limits the repository filesystem scan to the Studio

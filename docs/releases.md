@@ -34,12 +34,15 @@ floor and the backend image installs the exact SDK lock.
 
 ## Upgrading to Studio 1.16.0
 
-Deploy matching 1.16.0 Studio images. Check a service using a shared
+[Studio 1.16.0](https://github.com/Relayna/relayna-studio/releases/tag/studio-v1.16.0)
+was published on 2026-12-12. See the [illustrated investigation](operator-tour.md)
+for the interface at this tag. Deploy matching 1.16.0 Studio images.
+Check a service using a shared
 observability profile, run a scoped task search and switch environments
 while a request is in progress. Confirm the new scope supplies the visible
 results. Existing API parameters, saved searches and cursors remain valid.
-The SDK pin and `0003_recovery` schema are unchanged. Both images can be
-reverted to 1.15.0 together.
+The SDK pin and `0003_recovery` schema are unchanged. For rollback, restore
+the previous verified image pair together.
 
 ## Upgrading to Studio 1.15.0
 
@@ -57,7 +60,7 @@ Check that a new time-filtered search opens at the same instant in a second
 time zone. Older links without an offset use the viewer's local clock.
 If you roll back to both 1.14.0 images, re-enter time filters in that UI.
 
-The original [combined release archive](https://github.com/sarattha/relayna/releases) contains existing
+The original [combined release archive](https://github.com/Relayna/relayna/releases) contains existing
 artifacts. The following rollout notes describe those combined releases.
 
 ## Upgrading to 1.14.0
