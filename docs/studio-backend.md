@@ -44,13 +44,10 @@ Repo-backed build targets:
 docker build -f studio/backend/Dockerfile -t relayna-studio-backend .
 ```
 
-The backend image builds both wheels from the repo root:
-
-- `relayna`
-- `relayna-studio`
-
-That split matters operationally: downstream services consume the SDK, while the
-central control plane runs the backend package.
+The Docker build runs `uv sync --locked --no-dev --no-editable` under
+`studio/backend`. The lockfile selects an immutable commit from the
+[SDK repository](https://github.com/Relayna/relayna-sdk). The Studio wheel
+declares the compatible SDK version floor.
 
 ## Runtime Configuration
 
@@ -245,41 +242,12 @@ window are complete.
 
 ## Local Source Run
 
-From the repo root, prepare Python dependencies:
-
-```bash
-uv sync --extra dev
-```
-
-From `studio/backend/`, run the packaged backend target:
-
-```bash
-set -a
-source ../../.env.studio.example
-set +a
-make run
-```
-
-Or return to the repository root and run directly from source:
-
-```bash
-set -a
-source .env.studio.example
-set +a
-PYTHONPATH=src:studio/backend/src \
-uv run python -m relayna_studio
-```
-
-The CLI entrypoint serves `uvicorn relayna_studio.asgi:app` and automatically
-applies bundled migrations before schema validation and serving. Run
-`make db-upgrade` explicitly only when you want to migrate before startup.
-
-For a complete local container topology, copy `.env.studio.example` to a
-private `.env.studio`, set the secrets, and run:
-
-```bash
-docker compose --env-file .env.studio -f studio/compose.yaml up --build
-```
+Follow [Start Studio](getting-started.md#run-from-source) from the Studio
+repository root. Configure both data stores and your chosen sign-in mode
+before running `make -C studio/backend run`. The template contains development
+placeholders and a port intended for the Compose frontend. The backend CLI
+applies migrations automatically. For a paired container build, follow the
+[standalone stack instructions](getting-started.md#start-the-standalone-stack).
 
 ## Docker Run
 
@@ -297,7 +265,10 @@ ghcr.io/relayna/relayna-studio-backend
 
 For the local Gateway development issuer, enable Docker host networking so the
 container's `127.0.0.1` reaches the host issuer, PostgreSQL, Redis, and Vite callback. Mount
-the Studio certificate and private key at the paths overridden below:
+the Studio certificate and private key at the paths overridden below.
+Run from the repository root with `RELAYNA_STUDIO_DATABASE_URL` and
+`RELAYNA_STUDIO_REDIS_URL` already set for dedicated local stores. The
+development issuer must use the template's identities and callback.
 
 ```bash
 docker run --rm --network host \
@@ -306,7 +277,8 @@ docker run --rm --network host \
   --mount type=bind,src=/tmp/relayna-studio-oidc/portal-certificate.pem,dst=/run/secrets/relayna-studio-certificate.pem,readonly \
   -e RELAYNA_STUDIO_ENTRA_OIDC_PRIVATE_KEY_PATH=/run/secrets/relayna-studio-private-key.pem \
   -e RELAYNA_STUDIO_ENTRA_OIDC_CERTIFICATE_PATH=/run/secrets/relayna-studio-certificate.pem \
-  -e RELAYNA_STUDIO_DATABASE_URL=postgresql+asyncpg://relayna:password@127.0.0.1:5432/relayna_studio \
+  -e RELAYNA_STUDIO_DATABASE_URL -e RELAYNA_STUDIO_REDIS_URL \
+  -e RELAYNA_STUDIO_HOST=127.0.0.1 -e RELAYNA_STUDIO_PORT=8000 \
   -e RELAYNA_STUDIO_CAPABILITY_REFRESH_ALLOWED_HOSTS=.svc.local,.cluster.local \
   relayna-studio-backend
 ```
@@ -701,11 +673,10 @@ curl -s "http://localhost:8000/broker/dlq/messages?task_id=task-123&limit=20"
 curl -s http://localhost:8000/relayna/capabilities
 ```
 
-Example Studio-side verification after registration:
-
-```bash
-curl -s "http://localhost:8000/studio/services/checker-service/broker/dlq/messages?task_id=task-123&limit=20"
-```
+After registration, sign in to Studio and choose **Services → View → DLQ
+Explorer → Broker Mode**. Apply a known task ID. Inspect the authenticated
+`GET /studio/services/{service_id}/broker/dlq/messages` request in browser
+developer tools. Avoid exporting session cookies or message contents.
 
 Broker-mode reminders:
 
@@ -947,30 +918,21 @@ Recommended Gateway import flow:
 
 ## Verification
 
-With the backend running on `localhost:8000`, verify the core surfaces:
+For the [source setup](getting-started.md#run-from-source), run these
+read-only probes from any directory. Expect a ready status and then 401 for
+the protected registry without a session.
 
 ```bash
-curl -s http://localhost:8000/studio/services
-curl -s http://localhost:8000/studio/gateway/services
-curl -s "http://localhost:8000/studio/services/search?limit=20"
-curl -s "http://localhost:8000/studio/tasks/search?task_id=task-123"
+curl -fsS http://127.0.0.1:8000/readyz
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/studio/services
 ```
 
-After at least one service is registered:
-
-```bash
-curl -s -X POST http://localhost:8000/studio/services/my-service/refresh
-curl -s -X POST http://localhost:8000/studio/services/my-service/health/refresh
-curl -s http://localhost:8000/studio/tasks/my-service/task-123
-curl -s http://localhost:8000/studio/services/my-service/workflow/topology
-curl -s http://localhost:8000/studio/services/my-service/dlq/messages
-curl -s "http://localhost:8000/studio/services/my-service/broker/dlq/messages?task_id=task-123"
-curl -s "http://localhost:8000/studio/failed-tasks?investigation_status=unreviewed&limit=50"
-curl -s "http://localhost:8000/studio/services/my-service/logs?limit=20&source=runtime-worker"
-curl -s "http://localhost:8000/studio/services/my-service/pods"
-curl -s "http://localhost:8000/studio/services/my-service/metrics?group=cpu_usage&group=memory_usage&split_by_pod=true"
-curl -s "http://localhost:8000/studio/tasks/my-service/task-123/logs?limit=50&source=api&from=2026-04-22T10:00:00Z&to=2026-04-22T10:15:00Z"
-```
+For protected reads, [sign in](studio-entra-auth.md) and use the
+[operator workflow](operator-tour.md#find-one-task). Inspect network requests
+in the browser without copying cookies or response payloads into tickets.
+Check the registered service ID and task ID in each URL. Changes such as
+health and capability refreshes require an administrator and the current
+session's CSRF token. Use the UI for those checks.
 
 Studio log queries normalize a required `source` field on each log entry, sourced from the service's configured `log_config.source_label` when present and falling back to `"unknown"` per entry when the upstream stream omits that label. Both service-scoped and task-scoped log routes also accept an optional exact-match `source` query parameter; requesting it without `log_config.source_label` configured returns `422`.
 

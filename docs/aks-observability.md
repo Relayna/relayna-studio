@@ -33,7 +33,10 @@ The overall system looks like this when Relayna services, service workers,
 Studio, Redis, RabbitMQ, Loki, Alloy, Prometheus, Tempo, and
 kube-state-metrics run inside AKS:
 
-![Relayna AKS observability architecture](assets/relayna-aks-observability-architecture.svg)
+[![Studio, registered services, workers and telemetry stores inside AKS](assets/relayna-aks-observability-architecture.svg)](assets/relayna-aks-observability-architecture.svg)
+
+<details markdown="1">
+<summary>Copy the Mermaid diagram source</summary>
 
 ```mermaid
 flowchart TB
@@ -87,6 +90,8 @@ flowchart TB
   studioBackend -->|trace lookup| tempo
   studioFrontend -->|Studio API only| studioBackend
 ```
+
+</details>
 
 ## Feature layers
 

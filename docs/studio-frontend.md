@@ -3,6 +3,7 @@
 This guide covers the Studio single-page application under `apps/studio/` and
 how it is wired to the Studio backend in development and production.
 
+For the illustrated **1.16.0** walkthrough, [investigate a failed report](operator-tour.md).
 If you need to operate the backend or understand `/studio/*` endpoints first,
 see [Studio Backend](studio-backend.md).
 
@@ -14,7 +15,7 @@ official Manrope 4.505 variable font (upright, weights 200–800), with the
 refreshed Manrope-outlined Studio lockup.
 Studio starts in the light Linen/Mulberry theme. Use the moon button to switch
 to dark Ink/Blossom, or the sun button to return to light. The toggle is available
-in the authenticated user menu, with a keyboard-accessible label and
+in the authenticated toolbar, with a keyboard-accessible label and
 visible focus. Your choice is saved in browser storage as `relayna.studio.theme`
 and synchronized across tabs. If browser storage is blocked, switching still
 works for the current page. A browser without a saved choice starts in light
@@ -68,17 +69,13 @@ backend instead of in the browser.
 
 ## Studio Operator Tour
 
-The screenshots below were captured from the production build of Studio
-**1.11.0**, using synthetic services and operational evidence. They show the
-earlier Portico typography, Mulberry & Linen palette, and interface patterns.
-Current interface text and artwork use Manrope; the screenshots remain a tour
-of the same operational controls. Example hostnames under `example.test` are placeholders; use addresses reachable
-from your Studio backend. The [capture record](assets/images/studio/v1.11.0/README.md)
-describes the fixture setup, viewports, and verification.
+Use the [1.16.0 tour](operator-tour.md) for current navigation, registration,
+search and failure evidence. The remaining 1.11.0 illustrations in this
+reference show earlier layouts and Portico typography. See the
+[historical capture record](assets/images/studio/v1.11.0/README.md).
+Use addresses reachable from your Studio backend in place of example hosts.
 
-![Studio operational overview](assets/images/studio/v1.11.0/overview.png)
-
-In Studio 1.15.0 the toolbar keeps **Environment**, **Find task** and
+The toolbar keeps **Environment**, **Find task** and
 account controls together. On desktop, collapse the sidebar to give the
 workspace more room. At 960 px and below, the navigation button shows the
 current section. Open it to choose another destination. Escape closes the
@@ -132,7 +129,7 @@ as an administrator, manage shared observability profiles. The page loads
 profiles when an administrator opens setup or the registration editor.
 A dash in a health count means the registry has yet to return a snapshot.
 
-![Studio services registry](assets/images/studio/v1.11.0/services-registry.png)
+[![Services in demo with Reports API registered and runtime health unknown](assets/images/studio/v1.16.0/registry.png)](assets/images/studio/v1.16.0/registry.png)
 
 Registry and runtime health are deliberately separate:
 
@@ -148,7 +145,7 @@ Choose **New Service**. Studio opens a registration form without changing the
 registry. **Close** abandons the visible draft; **Register Service** is the only
 action that creates the record.
 
-![Basic service registration fields](assets/images/studio/v1.11.0/service-registration-basic.png)
+[![Unsaved Invoices API registration draft with optional provider sections](assets/images/studio/v1.16.0/draft.png)](assets/images/studio/v1.16.0/draft.png)
 
 Enter the core fields:
 
@@ -172,7 +169,7 @@ group and select its provider only when Studio should query that system for the
 service. Provider credentials remain a deployment/backend concern and should
 not be placed in these URL fields.
 
-![Expanded Loki log registration configuration](assets/images/studio/v1.11.0/service-registration-observability.png)
+![Studio 1.11.0 expanded Loki log registration configuration](assets/images/studio/v1.11.0/service-registration-observability.png)
 
 #### Loki log configuration
 
@@ -239,16 +236,16 @@ required selection is unavailable.
 
 ### Service and task monitoring workspaces
 
-![Desktop Task explorer with a full-height task list](assets/images/studio/v1.11.0/monitor-explorer-light.png)
+![Studio 1.11.0 desktop Task explorer with a full-height task list](assets/images/studio/v1.11.0/monitor-explorer-light.png)
 
 The task list and log reader share the available desktop height. The same
 workspace follows the selected dark palette:
 
-![Dark Task explorer and readable colored logs](assets/images/studio/v1.11.0/monitor-explorer-dark.png)
+![Studio 1.11.0 dark Task explorer and readable colored logs](assets/images/studio/v1.11.0/monitor-explorer-dark.png)
 
 On mobile the list remains bounded above the reader:
 
-![Mobile Task explorer](assets/images/studio/v1.11.0/monitor-mobile.png)
+![Studio 1.11.0 mobile Task explorer](assets/images/studio/v1.11.0/monitor-mobile.png)
 
 
 Service detail keeps **Overview** for existing health, metrics, pods, activity,
@@ -301,7 +298,7 @@ scope, filters, window bounds, and selected event are reflected in optional
 `monitor_*` query parameters. The browser remembers layout, pane width, wrapping,
 and refresh preference in `studio:monitor-preferences`; unavailable or malformed
 storage falls back to defaults. No service configuration or backend schema
-change is required. See [UI verification evidence](qa/studio-monitor-workspace/README.md).
+change is required. See [UI verification evidence](https://github.com/Relayna/relayna-studio/blob/main/docs/qa/studio-monitor-workspace/README.md).
 
 ### Overview
 
@@ -332,7 +329,7 @@ change is required. See [UI verification evidence](qa/studio-monitor-workspace/R
 
 ### Service detail
 
-![Service detail controls and operational panels](assets/images/studio/v1.11.0/service-detail.png)
+![Studio 1.11.0 service detail controls and operational panels](assets/images/studio/v1.11.0/service-detail.png)
 
 | Control | Effect |
 | --- | --- |
@@ -356,7 +353,7 @@ change is required. See [UI verification evidence](qa/studio-monitor-workspace/R
 
 ### Task Search
 
-![Task Search filters and results](assets/images/studio/v1.11.0/task-search.png)
+[![Task Search result for report-042 in demo](assets/images/studio/v1.16.0/search.png)](assets/images/studio/v1.16.0/search.png)
 
 Use the environment selector and filter by task ID or service ID.
 **More filters** adds correlation ID, status, stage and time range.
@@ -456,7 +453,7 @@ Administrators can select up to 20 failures for review or up to 200 from a
 single service for a recovery plan. The corresponding bulk action appears
 once a row is checked. Email settings are below the results.
 
-![Failed-task registry and incident actions](assets/images/studio/v1.11.0/failed-tasks.png)
+[![TimeoutError evidence with Retry disabled](assets/images/studio/v1.16.0/failure.png)](assets/images/studio/v1.16.0/failure.png)
 
 | Control | Effect |
 | --- | --- |
@@ -475,7 +472,7 @@ once a row is checked. Email settings are below the results.
 
 ### Workflow Topology
 
-![Workflow topology](assets/images/studio/v1.11.0/topology.png)
+![Studio 1.11.0 workflow topology](assets/images/studio/v1.11.0/topology.png)
 
 **Back to Service** returns to service detail. **Reload** fetches the topology
 again. Nodes, routes, stages, fan-in policy, and entry routes are read-only in
@@ -483,7 +480,7 @@ Studio; change the service's SDK topology declaration to change this view.
 
 ### DLQ Explorer
 
-![DLQ explorer](assets/images/studio/v1.11.0/dlq.png)
+[![Indexed DLQ message with Broker Mode unavailable](assets/images/studio/v1.16.0/dlq.png)](assets/images/studio/v1.16.0/dlq.png)
 
 | Control | Effect |
 | --- | --- |
@@ -593,7 +590,7 @@ Runtime environment:
 Run example:
 
 ```bash
-docker run --rm -p 8080:80 \
+docker run --rm -p 127.0.0.1:8080:80 \
   -e STUDIO_BACKEND_UPSTREAM=host.docker.internal:8000 \
   relayna-studio-frontend
 ```
@@ -929,43 +926,22 @@ failures discovered during that wait window into one email.
 
 ## Local Verification
 
-Run the backend first on `localhost:8000`, then start the frontend dev server:
+Use the [source startup steps](getting-started.md#run-from-source) or the
+[standalone stack](getting-started.md#start-the-standalone-stack). From any
+directory, check the browser origin before signing in. Use port 8080 instead
+of 5173 for the local Compose binding.
 
 ```bash
-cd apps/studio
-STUDIO_BACKEND_URL=http://localhost:8000 npm run dev
+origin=http://127.0.0.1:5173
+curl -I "$origin/services"
+curl -I "$origin/tasks/search"
+curl -sS -o /dev/null -w '%{http_code}\n' "$origin/studio/services"
 ```
 
-Verify:
-
-```bash
-curl -s http://localhost:8000/studio/services
-curl -I http://localhost:5173/
-```
-
-Then check in the browser:
-
-- `/services`
-  - service list renders and can create or edit service records
-  - registry and health badges refresh automatically after backend health updates
-- `/tasks/search`
-  - task search page loads without direct service-origin calls
-- task detail pages
-  - logs, events, and execution views render when the backend exposes data
-
-For container verification:
-
-```bash
-curl -s http://localhost:8080/studio/services
-curl -I http://localhost:8080/services
-curl -I http://localhost:8080/tasks/search
-```
-
-Expected behavior:
-
-- `/studio/services` proxies successfully to the backend
-- `/services` returns `index.html`
-- `/tasks/search` returns `index.html`
+Both deep links should return the HTML app. The protected API should
+return 401 when signed out. In the browser, sign in and verify the registry
+loads, Task Search keeps the selected environment and task details use
+same-origin requests. Only administrators see service editing controls.
 
 ## Troubleshooting
 

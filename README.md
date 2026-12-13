@@ -1,39 +1,68 @@
 # Relayna Studio
 
-Relayna Studio is the operations console for Relayna services. It provides a
-service registry, task search, execution timelines with trace correlation, and
-operator retry and dead-letter replay where the registered service supports
-those capabilities.
+Find a task across Relayna services, follow its execution and decide whether it
+is safe to retry. Studio brings the service registry, task history, telemetry
+and recovery controls into one operator console.
 
-Studio runs as a Python backend and a React frontend. It uses PostgreSQL for
-durable control-plane state and Redis for sessions, live delivery, and caches.
-Services integrate the [Relayna SDK](https://github.com/Relayna/relayna-sdk).
+[Try the console](docs/operator-tour.md) · [Documentation site](https://relayna.github.io/relayna-studio/) · [Start a connected instance](docs/getting-started.md) · [Guide index](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1160)
 
-## Run locally
+[![Studio Task Detail showing the Reports API timeout, correlation batch-17 and one dead-letter message](docs/assets/images/studio/v1.16.0/task.png)](docs/assets/images/studio/v1.16.0/task.png)
 
-Copy `.env.studio.example` to `.env.studio` and configure PostgreSQL credentials,
-Microsoft Entra settings, and the OIDC certificate paths. See the
-[backend guide](https://github.com/Relayna/relayna-studio/blob/main/docs/studio-backend.md) before starting the stack.
+*Studio [1.16.0](https://github.com/Relayna/relayna-studio/releases/tag/studio-v1.16.0)
+at `f6add6a`, with local synthetic data. The renderer timed out. Inspect the
+timeline and failure record before deciding whether to repeat the work.*
 
-```bash
-docker compose --env-file .env.studio -f studio/compose.yaml up --build
-```
+## Try a failed task locally
 
-For source development, use Python 3.13 or later, uv, and the Node version
-specified in `apps/studio/.nvmrc`.
+Use Make, Node.js 24.22.1 (see [the Node pin](apps/studio/.nvmrc)) and npm.
+Run from the root of this checkout. This documentation helper serves the
+production frontend on loopback with fixed read responses. It needs no account,
+database or running service and rejects all writes.
 
 ```bash
-make -C studio/backend sync
 make -C apps/studio sync
+make -C apps/studio build
+node scripts/studio-docs-tour.mjs
 ```
 
-The backend lockfile pins the SDK to an immutable commit from its standalone
-repository. The Studio wheel declares the compatible SDK version floor.
+Open `http://127.0.0.1:22173/services`. Choose **demo** in **Environment**,
+enter `report-042` in **Find task** and press Enter. Expect one Reports API
+match. Choose **Open Task Detail** and [follow the evidence](docs/operator-tour.md#read-the-timeline).
+Stop the helper with Ctrl+C. Only the illustrated reads are included.
 
-## Documentation
+## Connect your services
 
-- [Backend and deployment](https://github.com/Relayna/relayna-studio/blob/main/docs/studio-backend.md)
-- [Frontend](https://github.com/Relayna/relayna-studio/blob/main/docs/studio-frontend.md)
-- [Observability profiles](https://github.com/Relayna/relayna-studio/blob/main/docs/studio-observability-profiles.md)
-- [Recovery Center](https://github.com/Relayna/relayna-studio/blob/main/docs/studio-recovery-center.md)
-- [Releases](docs/releases.md)
+The React frontend sends same-origin requests to the Python backend. Studio
+stores durable registry, search and audit data in PostgreSQL. Redis supports
+sessions, live updates and caches. Services advertise their own capabilities.
+Your role and the service's supported operations both matter.
+
+1. [Set up Studio](docs/getting-started.md) with the standalone Compose stack
+   or from source. Verify readiness and sign-in before adding a service.
+2. [Register a service](docs/operator-tour.md#register-a-service) and check
+   reachability, capability discovery and the freshness of its observations.
+3. [Investigate a failure](docs/operator-tour.md#find-one-task). Check the
+   scope, payload and prior attempts before using [Recovery Center](docs/studio-recovery-center.md).
+
+## Find the owner
+
+| Work | Start here |
+| --- | --- |
+| Browser routes, filters and operator actions | [Frontend guide](docs/studio-frontend.md) and [React source](apps/studio/src) |
+| Studio APIs, authentication and storage | [Backend guide](docs/studio-backend.md), [persistence](docs/studio-persistence.md) and [Python source](studio/backend/src/relayna_studio) |
+| Standalone deployment and release artifacts | [Compose file](studio/compose.yaml) and [releases](docs/releases.md) |
+| Task submission, worker integration and event history | [Gateway](https://github.com/Relayna/relayna-gateway), [SDK](https://github.com/Relayna/relayna-sdk) and [Spooltail](https://github.com/Relayna/relayna-spooltail) |
+| Full stack and runnable examples | [Relayna map](https://github.com/Relayna/relayna), [Deploy](https://github.com/Relayna/relayna-deploy) and [Examples](https://github.com/Relayna/relayna-examples) |
+
+## Verify documentation
+
+From the repository root, use uv to run the same strict build as CI.
+The generated site starts at `site/index.html`.
+
+```bash
+uvx --with mkdocs-material==9.7.7 mkdocs==1.6.1 build --strict
+uvx --with mkdocs-material==9.7.7 mkdocs==1.6.1 serve -a 127.0.0.1:22174
+```
+
+Visit `http://127.0.0.1:22174/` and stop the preview with Ctrl+C. For code
+changes, read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

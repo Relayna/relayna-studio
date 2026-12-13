@@ -11,6 +11,7 @@
   --md-default-fg-color--lighter: var(--rn-color-text-muted);
   --md-primary-fg-color: var(--rn-color-canvas);
   --md-primary-bg-color: var(--rn-color-text);
+  --md-primary-bg-color--light: var(--rn-color-text-secondary);
   --md-accent-fg-color: var(--rn-color-link);
   --md-typeset-a-color: var(--rn-color-link);
   --md-code-fg-color: var(--rn-color-text);
@@ -47,11 +48,24 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.mermaid {
-  background: var(--rn-primitive-porcelain);
-  border-radius: 14px;
-  padding: 1rem;
-  overflow-x: auto;
+/* Keep the intrinsic size of phone captures and expose full-size links. */
+.md-typeset a > img {
+  display: block;
+  margin-inline: auto;
+  border: 1px solid var(--relayna-border);
+  border-radius: 0.5rem;
+  cursor: zoom-in;
+}
+
+.md-typeset a > img[src$="/mobile.png"] {
+  max-height: 30rem;
+  width: auto;
+}
+
+.md-typeset p,
+.md-typeset li,
+.md-typeset td {
+  overflow-wrap: anywhere;
 }
 
 .md-header {
@@ -91,7 +105,7 @@ body {
 .md-sidebar__inner {
   background: var(--rn-color-surface);
   border: 1px solid var(--relayna-border);
-  padding-top: 1rem;
+  padding-block: 1rem 0.6rem;
 }
 
 .md-nav__title,
@@ -117,7 +131,21 @@ body {
 
 .md-typeset code,
 .md-typeset pre code {
-  font-size: 0.84rem;
+  font-size: 0.78rem;
+}
+
+.md-typeset :not(pre) > code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.md-typeset .md-code__button {
+  color: var(--rn-color-text-secondary);
+}
+
+.md-typeset .md-code__button:hover,
+.md-typeset .md-code__button:focus-visible {
+  color: var(--rn-color-link);
 }
 
 .md-typeset pre > code {
@@ -151,6 +179,11 @@ body {
 }
 
 @media screen and (min-width: 76.25em) {
+  .md-header .md-search__form {
+    background-color: var(--rn-color-surface);
+    border: 1px solid var(--relayna-border);
+  }
+
   .md-grid {
     max-width: 84rem;
   }
@@ -164,6 +197,17 @@ body {
   .md-content__inner {
     padding: 1.5rem 1.2rem;
     border-radius: 16px;
+  }
+}
+
+@media screen and (max-width: 44.9844em) {
+  .md-content__inner {
+    margin-inline: 0.4rem;
+    padding: 1rem 0.8rem;
+  }
+
+  .md-typeset table:not([class]) td {
+    min-width: 8rem;
   }
 }
 
