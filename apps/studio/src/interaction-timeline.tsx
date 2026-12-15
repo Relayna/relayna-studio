@@ -1,0 +1,103 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+
+import { useStudioServices } from "./services-context";
+import { interactionHistory } from "./task-history";
+import type { StudioTaskDetail } from "./types";
+import { formatTimestamp, SectionCard, TaskRefLink } from "./ui";
+import "./interaction-timeline.css";
+
+type Interaction = ReturnType<typeof interactionHistory>["rows"][number]["interaction"];
+
+function ParentTask({ interaction, detail }: { interaction: Interaction; detail: StudioTaskDetail }) {
+  const { servicesById } = useStudioServices();
+  const [params] = useSearchParams();
+  const environment = params.get("environment");
+  const { parentService, parentId, parentRevision } = interaction;
+  if (!parentId) return null;
+  const service = parentService === detail.service_id ? detail.service : servicesById.get(parentService ?? "");
+  const canLink = service && (!environment || service.environment === environment) &&
+    !(service.service_id === detail.service_id && parentId === detail.task_id) &&
+    [service.service_id, parentId].every((id) => id !== "." && id !== ".." && !id.includes("/"));
+  return (
+    <div className="studio-inline-meta">
+      Parent task{" "}
+      {canLink ? (
+        <TaskRefLink taskRef={{ service_id: service.service_id, task_id: parentId }} />
+      ) : (
+        <span>{parentService && `${parentService}/`}{parentId}</span>
+      )}
+      {parentRevision !== undefined && ` · Revision ${parentRevision}`}
+    </div>
+  );
+}
+
+function RequestState({ current, interaction }: { current: boolean; interaction: Interaction }) {
+  const question = interaction.question;
+  const expiry = question?.expiry;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!current || !expiry || expiry <= now) return;
+    const delay = Math.min(expiry - Date.now(), 2_147_483_647);
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [current, expiry, now]);
+
+  if (!current) return <span className="studio-inline-meta">Closed</span>;
+  if (expiry != null && expiry <= now) return <strong className="interaction-expired">Expired</strong>;
+  if (!question?.id || !question.prompt || Number.isNaN(expiry)) return <span>State unknown</span>;
+  return <strong className="interaction-active">Active</strong>;
+}
+
+export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
+  const { rows, open, latestOnly } = interactionHistory(detail);
+  if (!rows.length) return null;
+  const parent = rows.find(({ interaction }) => interaction.parentId)?.interaction;
+  return (
+    <SectionCard
+      title="Interaction Timeline"
+      className="interaction-timeline"
+      subtitle="Read-only. Respond in the originating client. Use Reload to refresh this history."
+    >
+      {parent && <ParentTask interaction={parent} detail={detail} />}
+      {latestOnly && <div className="studio-inline-meta">Only the latest status is available.</div>}
+      <ol className="studio-surface-scroll" tabIndex={0} aria-label="Interactions, newest first">
+        {rows.map(({ status, timestamp, interaction, request }, index) => {
+          const { revision, question, action, disposition, reason, id } = interaction;
+          const title = request === "approve" ? "Approval request" : request === "answer" ? "Question" :
+            action || status || "Status unknown";
+          return (
+            <li key={rows.length - index} className="interaction-event">
+              <div className="interaction-heading">
+                <strong>{title}</strong>
+                {(request || question) && <RequestState current={open === interaction} interaction={interaction} />}
+                {disposition && (
+                  <strong className={`interaction-${disposition}`}>{disposition === "applied" ? "Applied" : "Rejected"}</strong>
+                )}
+                <span className="studio-inline-meta">Revision {revision}</span>
+                {timestamp && <time className="studio-inline-meta" dateTime={timestamp}>{formatTimestamp(timestamp)}</time>}
+              </div>
+              {question?.prompt && <div>{question.prompt}</div>}
+              {question?.choices.length ? (
+                <ul aria-label="Choices">
+                  {question.choices.map((choice, i) => <li key={i}>{choice}</li>)}
+                </ul>
+              ) : null}
+              {question && (
+                <div className="studio-inline-meta">
+                  {question.id && `Question ${question.id}`}
+                  {question.expiry != null && (
+                    <span>{question.id && " · "}{Number.isFinite(question.expiry)
+                      ? `Deadline ${formatTimestamp(new Date(question.expiry).toISOString())}` : "Deadline unknown"}</span>
+                  )}
+                </div>
+              )}
+              {reason && <div>{reason}</div>}
+              {id && <div className="studio-inline-meta">Interaction {id}</div>}
+            </li>
+          );
+        })}
+      </ol>
+    </SectionCard>
+  );
+}
