@@ -3,6 +3,7 @@ import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { Link } from "../scoped-link";
 
 import { fetchServiceEvents, fetchServiceLogs, fetchServiceMetrics, requestJson } from "../api";
+import { ConversationCapability } from "../conversation-capability";
 import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
@@ -1136,6 +1137,7 @@ export function ServiceDetailPage() {
           </details></> : null}
         </div>
 
+        <ConversationCapability service={service} />
         {!service.log_config || !service.metrics_config ? <NoticeBanner>Telemetry setup is incomplete. Configure {(!service.log_config ? ["logs"] : []).concat(!service.metrics_config ? ["metrics"] : []).join(" and ")} to inspect this service. <Link to="/services">Open service settings</Link>.</NoticeBanner> : null}
         <div className="studio-action-row studio-service-observation-controls">
           <label className="studio-filter-field"><span>Shared observation window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
@@ -1187,7 +1189,7 @@ export function ServiceDetailPage() {
             <details>
               <summary>Capability Document</summary>
               {service.capabilities ? (
-                <InlineCodeBox value={JSON.stringify(service.capabilities, null, 2)} />
+                <InlineCodeBox value={JSON.stringify({ ...service.capabilities, conversation: undefined }, null, 2)} />
               ) : (
                 <p style={mutedTextStyle}>No capability document stored yet.</p>
               )}

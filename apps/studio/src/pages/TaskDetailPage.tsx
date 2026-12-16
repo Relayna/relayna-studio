@@ -2,7 +2,7 @@ import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "re
 import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
 import { InteractionTimeline } from "../interaction-timeline";
-import { extractRecordTimestamp, TASK_TERMINAL_STATUSES } from "../task-history";
+import { extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -945,12 +945,13 @@ export function TaskDetailPage() {
   const selectedTracePathNode =
     taskTracePath?.nodes.find((node) => node.id === selectedTracePathNodeId) || taskTracePath?.nodes[0] || null;
   const statusEvent = taskDetail?.latest_status?.event || {};
+  const conversation = taskDetail && hasConversationEvidence(taskDetail);
   const failureReason = String(
     taskDetail?.dlq_messages?.items[0]?.reason ||
       statusEvent.error_message ||
       statusEvent.error ||
       statusEvent.detail ||
-      (usesSpooltailHistory ? statusEvent.message : undefined) ||
+      (usesSpooltailHistory && !conversation ? statusEvent.message : undefined) ||
       "No failure reason was reported.",
   );
   const failedTask = TASK_FAILURE_STATUSES.has(latestStatusValue.toLowerCase()) || dlqCount > 0;
@@ -1194,7 +1195,7 @@ export function TaskDetailPage() {
                     </dl>
                   </SectionCard>
                 ) : null}
-                {usesSpooltailHistory && statusEvent.result != null ? (
+                {usesSpooltailHistory && !conversation && statusEvent.result != null ? (
                   <SectionCard title="Task Result">
                     <InlineCodeBox label="Task result JSON" value={JSON.stringify(statusEvent.result, null, 2)} />
                   </SectionCard>

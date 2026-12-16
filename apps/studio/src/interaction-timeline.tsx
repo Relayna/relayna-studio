@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
+import { ContentComparison } from "./content-comparison";
 import { useStudioServices } from "./services-context";
 import { interactionHistory } from "./task-history";
 import type { StudioTaskDetail } from "./types";
-import { formatTimestamp, SectionCard, TaskRefLink } from "./ui";
+import { formatDuration, formatTimestamp, SectionCard, TaskRefLink } from "./ui";
 import "./interaction-timeline.css";
 
-type Interaction = ReturnType<typeof interactionHistory>["rows"][number]["interaction"];
+type Interaction = NonNullable<ReturnType<typeof interactionHistory>["rows"][number]["interaction"]>;
 
 function ParentTask({ interaction, detail }: { interaction: Interaction; detail: StudioTaskDetail }) {
   const { servicesById } = useStudioServices();
@@ -50,9 +51,11 @@ function RequestState({ current, interaction }: { current: boolean; interaction:
 }
 
 export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
-  const { rows, open, latestOnly } = interactionHistory(detail);
-  if (!rows.length) return null;
-  const parent = rows.find(({ interaction }) => interaction.parentId)?.interaction;
+  const { rows, open, latestOnly, snapshots, partial, partialCount, firstOutputMs, usage } = interactionHistory(detail);
+  if (!rows.length && !partialCount) return null;
+  const parent = partial?.interaction?.parentId ? partial.interaction : rows.find(({ interaction }) => interaction?.parentId)?.interaction;
+  const conversation = partialCount > 0 || rows.some((row) => row.conversation);
+  const available = new Set(snapshots.map(({ id }) => id));
   return (
     <SectionCard
       title="Interaction Timeline"
@@ -61,22 +64,49 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
     >
       {parent && <ParentTask interaction={parent} detail={detail} />}
       {latestOnly && <div className="studio-inline-meta">Only the latest status is available.</div>}
-      <ol className="studio-surface-scroll" tabIndex={0} aria-label="Interactions, newest first">
-        {rows.map(({ status, timestamp, interaction, request }, index) => {
-          const { revision, question, action, disposition, reason, id } = interaction;
+      {conversation && (
+        <div className="interaction-heading studio-inline-meta">
+          {partialCount > 0 && <span>Retained partial updates · {partialCount}</span>}
+          <span>Queued to first output · {formatDuration(firstOutputMs)}</span>
+          <span>Task tokens · {usage?.observations ? usage.total_tokens : "unavailable"}
+            {usage && !usage.source_available && " (export unavailable)"}</span>
+        </div>
+      )}
+      {partial && (
+        <div>
+          <strong>Partial output · Revision {partial.interaction?.revision} · Sequence {partial.conversation?.sequence}</strong>
+          <div className="conversation-text" dir="auto">{partial.conversation?.output ?? "Text unavailable"}</div>
+        </div>
+      )}
+      <ContentComparison snapshots={snapshots} />
+      {!!rows.length && <ol className="studio-surface-scroll" tabIndex={0} aria-label="Interactions, newest first">
+        {rows.map(({ status, timestamp, interaction, request, conversation }, index) => {
+          const { revision, question, action, disposition, reason, id } = interaction ?? {};
           const title = request === "approve" ? "Approval request" : request === "answer" ? "Question" :
-            action || status || "Status unknown";
+            action || (conversation?.reply ? "Reply" : status || "Status unknown");
           return (
             <li key={rows.length - index} className="interaction-event">
               <div className="interaction-heading">
                 <strong>{title}</strong>
-                {(request || question) && <RequestState current={open === interaction} interaction={interaction} />}
+                {interaction && (request || question) && <RequestState current={open === interaction} interaction={interaction} />}
                 {disposition && (
                   <strong className={`interaction-${disposition}`}>{disposition === "applied" ? "Applied" : "Rejected"}</strong>
                 )}
-                <span className="studio-inline-meta">Revision {revision}</span>
+                {revision !== undefined && <span className="studio-inline-meta">Revision {revision}</span>}
+                {conversation?.content && <strong>Content {conversation.content}</strong>}
                 {timestamp && <time className="studio-inline-meta" dateTime={timestamp}>{formatTimestamp(timestamp)}</time>}
               </div>
+              {conversation?.parent && (
+                <div className="studio-inline-meta">
+                  {conversation.content && conversation.parent < conversation.content - 1 ? "Branch from" : "Parent"} content {conversation.parent}
+                </div>
+              )}
+              {conversation?.content && !available.has(conversation.content) && (
+                <div className="studio-inline-meta">Content text unavailable</div>
+              )}
+              {conversation?.description && <div>{conversation.description}</div>}
+              {conversation?.reply && <div className="studio-inline-meta">Reply to {conversation.reply}</div>}
+              {conversation?.message && <div className="conversation-text" dir="auto">{conversation.message}</div>}
               {question?.prompt && <div>{question.prompt}</div>}
               {question?.choices.length ? (
                 <ul aria-label="Choices">
@@ -97,7 +127,7 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
             </li>
           );
         })}
-      </ol>
+      </ol>}
     </SectionCard>
   );
 }

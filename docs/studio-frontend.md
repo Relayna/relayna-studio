@@ -848,8 +848,9 @@ The [Interaction Timeline](operator-tour.md#inspect-an-interactive-task)
 reads `meta.interaction` from the existing task detail response. It works with
 both service and retained broker history on the 1.16.0 backend. A service can
 advertise `relayna.interactions.v1` and still have ordinary tasks. Studio shows
-the panel only for records with a nonnegative integer revision that match the
-task and service being viewed.
+interaction rows for records with a nonnegative integer revision that match
+the task and service being viewed. Conversation events can also appear without
+an interaction record.
 
 Studio preserves history order, shows the newest entry first and checks the
 separately fetched latest status. If only the latest status is available, the
@@ -861,6 +862,38 @@ Feedback shows the worker's action, interaction ID, disposition and reason.
 The panel omits action inputs and arbitrary metadata. A parent ID without a
 known matching service stays plain text. Following a link uses the normal
 task detail permission checks. Studio sends no interaction requests.
+
+### Conversation evidence
+
+The registry marks services advertising `relayna.conversation.v1`. Studio
+1.16.0 retains the feature flag but its SDK omits the optional `conversation`
+descriptor on refresh. Service details show settings only when a complete
+v1 descriptor is available. Task evidence uses the existing authorized
+history and latest status reads independently of capability refresh.
+
+- `meta.conversation.reply_to` ties a worker's `message` to an interaction.
+  A content revision belongs to one task. Its `parent_content_revision`
+  identifies the earlier publication used for that output. A link to another
+  task uses the separate `meta.interaction` parent fields.
+- The highest retained `sequence` for an active interaction revision supplies
+  cumulative partial text. Supersession, publication and terminal status
+  clear it. The retained update count excludes repeated or regressing
+  sequences. **Reload** refreshes this snapshot. Partials cannot be compared.
+- [Comparison](operator-tour.md#compare-published-content) uses complete
+  `result.text` values with positive content numbers. Duplicate publications
+  count once. Conflicting copies are unavailable. Text renders literally,
+  including source URLs. Missing, oversized (over 32,768 UTF-16 code units)
+  and credential-like values are withheld. The generic broker result JSON
+  view is suppressed for conversation tasks.
+- If approval is evident, Studio hides drafts and only shows published
+  output on completion. Services must enforce approval and omit secrets and
+  unreleased content before recording events. Display filters cannot secure
+  data already delivered to a browser.
+- **Queued to first output** uses the interval from the queued timestamp
+  to the first retained partial or publication with visible text. Missing or
+  reversed timestamps yield `n/a`. **Task tokens** sums tokens from retained
+  Gateway observations across the whole task. No observations means unavailable.
+  An unavailable export can leave older observations visible.
 
 ### Workflow, logs, events, and DLQ views
 

@@ -5,6 +5,7 @@ import { Link } from "../scoped-link";
 
 import { ObservabilityProfileManager, ProfileSelector, useObservabilityProfiles } from "../observability-profiles";
 import { searchServices } from "../api";
+import { ConversationCapability } from "../conversation-capability";
 import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
 import {
@@ -917,6 +918,7 @@ export function ServicesPage() {
                         <div style={{ display: "grid", gap: 4 }}>
                           <strong>{service.name}</strong>
                           <span className="studio-inline-meta">{service.service_id}</span>
+                          <ConversationCapability service={service} compact />
                         </div>
                       </td>
                       <td>{service.environment}</td>
@@ -955,6 +957,7 @@ export function ServicesPage() {
                     <div style={{ display: "grid", gap: 4 }}>
                       <strong>{service.name}</strong>
                       <span className="studio-inline-meta">{service.service_id}</span>
+                      <ConversationCapability service={service} compact />
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <StatusBadge status={service.status} />
