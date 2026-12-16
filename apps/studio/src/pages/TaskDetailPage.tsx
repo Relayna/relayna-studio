@@ -2,7 +2,7 @@ import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "re
 import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
 import { InteractionTimeline } from "../interaction-timeline";
-import { extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
+import { estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -1186,13 +1186,13 @@ export function TaskDetailPage() {
                 {gatewayUsage ? (
                   <SectionCard title="Observed Gateway usage" subtitle="Based on retained request observations for this task">
                     {!gatewayUsage.source_available ? <NoticeBanner>Gateway export is unavailable. Showing retained observations.</NoticeBanner> : null}
-                    <dl>
+                    {gatewayUsage.observations > 0 ? <dl>
                       <MetadataRow label="Requests" value={String(gatewayUsage.observations)} />
                       <MetadataRow label="Input tokens" value={String(gatewayUsage.input_tokens)} />
                       <MetadataRow label="Output tokens" value={String(gatewayUsage.output_tokens)} />
                       <MetadataRow label="Total tokens" value={String(gatewayUsage.total_tokens)} />
-                      <MetadataRow label="Estimated cost" value={gatewayUsage.estimated_cost_usd == null ? "Unavailable" : `$${gatewayUsage.estimated_cost_usd.toFixed(6)}`} />
-                    </dl>
+                      <MetadataRow label="Estimated cost" value={estimatedCost(gatewayUsage.estimated_cost_usd)} />
+                    </dl> : <p style={mutedTextStyle}>No retained Gateway observations. Task usage is unavailable.</p>}
                   </SectionCard>
                 ) : null}
                 {usesSpooltailHistory && !conversation && statusEvent.result != null ? (

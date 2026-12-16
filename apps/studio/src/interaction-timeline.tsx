@@ -3,12 +3,46 @@ import { useSearchParams } from "react-router-dom";
 
 import { ContentComparison } from "./content-comparison";
 import { useStudioServices } from "./services-context";
-import { interactionHistory } from "./task-history";
+import { estimatedCost, interactionHistory } from "./task-history";
 import type { StudioTaskDetail } from "./types";
 import { formatDuration, formatTimestamp, SectionCard, TaskRefLink } from "./ui";
 import "./interaction-timeline.css";
 
 type Interaction = NonNullable<ReturnType<typeof interactionHistory>["rows"][number]["interaction"]>;
+type Versions = ReturnType<typeof interactionHistory>["versions"];
+
+function VersionUsage({ versions }: { versions: Versions }) {
+  if (!versions.length) return null;
+  return (
+    <section aria-label="Version usage">
+      <strong>Version usage</strong>
+      <div className="studio-inline-meta">Reported by the service for each published version. Gateway totals cover the whole task.</div>
+      <ul className="version-usage studio-surface-scroll" tabIndex={0}>
+        {versions.map(({ id, usage, text }) => {
+          const { input, output, cost, latency, reused, model } = usage;
+          const total = input != null && output != null && Number.isSafeInteger(input + output) ? input + output : null;
+          return (
+            <li key={id}>
+              <strong>Content {id}</strong>
+              {text === null ? <span>Conflicting publications</span> :
+                Object.values(usage).every((value) => value == null) ? <span>Usage unavailable</span> : (
+                  <dl>
+                    <div><dt>Model</dt><dd>{model ?? "Unavailable"}</dd></div>
+                    <div><dt>Input tokens</dt><dd>{input ?? "Unavailable"}</dd></div>
+                    <div><dt>Output tokens</dt><dd>{output ?? "Unavailable"}</dd></div>
+                    <div><dt>Total tokens</dt><dd>{total ?? "Unavailable"}</dd></div>
+                    <div><dt>Est. cost (USD)</dt><dd>{estimatedCost(cost)}</dd></div>
+                    <div><dt>Render time</dt><dd>{latency == null ? "Unavailable" : `${latency} ms`}</dd></div>
+                    <div><dt>Reused segments</dt><dd>{reused ?? "Unavailable"}</dd></div>
+                  </dl>
+                )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
 
 function ParentTask({ interaction, detail }: { interaction: Interaction; detail: StudioTaskDetail }) {
   const { servicesById } = useStudioServices();
@@ -51,7 +85,7 @@ function RequestState({ current, interaction }: { current: boolean; interaction:
 }
 
 export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
-  const { rows, open, latestOnly, snapshots, partial, partialCount, firstOutputMs, usage } = interactionHistory(detail);
+  const { rows, open, latestOnly, versions, snapshots, partial, partialCount, firstOutputMs, usage } = interactionHistory(detail);
   if (!rows.length && !partialCount) return null;
   const parent = partial?.interaction?.parentId ? partial.interaction : rows.find(({ interaction }) => interaction?.parentId)?.interaction;
   const conversation = partialCount > 0 || rows.some((row) => row.conversation);
@@ -68,8 +102,10 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
         <div className="interaction-heading studio-inline-meta">
           {partialCount > 0 && <span>Retained partial updates · {partialCount}</span>}
           <span>Queued to first output · {formatDuration(firstOutputMs)}</span>
-          <span>Task tokens · {usage?.observations ? usage.total_tokens : "unavailable"}
+          <strong>Gateway</strong>
+          <span>Task tokens · {usage && usage.observations > 0 ? usage.total_tokens : "unavailable"}
             {usage && !usage.source_available && " (export unavailable)"}</span>
+          <span>Task estimate (USD) · {estimatedCost(usage && usage.observations > 0 ? usage.estimated_cost_usd : null)}</span>
         </div>
       )}
       {partial && (
@@ -78,7 +114,8 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
           <div className="conversation-text" dir="auto">{partial.conversation?.output ?? "Text unavailable"}</div>
         </div>
       )}
-      <ContentComparison snapshots={snapshots} />
+      <VersionUsage versions={versions} />
+      <ContentComparison key={JSON.stringify([detail.service_id, detail.task_id])} snapshots={snapshots} versions={versions} />
       {!!rows.length && <ol className="studio-surface-scroll" tabIndex={0} aria-label="Interactions, newest first">
         {rows.map(({ status, timestamp, interaction, request, conversation }, index) => {
           const { revision, question, action, disposition, reason, id } = interaction ?? {};

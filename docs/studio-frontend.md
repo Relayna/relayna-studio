@@ -894,6 +894,17 @@ history and latest status reads independently of capability refresh.
   reversed timestamps yield `n/a`. **Task tokens** sums tokens from retained
   Gateway observations across the whole task. No observations means unavailable.
   An unavailable export can leave older observations visible.
+- **Version usage** reads optional `meta.revision_usage` alongside
+  `meta.conversation` on non-partial `running`, `revising` and `completed`
+  publications. Each positive `content_revision` appears once, even if a
+  worker repeats it at completion. Missing values can be filled by a replay.
+  Conflicting fields stay unavailable. A text conflict withholds the whole
+  version from comparison and metering.
+- **Render time** is the worker's elapsed `latency_ms` for that version.
+  The worker can also report `model`, `reused_segments`, `input_tokens`,
+  `output_tokens` and `estimated_cost_usd`. Studio shows a token total only
+  when both counts are available. It never divides task usage among versions
+  or adds the service estimates to the Gateway estimate.
 
 ### Workflow, logs, events, and DLQ views
 
