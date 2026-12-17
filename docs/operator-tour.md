@@ -134,7 +134,9 @@ for the timeline. The task and correlation IDs stay together.*
 The fixture uses Studio-ingested events. When the service advertises
 `spooltail.task_history.v1`, Studio shows retained [Spooltail](https://github.com/Relayna/relayna-spooltail)
 history instead. Reload to check for new events. If the history changed during
-replay, reload before drawing conclusions.
+replay, reload before drawing conclusions. In the [portable preview](studio-frontend.md#portable-services-preview),
+`relayna.task_history.v1` selects the same task-scoped timeline for Spooltail
+and RabbitMQ + Redis. Check the mode and backend beside the task ID.
 
 On a connected instance, use **Task lifetime** in the shared window and examine
 the available sources. **Open Graph** shows reported execution steps. **Trace

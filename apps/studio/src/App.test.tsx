@@ -3350,6 +3350,69 @@ describe("App", () => {
     expect(fetchMock.mock.calls.every(([url, init]) => (init?.method || "GET") === "GET" && !String(url).includes("/interactions"))).toBe(true);
   });
 
+  it.each(["spooltail", "rabbitmq_redis"])("reads portable tasks from %s without opening an ingest stream", async (backend) => {
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    const original = fetchMock.getMockImplementation()!;
+    const detail = taskDetailResponse({ dlqItems: [] });
+    const provider = backend === "spooltail" ? "Spooltail" : "RabbitMQ + Redis";
+    const profile = { version: "1.0", backend, side_effects: "read_only", output: "text", cancellation: true };
+    const flags = ["relayna.service.v1", "relayna.task_history.v1", "relayna.cancel.v1"];
+    if (backend === "spooltail") flags.push("spooltail.task_history.v1", "spooltail.broker.v1");
+    const waiting = {
+      status: "waiting_for_approval", result: { text: "Private draft" },
+      meta: { interaction: { revision: 1, question: { id: "q1", prompt: "Approve report?" }, allowed_actions: ["approve"] } },
+    };
+    const completed = { status: "completed", result: { text: "Published report", internal: "Private data" } };
+    const revision = (content_revision: number) => ({
+      status: "running", result: { text: "Report " + content_revision },
+      meta: { conversation: { content_revision }, revision_usage: { model: "test-model", input_tokens: content_revision } },
+    });
+    const snapshots = [
+      { mode: "standard", events: [completed] },
+      { mode: "interactive", events: [waiting] },
+      { mode: "interactive", events: [waiting, completed] },
+      { mode: "conversational", events: [revision(1), revision(2)] },
+      { mode: "standard", events: [] },
+    ];
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) !== "/studio/tasks/payments-api/task-123?join=none") return original(input, init);
+      const { mode, events } = snapshots.shift()!;
+      const feature_flags = [...flags];
+      if (mode !== "standard") feature_flags.push("relayna.interactions.v1");
+      if (mode === "conversational") feature_flags.push("relayna.conversation.v1");
+      return jsonResponse({
+        ...detail, execution_graph: null, dlq_messages: null, errors: [],
+        service: { ...detail.service, capabilities: { topology_kind: backend, feature_flags, service_profile: { ...profile, mode } } },
+        latest_status: events.length ? { ...detail.latest_status, event: events[events.length - 1] } : null,
+        history: events.length ? { ...detail.history, count: events.length, events } : null,
+      });
+    });
+    render(<App />);
+    expect(await screen.findByText("Standard · " + provider)).toBeVisible();
+    expect(screen.getByText("Published report")).toBeVisible();
+    expect(screen.queryByText(/Private/)).toBeNull();
+    const reload = () => fireEvent.click(screen.getByRole("button", { name: "Reload Timeline" }));
+    reload();
+    expect(await screen.findByText("Approve report?")).toBeVisible();
+    expect(screen.getByText("Interactive · " + provider)).toBeVisible();
+    expect(screen.queryByText(/Private|Published report/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /approve|finish|cancel/i })).toBeNull();
+    reload();
+    expect(await screen.findByText("Published report")).toBeVisible();
+    expect(screen.getByText("Closed")).toBeVisible();
+    reload();
+    fireEvent.click(await screen.findByText("Compare content revisions (2)"));
+    expect(screen.getByText("Conversational · " + provider)).toBeVisible();
+    expect(screen.getAllByText("test-model")).toHaveLength(2);
+    expect(screen.queryByLabelText("Task result JSON")).toBeNull();
+    reload();
+    expect(await screen.findByText(/Task history is unavailable/)).toBeVisible();
+    expect(screen.getByText("Latest status unavailable.")).toBeVisible();
+    expect(screen.queryByText(/Compare content revisions/)).toBeNull();
+    expect(MockEventSource.instances.some((item) => item.url.includes("/task-123/events"))).toBe(false);
+    expect(fetchMock.mock.calls.every(([url, init]) => (init?.method || "GET") === "GET" && !String(url).includes("/task-123/events"))).toBe(true);
+  });
+
   it("limits broker conversation output to published text and clears it when a reload is denied", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
     const original = fetchMock.getMockImplementation()!;

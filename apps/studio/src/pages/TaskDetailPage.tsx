@@ -2,7 +2,8 @@ import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "re
 import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
 import { InteractionTimeline } from "../interaction-timeline";
-import { estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
+import { serviceProfile } from "../conversation-capability";
+import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -615,8 +616,11 @@ export function TaskDetailPage() {
   const [showGraph, setShowGraph] = useState(false);
   const [streamState, setStreamState] = useState("Connecting to live updates…");
   const flags = taskDetail?.service.capabilities?.feature_flags;
-  const usesSpooltailHistory = Array.isArray(flags) && flags.includes("spooltail.task_history.v1");
-  const showExecutionPath = usesSpooltailHistory && !taskDetail?.execution_graph;
+  const profile = serviceProfile(taskDetail?.service);
+  const portableHistory = Array.isArray(flags) && flags.includes("relayna.task_history.v1");
+  const usesTaskHistory = portableHistory || (Array.isArray(flags) && flags.includes("spooltail.task_history.v1"));
+  const useLiveTimeline = !!taskDetail && !usesTaskHistory;
+  const showExecutionPath = usesTaskHistory && !taskDetail?.execution_graph;
   const requestVersions = useRef<Record<string, number>>({});
   useEffect(() => () => { for (const key of Object.keys(requestVersions.current)) requestVersions.current[key]++; }, [serviceId, taskId]);
 
@@ -649,12 +653,12 @@ export function TaskDetailPage() {
       return;
     }
     setTaskTimeline(null);
-    if (!usesSpooltailHistory) {
+    if (!usesTaskHistory) {
       void loadTaskTimeline(serviceId, taskId);
     } else if (showExecutionPath) {
       void loadTaskTracePath(serviceId, taskId);
     }
-  }, [taskDetail, serviceId, taskId, usesSpooltailHistory, showExecutionPath]);
+  }, [taskDetail, serviceId, taskId, usesTaskHistory, showExecutionPath]);
 
   const derivedTaskLogWindow = taskDetail ? deriveTaskLogWindow(taskDetail, taskTimeline, taskLogAutoNow) : null;
   const quickTaskLogWindow = resolveQuickTaskLogWindow(taskLogWindowMode);
@@ -726,7 +730,7 @@ export function TaskDetailPage() {
   }
 
   useEffect(() => {
-    if (typeof EventSource === "undefined" || !serviceId || !taskId || usesSpooltailHistory) {
+    if (typeof EventSource === "undefined" || !serviceId || !taskId || !useLiveTimeline) {
       return;
     }
     setStreamState("Connecting to live updates…");
@@ -747,7 +751,7 @@ export function TaskDetailPage() {
       }
     });
     return () => source.close();
-  }, [serviceId, taskId, usesSpooltailHistory]);
+  }, [serviceId, taskId, useLiveTimeline]);
 
   async function loadTaskDetail(includeJoins = false) {
     setLoading(true);
@@ -927,14 +931,15 @@ export function TaskDetailPage() {
   const mermaid = graph ? buildMermaid(graph) : "";
   const latestStatusValue = String(taskDetail?.latest_status?.event?.status || graph?.summary.status || "unknown");
   const waitingForResponse = latestStatusValue === "waiting_for_input" || latestStatusValue === "waiting_for_approval";
-  const historyCount = taskDetail?.history?.count ?? 0;
+  const historyCount = taskDetail?.history?.count ?? "Unavailable";
   const dlqCount = taskDetail?.dlq_messages?.items.length ?? 0;
+  const dlqLabel = taskDetail?.dlq_messages ? String(dlqCount) : "Unavailable";
   const taskTimelineItems = taskTimeline?.items || [];
-  const brokerEvents = usesSpooltailHistory ? taskDetail?.history?.events || [] : [];
+  const historyEvents = usesTaskHistory ? taskDetail?.history?.events || [] : [];
   const componentEvents = taskDetail?.history?.component_events || [];
   const brokerStats = taskDetail?.history?.broker_stats;
   const gatewayUsage = taskDetail?.history?.gateway_usage;
-  const brokerHistoryGap = taskDetail?.errors.some((item) => item.code === "history_cursor_gap");
+  const historyGap = taskDetail?.errors.some((item) => item.code === "history_cursor_gap");
   const identityRef = taskDetail?.task_ref || graph?.task_ref || null;
   const brokerDlqSupported = supportsCapability(taskDetail?.service.capabilities || null, "broker.dlq.messages");
   const resourceDelta = extractTaskResourceDelta(taskDetail);
@@ -946,12 +951,13 @@ export function TaskDetailPage() {
     taskTracePath?.nodes.find((node) => node.id === selectedTracePathNodeId) || taskTracePath?.nodes[0] || null;
   const statusEvent = taskDetail?.latest_status?.event || {};
   const conversation = taskDetail && hasConversationEvidence(taskDetail);
+  const resultText = profile && profile.mode !== "conversational" ? completedText(statusEvent) : undefined;
   const failureReason = String(
     taskDetail?.dlq_messages?.items[0]?.reason ||
       statusEvent.error_message ||
       statusEvent.error ||
       statusEvent.detail ||
-      (usesSpooltailHistory && !conversation ? statusEvent.message : undefined) ||
+      (usesTaskHistory && !conversation && !profile ? statusEvent.message : undefined) ||
       "No failure reason was reported.",
   );
   const failedTask = TASK_FAILURE_STATUSES.has(latestStatusValue.toLowerCase()) || dlqCount > 0;
@@ -1016,7 +1022,10 @@ export function TaskDetailPage() {
           </div>
         }
       >
-        <p role="status" style={mutedTextStyle}>{usesSpooltailHistory ? "Showing broker history. Reload to check for new events." : streamState}</p>
+        <p role="status" style={mutedTextStyle}>
+          {portableHistory ? "Reload to refresh status and history from the service." :
+            usesTaskHistory ? "Showing broker history. Reload to check for new events." : streamState}
+        </p>
         {loading ? <p style={mutedTextStyle}>Loading task detail...</p> : null}
         {!loading && !taskDetail ? <p style={mutedTextStyle}>No task detail is available for this task.</p> : null}
         {taskDetail ? (
@@ -1031,6 +1040,7 @@ export function TaskDetailPage() {
               <div className="studio-incident-header__identity">
                 <p className="studio-page-eyebrow">{taskDetail.service.name}</p>
                 <h2>{taskDetail.task_id}</h2>
+                {profile && <p>{profile.label}</p>}
                 <p>Correlation: {identityRef?.correlation_id || "none"}</p>
               </div>
               <div className="studio-incident-header__reason">
@@ -1042,8 +1052,9 @@ export function TaskDetailPage() {
                   </>
                 ) : (
                   <>
-                    <strong>{failedTask ? failureReason : "Task has no terminal failure signal."}</strong>
-                    <p>{failedTask ? "Inspect timeline and DLQ evidence before retrying." : "Follow live timeline updates for the next transition."}</p>
+                    <strong>{failedTask ? failureReason : latestStatusValue === "unknown" ? "Latest status unavailable." : "Task has no terminal failure signal."}</strong>
+                    <p>{usesTaskHistory ? "Check retained events in the task timeline." :
+                      failedTask ? "Inspect timeline and DLQ evidence before retrying." : "Follow live timeline updates for the next transition."}</p>
                   </>
                 )}
               </div>
@@ -1061,8 +1072,8 @@ export function TaskDetailPage() {
             <div className="studio-metrics-grid">
               <MetricCard label="Status" value={latestStatusValue} />
               <MetricCard label="History Events" value={String(historyCount)} />
-              <MetricCard label="Timeline Events" value={String(usesSpooltailHistory ? brokerEvents.length : taskTimelineItems.length)} />
-              <MetricCard label="DLQ Messages" value={String(dlqCount)} />
+              <MetricCard label="Timeline Events" value={String(usesTaskHistory ? historyCount : taskTimelineItems.length)} />
+              <MetricCard label="DLQ Messages" value={dlqLabel} />
               {showExecutionPath ? (
                 <MetricCard
                   label="Execution Path"
@@ -1093,7 +1104,7 @@ export function TaskDetailPage() {
                       <p style={mutedTextStyle}>Open the graph when topology evidence is needed.</p>
                     )}
                   </SectionCard>
-                ) : !usesSpooltailHistory ? (
+                ) : !usesTaskHistory ? (
                   <NoticeBanner tone="error">Studio loaded task detail, but the federated execution-graph read returned no graph for this task.</NoticeBanner>
                 ) : null}
 
@@ -1104,7 +1115,7 @@ export function TaskDetailPage() {
                   action={
                     <button
                       type="button"
-                      onClick={() => void (usesSpooltailHistory ? loadTaskDetail() : loadTaskTimeline(taskDetail.service_id, taskDetail.task_id))}
+                      onClick={() => void (usesTaskHistory ? loadTaskDetail() : loadTaskTimeline(taskDetail.service_id, taskDetail.task_id))}
                       style={secondaryButtonStyle}
                     >
                       <StudioIcon name="refresh" />
@@ -1112,10 +1123,10 @@ export function TaskDetailPage() {
                     </button>
                   }
                 >
-                  {usesSpooltailHistory ? (
-                    brokerEvents.length ? (
+                  {usesTaskHistory ? (
+                    historyEvents.length ? (
                       <div className="studio-stack-sm studio-surface-scroll">
-                        {brokerEvents.map((event, index) => (
+                        {historyEvents.map((event, index) => (
                           <article key={String(event.event_id || index)} className="studio-subcard" style={{ borderRadius: 14, padding: 12 }}>
                             <div className="studio-list-card__top">
                               <strong style={{ fontSize: 13 }}>{String(event.status || "unknown")}</strong>
@@ -1125,9 +1136,11 @@ export function TaskDetailPage() {
                           </article>
                         ))}
                       </div>
-                    ) : brokerHistoryGap ? (
+                    ) : historyGap ? (
                       <NoticeBanner tone="error">Broker history changed during replay. Reload Timeline to try again.</NoticeBanner>
-                    ) : <p style={mutedTextStyle}>No retained broker status events yet.</p>
+                    ) : !taskDetail.history ? (
+                      <NoticeBanner tone="error">Task history is unavailable. Reload Timeline to try again.</NoticeBanner>
+                    ) : <p style={mutedTextStyle}>No retained status events yet.</p>
                   ) : (
                     <>
                       {taskTimelineLoading ? <p style={mutedTextStyle}>Loading task timeline...</p> : null}
@@ -1195,7 +1208,12 @@ export function TaskDetailPage() {
                     </dl> : <p style={mutedTextStyle}>No retained Gateway observations. Task usage is unavailable.</p>}
                   </SectionCard>
                 ) : null}
-                {usesSpooltailHistory && !conversation && statusEvent.result != null ? (
+                {resultText && (
+                  <SectionCard title="Task Result">
+                    <div className="conversation-text" dir="auto">{resultText}</div>
+                  </SectionCard>
+                )}
+                {usesTaskHistory && !portableHistory && !profile && !conversation && statusEvent.result != null ? (
                   <SectionCard title="Task Result">
                     <InlineCodeBox label="Task result JSON" value={JSON.stringify(statusEvent.result, null, 2)} />
                   </SectionCard>
@@ -1223,7 +1241,7 @@ export function TaskDetailPage() {
                     <MetadataRow label="Child refs" value={formatTaskPointerList(identityRef?.child_refs || [])} />
                     <MetadataRow label="Latest status" value={latestStatusValue} />
                     <MetadataRow label="History events" value={String(historyCount)} />
-                    <MetadataRow label="DLQ messages" value={String(dlqCount)} />
+                    <MetadataRow label="DLQ messages" value={dlqLabel} />
                     <MetadataRow label="Duration" value={formatDuration(graph?.summary.duration_ms)} />
                   </dl>
                   {brokerDlqSupported && dlqCount === 0 ? (

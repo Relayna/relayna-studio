@@ -842,6 +842,29 @@ Task detail trace behavior is optional:
 - the trace action can apply the trace ID to the task log text filter so logs
   and spans can be compared in one task view
 
+### Portable services (preview)
+
+After deploying the [preview backend](studio-backend.md#portable-service-discovery-and-history-preview),
+refresh each registration. **Services**, the service overview and **Task Detail**
+show the advertised mode and backend, for example **Interactive · Spooltail**
+or **Standard · RabbitMQ + Redis**. The service overview also identifies
+output, side effects and advertised graceful cancellation. Missing profile
+data on an older registration does not imply standard mode.
+
+| Task | What to check |
+| --- | --- |
+| Standard report | Open **Task Result** for the completed `result.text`. |
+| Interactive review | Inspect the approval prompt. Respond in the originating client, then reload to see the disposition and completed text. |
+| Conversational translation | Check published content, compare two retained revisions and review per-version usage. |
+
+**Reload Timeline** refreshes both status and retained history from the
+registered service on either provider. A missing read is unavailable. A
+successful empty read means no retained events. The execution path can
+include Gateway and Cell observations. Spooltail counters appear only when
+reported. Studio never submits approvals, messages, finish or cancellation
+on the operator's behalf. A task history flag alone grants no recovery
+actions. Service permissions and advertised recovery routes still apply.
+
 ### Interaction history
 
 The [Interaction Timeline](operator-tour.md#inspect-an-interactive-task)
@@ -854,8 +877,9 @@ an interaction record.
 
 Studio preserves history order, shows the newest entry first and checks the
 separately fetched latest status. If only the latest status is available, the
-panel says so. Use **Reload** on Task Detail for a new snapshot. The live event
-stream updates the separate **Task Timeline**.
+panel says so. Use **Reload** on Task Detail for a new snapshot. For services
+without a task history flag, the live Studio event stream updates the separate
+**Task Timeline**.
 
 Questions and approvals show their prompt, choices and deadline when provided.
 Feedback shows the worker's action, interaction ID, disposition and reason.

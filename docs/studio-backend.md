@@ -29,6 +29,94 @@ browser -> Studio frontend -> /studio/* -> Studio backend -> registered Relayna 
 
 The browser should not call each registered service directly.
 
+## Portable service discovery and history (preview)
+
+Deploy the preview **backend and UI** together. The 1.16.0 backend drops
+`service_profile` on refresh and only recognizes Spooltail's task history
+flag. No Studio database migration or broker connection is required. Keep
+Studio's own PostgreSQL and Redis separate from service state. In the preview
+Docker stack all six services use Spooltail by default. Use a separate test
+deployment for RabbitMQ + Redis. Never move a running task between providers.
+
+Register the service HTTP base URL under its stable service ID. An administrator
+can refresh it with `POST /studio/services/{service_id}/refresh`. Studio reads
+`GET /relayna/capabilities` from that registered address, subject to its
+outbound allowlist. The [SDK HTTP API](https://github.com/Relayna/relayna-sdk/blob/feat/portable-services/docs/portable-api.md)
+specifies service submission, events and control requests. A standard worker
+can return the following discovery document.
+
+```json
+{
+  "relayna_version": "1.17.0",
+  "topology_kind": "rabbitmq_redis",
+  "alias_config_summary": {"aliasing_enabled": false, "payload_aliases": {}, "http_aliases": {}},
+  "supported_routes": ["status.latest", "status.history", "status.events"],
+  "feature_flags": ["relayna.service.v1", "relayna.task_history.v1", "relayna.cancel.v1"],
+  "service_metadata": {
+    "service_title": "report", "capability_path": "/relayna/capabilities",
+    "discovery_source": "live", "compatibility": "capabilities_v1"
+  },
+  "service_profile": {
+    "version": "1.0", "mode": "standard", "backend": "rabbitmq_redis",
+    "title": "Report", "description": "Return the report text.",
+    "input_schema": {
+      "type": "object", "properties": {"text": {"type": "string"}},
+      "required": ["text"], "additionalProperties": false
+    },
+    "output": "text", "side_effects": "read_only", "cancellation": true
+  }
+}
+```
+
+The `relayna.service.v1` flag requires a v1 profile. Set `backend` and
+`topology_kind` to the same value, either `rabbitmq_redis` or `spooltail`.
+Only Spooltail services advertise native `spooltail.*` flags. Set `output` to
+`text` or `sources` and `side_effects` to `read_only` or `external`. Advertise
+`relayna.cancel.v1` exactly when `cancellation` is true.
+
+| Mode | Additional discovery requirements |
+| --- | --- |
+| `standard` | Omit interaction and conversation flags and descriptors. |
+| `interactive` | Include `relayna.interactions.v1` and `interaction` with version `1.0`, matching title and input schema, and at least one action. |
+| `conversational` | Include the interactive pair plus `relayna.conversation.v1` and `conversation` with matching output and side effects, strategy, natural language, streaming and revision settings. |
+
+Studio rejects contradictory declarations on refresh. Without the service
+flag it keeps legacy discovery behavior. The registry stores only the profile
+version, backend, mode, output, side effects and cancellation setting in the
+existing `capabilities` map, plus conversation settings when applicable.
+Read the original service document to build forms. Never put credentials or
+connection settings in discovery metadata.
+
+### Task reads
+
+A signed-in operator can open `GET /studio/tasks/{service_id}/{task_id}`.
+Studio checks the registered service and route capabilities before each
+upstream read. Use the service-local task ID here. For a Gateway reference
+`report~report-42`, open `/studio/tasks/report/report-42`. The same task ID in
+a different service is a different task.
+
+| Advertised capability | Upstream HTTP read | Response used by Studio |
+| --- | --- | --- |
+| `status.latest` | `GET /status/{task_id}` | `{"task_id":"report-42","event":{"task_id":"report-42","status":"completed","result":{"text":"Ready"}}}` |
+| `status.history` with `relayna.task_history.v1` or `spooltail.task_history.v1` | `GET /history/{task_id}`, then `?after={last_event_id}` | `{"task_id":"report-42","count":1,"events":[{"task_id":"report-42","event_id":"1-0","status":"queued"}]}` |
+| Legacy `status.history` without either flag | `GET /history?task_id=...&start_offset=first` | Existing stream history response |
+| `spooltail.broker.v1` on Spooltail | `GET /relayna/broker` | Optional process counters |
+
+Portable pages contain up to 64 events. Studio treats cursors as opaque,
+stops on an empty page and reads at most 200 events. The Studio history
+endpoint `GET /studio/services/{service_id}/history?task_id=report-42` also
+accepts a smaller `max_scan` and a `max_seconds` budget. Task-scoped replay
+requires `start_offset=first`. A 410 becomes retryable `history_cursor_gap`.
+A timeout or malformed page leaves history unavailable. Inspect `errors` on
+task detail even if one of the two reads succeeds.
+
+Gateway task usage needs the existing service mapping and export access on
+either backend. A history gap leaves trace IDs from task output untrusted.
+Studio uses scoped Gateway observations for those trace links.
+Per-version observations travel in `event.meta.revision_usage`.
+See [operator behavior](studio-frontend.md#portable-services-preview) for
+approval, result and revision visibility.
+
 ## Package And Runtime Model
 
 The backend is packaged separately from the SDK:

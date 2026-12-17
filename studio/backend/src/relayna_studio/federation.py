@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 SERVICE_STATUS_PATH = "/status/{task_id}"
 SERVICE_HISTORY_PATH = "/history"
-_SPOOLTAIL_HISTORY_FEATURE = "spooltail.task_history.v1"
+_TASK_HISTORY_FEATURES = {"spooltail.task_history.v1", "relayna.task_history.v1"}
 _TASK_HISTORY_PATH = "/history/{task_id}"
 _TASK_HISTORY_LIMIT = 200
 SERVICE_WORKFLOW_TOPOLOGY_PATH = "/workflow/topology"
@@ -531,16 +531,17 @@ class StudioFederationService:
         document = self._capability_document(service)
         if (
             self._spooltail_evidence is not None
+            and bundle.history is not None
             and document is not None
-            and _SPOOLTAIL_HISTORY_FEATURE in document.feature_flags
+            and not _TASK_HISTORY_FEATURES.isdisjoint(document.feature_flags)
         ):
-            history = bundle.history or {"task_id": normalized_task_id, "count": 0, "events": []}
             bundle.history = await self._spooltail_evidence.enrich(
                 service,
                 normalized_task_id,
-                history,
+                bundle.history,
                 bundle.latest_status,
-                broker_available="spooltail.broker.v1" in document.feature_flags,
+                broker_available=document.topology_kind != "rabbitmq_redis"
+                and "spooltail.broker.v1" in document.feature_flags,
             )
         joined_refs: list[StudioTaskJoin] = []
         join_warnings: list[StudioJoinWarning] = []
@@ -682,7 +683,7 @@ class StudioFederationService:
         if history_error is not None:
             errors.append(history_error.to_model())
         for error in (dlq_error, graph_error):
-            if error is not None and not (error.code == "unsupported_route" and self._has_spooltail_history(service)):
+            if error is not None and not (error.code == "unsupported_route" and self._has_task_history(service)):
                 errors.append(error.to_model())
 
         task_ref = self._build_primary_task_ref(
@@ -865,6 +866,19 @@ class StudioFederationService:
             path=path,
             missing_route_404=self._missing_route_404_enabled(service),
         )
+        if self._has_task_history(service):
+            event = payload.get("event")
+            if (
+                payload.get("task_id", task_id) != task_id
+                or not isinstance(event, dict)
+                or event.get("task_id", task_id) != task_id
+            ):
+                raise StudioFederationError(
+                    status_code=502,
+                    detail="Relayna service returned an invalid status for the requested task.",
+                    code="invalid_response_shape",
+                    service_id=service.service_id,
+                )
         return self._normalize_status_payload(service, payload, requested_task_id=task_id)
 
     async def _fetch_history(
@@ -876,15 +890,15 @@ class StudioFederationService:
         max_seconds: float | None = None,
         max_scan: int | None = None,
     ) -> dict[str, Any]:
-        if self._has_spooltail_history(service):
+        if self._has_task_history(service):
             if not task_id or start_offset != "first":
                 raise StudioFederationError(
                     status_code=422,
-                    detail="Spooltail history requires a task ID and starts at the first retained event.",
+                    detail="Task history requires a task ID and starts at the first retained event.",
                     code="invalid_history_query",
                     service_id=service.service_id,
                 )
-            payload = await self._fetch_spooltail_history(service, task_id, max_scan=max_scan, max_seconds=max_seconds)
+            payload = await self._fetch_task_history(service, task_id, max_scan=max_scan, max_seconds=max_seconds)
             return self._normalize_history_payload(service, payload, requested_task_id=task_id)
 
         payload = await self._request_json(
@@ -901,13 +915,14 @@ class StudioFederationService:
         )
         return self._normalize_history_payload(service, payload, requested_task_id=task_id)
 
-    async def _fetch_spooltail_history(
+    async def _fetch_task_history(
         self, service: ServiceRecord, task_id: str, *, max_scan: int | None, max_seconds: float | None
     ) -> dict[str, Any]:
         path = _TASK_HISTORY_PATH.format(task_id=_quote_path_segment(task_id))
         limit = _TASK_HISTORY_LIMIT if max_scan is None else min(max_scan, _TASK_HISTORY_LIMIT)
         events: list[dict[str, Any]] = []
         after: str | None = None
+        seen: set[str] = set()
         try:
             async with asyncio.timeout(max_seconds):
                 while len(events) < limit:
@@ -915,12 +930,23 @@ class StudioFederationService:
                         service, capability_id=STATUS_HISTORY_ROUTE_ID, path=path, params={"after": after}
                     )
                     items = page.get("events")
+                    if page.get("task_id", task_id) != task_id or (
+                        isinstance(items, list)
+                        and any(isinstance(item, dict) and item.get("task_id", task_id) != task_id for item in items)
+                    ):
+                        raise StudioFederationError(
+                            status_code=502,
+                            detail="Relayna service returned history for another task.",
+                            code="invalid_response_shape",
+                            service_id=service.service_id,
+                        )
                     if items == []:
                         break
                     if isinstance(items, list) and all(isinstance(item, dict) for item in items):
                         events.extend(items[: limit - len(events)])
                         cursor = items[-1].get("event_id")
-                        if isinstance(cursor, str) and cursor and cursor != after:
+                        if isinstance(cursor, str) and cursor and cursor not in seen:
+                            seen.add(cursor)
                             after = cursor
                             continue
                     raise StudioFederationError(
@@ -929,8 +955,14 @@ class StudioFederationService:
                         code="invalid_response_shape",
                         service_id=service.service_id,
                     )
-        except TimeoutError:
-            pass
+        except TimeoutError as exc:
+            raise StudioFederationError(
+                status_code=504,
+                detail="Task history replay timed out.",
+                code="upstream_timeout",
+                service_id=service.service_id,
+                retryable=True,
+            ) from exc
         except StudioFederationError as exc:
             if exc.upstream_status != 410:
                 raise
@@ -1475,9 +1507,9 @@ class StudioFederationService:
             return None
         return capability_id in capability_document.supported_routes
 
-    def _has_spooltail_history(self, service: ServiceRecord) -> bool:
+    def _has_task_history(self, service: ServiceRecord) -> bool:
         document = self._capability_document(service)
-        return document is not None and _SPOOLTAIL_HISTORY_FEATURE in document.feature_flags
+        return document is not None and not _TASK_HISTORY_FEATURES.isdisjoint(document.feature_flags)
 
     def _missing_route_404_enabled(self, service: ServiceRecord) -> bool:
         capability_document = self._capability_document(service)

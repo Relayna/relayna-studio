@@ -44,6 +44,12 @@ Your role and the service's supported operations both matter.
 3. [Investigate a failure](docs/operator-tour.md#find-one-task). Check the
    scope, payload and prior attempts before using [Recovery Center](docs/studio-recovery-center.md).
 
+For the portable services preview, deploy both preview components and refresh
+the registry. The [service API guide](docs/studio-backend.md#portable-service-discovery-and-history-preview)
+covers discovery, status and cursor replay on Spooltail and RabbitMQ + Redis.
+See [task inspection](docs/studio-frontend.md#portable-services-preview) for
+standard, interactive and conversational examples.
+
 ## Find the owner
 
 | Work | Start here |

@@ -811,3 +811,16 @@ def test_spooltail_path_uses_scoped_gateway_trace_ids_and_links_attempt_evidence
     }
     assert next(node for node in result.nodes if node.id == "observation:gateway-1").trace_id == trace_id
     assert any(edge.source == "observation:gateway-1" and edge.kind == "observed_trace" for edge in result.edges)
+
+
+def test_task_history_gap_does_not_fall_back_to_trace_ids_in_user_output() -> None:
+    for feature in ("relayna.task_history.v1", "spooltail.task_history.v1"):
+        detail = {
+            "task_id": "task-123",
+            "service": {"capabilities": {"feature_flags": [feature]}},
+            "history": None,
+            "latest_status": {"event": {"result": {"trace_id": "2" * 32}}},
+        }
+        trace_ids: set[str] = set()
+        _collect_detail_trace_ids(detail, trace_ids)
+        assert not trace_ids
