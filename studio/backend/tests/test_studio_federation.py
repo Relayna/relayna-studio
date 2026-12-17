@@ -1838,9 +1838,25 @@ def test_portable_discovery_and_service_backed_task_detail(monkeypatch, backend,
         assert cursors == [None, "1-0", "2-0"]
 
 
+@pytest.mark.parametrize("backend", ["rabbitmq_redis", "spooltail"])
+def test_portable_conversation_accepts_empty_actions(backend) -> None:
+    document = _portable_document(backend, "conversational")
+    document["interaction"]["actions"] = []
+    document["conversation"].update({"strategy": "reexecute", "revisions": False, "output": "sources"})
+    document["service_profile"]["output"] = "sources"
+    fetcher = HttpCapabilityFetcher(
+        client_factory=lambda timeout: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)), timeout=timeout
+        )
+    )
+    capabilities = asyncio.run(fetcher.fetch("https://search.example.test")).model_dump()
+    assert capabilities["conversation"] == document["conversation"]
+    assert capabilities["service_profile"]["backend"] == backend
+
+
 @pytest.mark.parametrize("invalid", ["topology", "spooltail", "cancel", "schema", "actions", "output", "missing"])
 def test_portable_discovery_rejects_contradictory_capabilities(invalid) -> None:
-    document = _portable_document("rabbitmq_redis", "conversational")
+    document = _portable_document("rabbitmq_redis", "interactive" if invalid == "actions" else "conversational")
     if invalid == "topology":
         document["topology_kind"] = "spooltail"
     elif invalid == "spooltail":

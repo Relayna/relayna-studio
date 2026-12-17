@@ -78,7 +78,7 @@ Only Spooltail services advertise native `spooltail.*` flags. Set `output` to
 | --- | --- |
 | `standard` | Omit interaction and conversation flags and descriptors. |
 | `interactive` | Include `relayna.interactions.v1` and `interaction` with version `1.0`, matching title and input schema, and at least one action. |
-| `conversational` | Include the interactive pair plus `relayna.conversation.v1` and `conversation` with matching output and side effects, strategy, natural language, streaming and revision settings. |
+| `conversational` | Include the interaction flag and descriptor (an empty `actions` list is valid), plus `relayna.conversation.v1` and `conversation` with matching output and side effects, strategy, natural language, streaming and revision settings. |
 
 Studio rejects contradictory declarations on refresh. Without the service
 flag it keeps legacy discovery behavior. The registry stores only the profile

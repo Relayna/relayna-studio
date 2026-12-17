@@ -59,7 +59,7 @@ class _PortableCapabilities(CapabilityDocument):
             or self.interaction.get("title") != profile.title
             or self.interaction.get("input_schema") != profile.input_schema
             or not isinstance(self.interaction.get("actions"), list)
-            or not self.interaction["actions"]
+            or (not conversational and not self.interaction["actions"])
         ):
             raise ValueError("Inconsistent interaction descriptor")
         if self.conversation and (
