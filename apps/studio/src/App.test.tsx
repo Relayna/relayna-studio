@@ -3350,6 +3350,37 @@ describe("App", () => {
     expect(fetchMock.mock.calls.every(([url, init]) => (init?.method || "GET") === "GET" && !String(url).includes("/interactions"))).toBe(true);
   });
 
+  it("limits broker conversation output to published text and clears it when a reload is denied", async () => {
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    const original = fetchMock.getMockImplementation()!;
+    const detail = taskDetailResponse({ dlqItems: [] });
+    const event = {
+      status: "completed", result: { text: "Published translation", token: "hidden" },
+      meta: { conversation: { content_revision: 1 }, interaction: { revision: 7, input: { text: "hidden" } } },
+    };
+    let denied = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) !== "/studio/tasks/payments-api/task-123?join=none") return original(input, init);
+      if (denied) return jsonResponse({ detail: "Task access denied" }, 403);
+      return jsonResponse({
+        ...detail,
+        service: { ...detail.service, capabilities: { feature_flags: ["spooltail.task_history.v1"] } },
+        latest_status: { ...detail.latest_status, event },
+        history: { ...detail.history, events: [event], count: 1 },
+      });
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText("View content revision 1", {}, { timeout: 5000 }));
+    expect(screen.getByText("Published translation")).toBeVisible();
+    expect(screen.queryByLabelText("Task result JSON")).toBeNull();
+    expect(screen.queryByText(/hidden/)).toBeNull();
+    denied = true;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Task access denied");
+    expect(screen.queryByText("Published translation")).toBeNull();
+    expect(fetchMock.mock.calls.every(([, init]) => (init?.method || "GET") === "GET")).toBe(true);
+  });
+
   it("renders the direct task detail route with graph, timeline, logs, joins, and SSE cleanup", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
 

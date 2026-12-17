@@ -163,6 +163,25 @@ responding. If the request is closed, expired or unclear, reload and check the
 originating client. For a follow-up task, use the parent link to inspect the
 earlier run when its registered service is known in the selected environment.
 
+### Compare published content
+
+Look for **Conversation v1** in **Services**. Open the service to check what
+it advertises, then use **Task Search** to open a task. The registry may only
+have the feature flag. The task's recorded events show what actually happened.
+
+In **Interaction Timeline**, **Revision** counts changes to the interaction
+state. **Content** identifies a published version of this task's output. A
+worker can reply to a question without changing either number. Match **Reply
+to** with the interaction ID. **Partial output** shows the latest retained
+update for an unfinished revision. Reload to check for a newer update.
+
+Open **Compare content revisions** and choose **To**, then **From**. For
+example, if content 3 restored content 1, Studio selects 1 and 3 by default.
+Choose 2 under **From** to see what the restore replaced. The highlight spans
+the first through the last difference, including any unchanged text between
+them. Use **View content revision** when only one version is available.
+Compare within a task. Follow the parent task link to inspect an earlier run.
+
 ## Compare the two failure records
 
 **Indexed message.** In a connected instance, open the service and choose

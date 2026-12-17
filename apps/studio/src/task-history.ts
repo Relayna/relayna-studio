@@ -82,12 +82,49 @@ function readInteraction(event: Record<string, unknown>) {
   };
 }
 
-function readStatus(event: Record<string, unknown>) {
+// Keep output as inert text. Reject whole values rather than comparing a masked
+// or truncated pair as if it were the published content.
+function displayText(value: unknown, limit = 32_768) {
+  if (typeof value !== "string" || value.length > limit || !value.trim()) return undefined;
+  if (/\b(?:bearer|basic)\s+\S+|(?:authorization|password|secret|token|api[_-]?key|signature)["']?\s*[:=]|-----BEGIN [\w ]*PRIVATE KEY-----|:\/\/[^\s/:]+:[^\s/]+@|\bsk-[\w-]{12,}/i.test(value)) return undefined;
+  return value;
+}
+
+function readConversation(event: Record<string, unknown>, gated: boolean) {
+  const data = record(event.meta) && event.meta.conversation;
+  if (!record(data) || (gated && event.status !== "completed")) return null;
+  if (data.partial !== undefined && typeof data.partial !== "boolean") return null;
+  const partial = data.partial === true;
+  const content = readRevision(data.content_revision);
+  const parent = readRevision(data.parent_content_revision);
+  const sequence = readRevision(data.sequence);
+  if (partial && (gated || sequence === undefined || data.content_revision !== undefined)) return null;
+  const reply = displayText(data.reply_to, 256);
+  const description = displayText(data.description, 256);
+  if (!partial && !content && !reply && !description && !parent) return null;
+  return {
+    content: content || undefined,
+    parent: parent && (!content || parent < content) ? parent : undefined,
+    sequence: partial ? sequence : undefined,
+    reply, description,
+    message: reply && !gated ? displayText(event.message) : undefined,
+    output: (partial || content) && record(event.result) ? displayText(event.result.text) : undefined,
+  };
+}
+
+export function hasConversationEvidence(detail: StudioTaskDetail) {
+  const hasMetadata = (event: Record<string, unknown> | undefined) =>
+    event?.status === "waiting_for_approval" || (record(event?.meta) && "conversation" in event.meta);
+  return hasMetadata(detail.latest_status?.event) || detail.history?.events.some(hasMetadata);
+}
+
+function readStatus(event: Record<string, unknown>, gated: boolean) {
   return {
     eventId: text(event.event_id),
     status: text(event.status),
     timestamp: extractRecordTimestamp(event),
     interaction: readInteraction(event),
+    conversation: readConversation(event, gated),
   };
 }
 
@@ -101,8 +138,13 @@ function isNewSnapshot(snapshot: Status, events: Status[]) {
   if (last.timestamp && snapshot.timestamp && Date.parse(snapshot.timestamp) < Date.parse(last.timestamp)) return false;
   const next = snapshot.interaction;
   const previous = last.interaction;
-  if (!next && snapshot.status === last.status) return false;
   if (next && previous && next.revision < previous.revision) return false;
+  const conversation = snapshot.conversation;
+  if (conversation && (snapshot.eventId || conversation.sequence !== last.conversation?.sequence ||
+      conversation.content !== last.conversation?.content || conversation.reply !== last.conversation?.reply ||
+      conversation.message !== last.conversation?.message || conversation.output !== last.conversation?.output ||
+      conversation.description !== last.conversation?.description)) return true;
+  if (!next && snapshot.status === last.status) return false;
   return snapshot.status !== last.status || next?.revision !== previous?.revision ||
     next?.id !== previous?.id || next?.question?.id !== previous?.question?.id;
 }
@@ -112,24 +154,70 @@ export function interactionHistory(detail: StudioTaskDetail) {
     record(event) && (event.task_id == null || event.task_id === detail.task_id) &&
     (event.service_id == null || event.service_id === detail.service_id);
   const history = detail.history && matches(detail.history) ? detail.history.events.filter(matches) : [];
-  const events = history.map(readStatus);
   const latest = detail.latest_status;
-  const snapshot = latest && matches(latest) && matches(latest.event) ? readStatus(latest.event) : null;
+  const current = latest && matches(latest) && matches(latest.event) ? latest.event : null;
+  const approval = (event: Record<string, unknown>) => event.status === "waiting_for_approval" ||
+    (record(event.meta) && record(event.meta.interaction) && strings(event.meta.interaction.allowed_actions)?.includes("approve"));
+  const gated = history.some(approval) || !!(current && approval(current));
+  const events = history.map((event) => readStatus(event, gated));
+  const snapshot = current && readStatus(current, gated);
 
   // Studio reads latest status and retained history independently. Include a newer
   // snapshot once, without collapsing distinct feedback events at the same revision.
   if (snapshot && isNewSnapshot(snapshot, events)) events.push(snapshot);
 
   const rows = [];
+  const revisions = new Map<number, { text: string; parent?: number } | null>();
   let open: Status["interaction"] = null;
-  for (const { status, timestamp, interaction } of events) {
-    // A rejection records feedback but leaves the current question at its revision.
-    const rejected = status === "feedback" && interaction?.disposition === "rejected";
-    if (!rejected || open?.revision !== interaction.revision) open = null;
-    if (!interaction) continue;
+  let partial: Status | null = null;
+  let revision = -1;
+  let publishedRevision = -1;
+  let partialCount = 0;
+  let ended = false;
+  let firstOutput: string | null | undefined;
+  for (const event of events) {
+    const { status, interaction, conversation } = event;
+    const next = interaction?.revision;
+    if (status && TASK_TERMINAL_STATUSES.has(status)) ended = true;
+    if (ended || (next !== undefined && next > revision)) partial = null;
+    if (next !== undefined) revision = Math.max(revision, next);
+    if (conversation?.sequence !== undefined) {
+      // Cumulative frames replace one another only within the same command.
+      if (!ended && next === revision && revision > publishedRevision && conversation.sequence > (partial?.conversation?.sequence ?? -1)) {
+        partial = event;
+        partialCount++;
+        if (conversation.output && firstOutput === undefined) firstOutput = event.timestamp;
+      }
+      continue;
+    }
+    if (conversation?.content) {
+      if (next === undefined || next === revision) {
+        partial = null;
+        publishedRevision = revision;
+      }
+      const { content, output, parent } = conversation;
+      if (output) {
+        if (firstOutput === undefined) firstOutput = event.timestamp;
+        const previous = revisions.get(content);
+        // A replay may repeat a publication. Conflicting copies are unsafe to compare.
+        if (previous === undefined) revisions.set(content, { text: output, parent });
+        else if (previous?.text !== output) revisions.set(content, null);
+      }
+    }
+    // A rejection or read-only answer can leave the current question open.
+    const feedback = status === "feedback" && (interaction?.disposition === "rejected" || conversation?.reply);
+    if (!feedback || open?.revision !== next) open = null;
+    if (!interaction && !conversation) continue;
     const request = status === "waiting_for_approval" ? "approve" : status === "waiting_for_input" ? "answer" : null;
-    if (request && (!interaction.actions || interaction.actions.includes(request))) open = interaction;
-    rows.push({ status, timestamp, interaction, request });
+    if (interaction && request && (!interaction.actions || interaction.actions.includes(request))) open = interaction;
+    rows.push({ ...event, request });
   }
-  return { rows: rows.reverse(), open, latestOnly: !history.length && !!snapshot };
+  const start = events.find((event) => event.status === "queued")?.timestamp;
+  const delay = start && firstOutput ? Date.parse(firstOutput) - Date.parse(start) : -1;
+  const snapshots = Array.from(revisions, ([id, value]) => value ? [{ id, ...value }] : []).flat().sort((a, b) => b.id - a.id);
+  return {
+    usage: detail.history && matches(detail.history) ? detail.history.gateway_usage : null,
+    rows: rows.reverse(), open, latestOnly: !history.length && !!snapshot,
+    snapshots, partial, partialCount, firstOutputMs: delay >= 0 ? delay : null,
+  };
 }
