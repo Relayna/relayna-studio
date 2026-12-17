@@ -842,9 +842,9 @@ Task detail trace behavior is optional:
 - the trace action can apply the trace ID to the task log text filter so logs
   and spans can be compared in one task view
 
-### Portable services (preview)
+### Portable services
 
-After deploying the [preview backend](studio-backend.md#portable-service-discovery-and-history-preview),
+After deploying the [Studio 1.17.0 backend](studio-backend.md#portable-service-discovery-and-history),
 refresh each registration. **Services**, the service overview and **Task Detail**
 show the advertised mode and backend, for example **Interactive · Spooltail**
 or **Standard · RabbitMQ + Redis**. The service overview also identifies
@@ -869,7 +869,7 @@ actions. Service permissions and advertised recovery routes still apply.
 
 The [Interaction Timeline](operator-tour.md#inspect-an-interactive-task)
 reads `meta.interaction` from the existing task detail response. It works with
-both service and retained broker history on the 1.16.0 backend. A service can
+both portable task history and older Spooltail history. A service can
 advertise `relayna.interactions.v1` and still have ordinary tasks. Studio shows
 interaction rows for records with a nonnegative integer revision that match
 the task and service being viewed. Conversation events can also appear without
@@ -889,11 +889,11 @@ task detail permission checks. Studio sends no interaction requests.
 
 ### Conversation evidence
 
-The registry marks services advertising `relayna.conversation.v1`. Studio
-1.16.0 retains the feature flag but its SDK omits the optional `conversation`
-descriptor on refresh. Service details show settings only when a complete
-v1 descriptor is available. Task evidence uses the existing authorized
-history and latest status reads independently of capability refresh.
+Studio 1.17.0 retains the `conversation` settings for portable services
+advertising `relayna.conversation.v1`. Legacy registrations can retain just
+the flag. Service details show settings only for a complete v1 descriptor.
+Task evidence uses the existing authorized history and latest status reads
+independently of capability refresh.
 
 - `meta.conversation.reply_to` ties a worker's `message` to an interaction.
   A content revision belongs to one task. Its `parent_content_revision`

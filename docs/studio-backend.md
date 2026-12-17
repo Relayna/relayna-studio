@@ -29,19 +29,19 @@ browser -> Studio frontend -> /studio/* -> Studio backend -> registered Relayna 
 
 The browser should not call each registered service directly.
 
-## Portable service discovery and history (preview)
+## Portable service discovery and history
 
-Deploy the preview **backend and UI** together. The 1.16.0 backend drops
+Deploy the Studio 1.17.0 **backend and UI** together. The 1.16.0 backend drops
 `service_profile` on refresh and only recognizes Spooltail's task history
 flag. No Studio database migration or broker connection is required. Keep
-Studio's own PostgreSQL and Redis separate from service state. In the preview
+Studio's own PostgreSQL and Redis separate from service state. In the example
 Docker stack all six services use Spooltail by default. Use a separate test
 deployment for RabbitMQ + Redis. Never move a running task between providers.
 
 Register the service HTTP base URL under its stable service ID. An administrator
 can refresh it with `POST /studio/services/{service_id}/refresh`. Studio reads
 `GET /relayna/capabilities` from that registered address, subject to its
-outbound allowlist. The [SDK HTTP API](https://github.com/Relayna/relayna-sdk/blob/feat/portable-services/docs/portable-api.md)
+outbound allowlist. The [SDK HTTP API](https://github.com/Relayna/relayna-sdk/blob/main/docs/portable-api.md)
 specifies service submission, events and control requests. A standard worker
 can return the following discovery document.
 
@@ -114,7 +114,7 @@ Gateway task usage needs the existing service mapping and export access on
 either backend. A history gap leaves trace IDs from task output untrusted.
 Studio uses scoped Gateway observations for those trace links.
 Per-version observations travel in `event.meta.revision_usage`.
-See [operator behavior](studio-frontend.md#portable-services-preview) for
+See [operator behavior](studio-frontend.md#portable-services) for
 approval, result and revision visibility.
 
 ## Package And Runtime Model

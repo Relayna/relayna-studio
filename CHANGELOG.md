@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.17.0 - 2026-12-17
+
+- Follow questions, approvals and feedback in the read-only Interaction
+  Timeline. Check the worker's disposition and follow a linked parent task.
+- Match replies to interactions and inspect the latest retained partial
+  output. Compare published text across branches and restores, including
+  the parent of each content revision.
+- Inspect per-version render time, model, segment reuse, tokens and estimated
+  cost separately from Gateway usage for the entire task. Missing or
+  conflicting evidence stays unavailable.
+- Identify standard, interactive and conversational services on Spooltail
+  and RabbitMQ + Redis. Read completed text, status and paginated history
+  from the registered service. Report cursor gaps and failed reads even
+  when the latest status is available.
+- Update Vite to 8.3.8, Vitest and its coverage provider to 4.1.12 and the
+  transitive semver dependency to 7.8.6 to address frontend audit findings.
+
+Deploy both Studio 1.17.0 components and refresh service registrations.
+The SDK pin, Studio API routes, permissions and PostgreSQL schema are
+unchanged. Respond to prompts and request cancellation in the original client.
+
 ## Studio 1.16.0 - 2026-12-12
 
 - Fetch shared observability profiles in one PostgreSQL query per registry

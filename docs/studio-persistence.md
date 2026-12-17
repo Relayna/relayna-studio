@@ -2,9 +2,9 @@
 
 Since 1.6.0, Relayna Studio uses PostgreSQL and Redis together. PostgreSQL is the
 authoritative system of record for the Studio control plane. Redis remains a
-required low-latency transport and ephemeral-state service. This change is
-limited to Studio: Relayna SDK service runtimes continue to use their existing
-Redis stores and do not require PostgreSQL.
+required low-latency transport and ephemeral-state service. Keep Studio's
+stores separate from the task service's Spooltail or RabbitMQ + Redis
+deployment. Studio reads portable history over the registered HTTP service.
 
 ## Storage ownership
 
@@ -79,16 +79,17 @@ send traffic only after `/readyz` succeeds.
 From `studio/backend/`, set `RELAYNA_STUDIO_DATABASE_URL` through your
 secret manager. First inspect the target with `make db-current`. For a planned
 upgrade, confirm the target database, backup and release before running
-`make db-upgrade`. Check `make db-current` again. Studio 1.16.0 expects
+`make db-upgrade`. Check `make db-current` again. Studio 1.17.0 expects
 `0003_recovery (head)`. A downgrade is a separate destructive rollback.
 
 The backend image contains `alembic`, `alembic.ini`, and all revision files, so
-the same operation can optionally be a one-shot deployment job:
+the same operation can optionally be a one-shot deployment job. Set
+`STUDIO_BACKEND_IMAGE` to the verified backend image from your deployment.
 
 ```bash
 docker run --rm \
   -e RELAYNA_STUDIO_DATABASE_URL \
-  ghcr.io/relayna/relayna-studio-backend:1.16.0 \
+  "${STUDIO_BACKEND_IMAGE:?Set the verified backend image reference}" \
   alembic upgrade head
 ```
 

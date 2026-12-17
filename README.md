@@ -4,7 +4,7 @@ Find a task across Relayna services, follow its execution and decide whether it
 is safe to retry. Studio brings the service registry, task history, telemetry
 and recovery controls into one operator console.
 
-[Try the console](docs/operator-tour.md) · [Documentation site](https://relayna.github.io/relayna-studio/) · [Start a connected instance](docs/getting-started.md) · [Guide index](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1160)
+[Try the console](docs/operator-tour.md) · [Documentation site](https://relayna.github.io/relayna-studio/) · [Start a connected instance](docs/getting-started.md) · [Guide index](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1170)
 
 [![Studio Task Detail showing the Reports API timeout, correlation batch-17 and one dead-letter message](docs/assets/images/studio/v1.16.0/task.png)](docs/assets/images/studio/v1.16.0/task.png)
 
@@ -44,11 +44,17 @@ Your role and the service's supported operations both matter.
 3. [Investigate a failure](docs/operator-tour.md#find-one-task). Check the
    scope, payload and prior attempts before using [Recovery Center](docs/studio-recovery-center.md).
 
-For the portable services preview, deploy both preview components and refresh
-the registry. The [service API guide](docs/studio-backend.md#portable-service-discovery-and-history-preview)
+## Inspect a task in Studio 1.17.0
+
+Deploy the backend and frontend together and refresh service registrations.
+The [service API guide](docs/studio-backend.md#portable-service-discovery-and-history)
 covers discovery, status and cursor replay on Spooltail and RabbitMQ + Redis.
-See [task inspection](docs/studio-frontend.md#portable-services-preview) for
-standard, interactive and conversational examples.
+See [task inspection](docs/studio-frontend.md#portable-services) for
+standard, interactive and conversational examples. Use the
+[Interaction Timeline](docs/operator-tour.md#inspect-an-interactive-task)
+to check how a worker handled an answer or approval. For conversations,
+[compare published versions](docs/operator-tour.md#compare-published-content)
+and inspect usage for each revision. Respond in the client that started the task.
 
 ## Find the owner
 
