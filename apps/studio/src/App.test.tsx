@@ -3309,6 +3309,47 @@ describe("App", () => {
     expect(calls).toBe(1);
   });
 
+  it("shows read-only interaction history and drops the previous question on a denied parent read", async () => {
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123?environment=prod");
+    const original = fetchMock.getMockImplementation()!;
+    const detail = taskDetailResponse({ dlqItems: [] });
+    const request = {
+      status: "waiting_for_approval",
+      meta: { interaction: {
+        revision: 2, allowed_actions: ["approve", "cancel"], question: { id: "review", prompt: "Approve translation?" },
+        parent_service: "payments-api", parent_task_id: "source-123",
+      } },
+    };
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === "/studio/auth/session") {
+        const payload = await adminSessionResponse().json();
+        return jsonResponse({ ...payload, user: { ...payload.user, role: "readonly" } });
+      }
+      if (String(input) === "/studio/tasks/payments-api/task-123?join=none") {
+        return jsonResponse({
+          ...detail,
+          latest_status: { ...detail.latest_status, event: request },
+          history: { ...detail.history, events: [request], count: 1 },
+        });
+      }
+      if (String(input) === "/studio/tasks/payments-api/source-123?join=none") {
+        return jsonResponse({ detail: "Parent access denied" }, 403);
+      }
+      return original(input, init);
+    });
+    render(<App />);
+    const timeline = within((await screen.findByRole("heading", { name: "Interaction Timeline" }, { timeout: 5000 })).closest("section")!);
+    expect(timeline.getByText("Approve translation?")).toBeVisible();
+    expect(timeline.getByText(/Respond in the originating client/)).toBeVisible();
+    expect(timeline.queryByRole("button")).toBeNull();
+    expect(timeline.queryByRole("textbox")).toBeNull();
+    fireEvent.click(timeline.getByRole("link", { name: "payments-api/source-123" }));
+    expect(screen.queryByText("Approve translation?")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Parent access denied");
+    expect(screen.queryByText("Interaction Timeline")).toBeNull();
+    expect(fetchMock.mock.calls.every(([url, init]) => (init?.method || "GET") === "GET" && !String(url).includes("/interactions"))).toBe(true);
+  });
+
   it("renders the direct task detail route with graph, timeline, logs, joins, and SSE cleanup", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
 
@@ -3323,6 +3364,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Graph" }));
     expect(await screen.findByTestId("rf-root")).toBeInTheDocument();
     expect(screen.getByText("Task Timeline")).toBeInTheDocument();
+    expect(screen.queryByText("Interaction Timeline")).toBeNull();
     expect(screen.getByText("Task Logs", { selector: "summary" })).toBeInTheDocument();
     expect(screen.getByText("Joined Refs")).toBeInTheDocument();
     expect(screen.getByText("Join Warnings")).toBeInTheDocument();

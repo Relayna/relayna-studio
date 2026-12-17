@@ -1,0 +1,71 @@
+.interaction-timeline {
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.interaction-timeline ol {
+  margin: 0;
+  max-height: min(70vh, 600px);
+  padding-left: 6px;
+  list-style: none;
+}
+
+.interaction-event {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  padding: 0 0 20px 18px;
+  border-left: 2px solid var(--studio-border);
+}
+
+.interaction-event:last-child {
+  border-color: transparent;
+  padding-bottom: 0;
+}
+
+.interaction-event::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: -6px;
+  width: 10px;
+  height: 10px;
+  background: var(--studio-border-strong);
+  border-radius: 50%;
+}
+
+.interaction-event:first-child::before {
+  background: var(--studio-primary);
+}
+
+.interaction-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.interaction-heading > strong:first-child::first-letter {
+  text-transform: uppercase;
+}
+
+.interaction-heading time {
+  margin-left: auto;
+}
+
+.interaction-event ul {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.interaction-active { color: var(--studio-info); }
+.interaction-applied { color: var(--studio-success); }
+.interaction-expired,
+.interaction-rejected { color: var(--studio-danger); }
+
+@media (max-width: 600px) {
+  .interaction-heading time {
+    width: 100%;
+  }
+}

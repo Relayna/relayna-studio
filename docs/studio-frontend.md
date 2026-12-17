@@ -842,6 +842,26 @@ Task detail trace behavior is optional:
 - the trace action can apply the trace ID to the task log text filter so logs
   and spans can be compared in one task view
 
+### Interaction history
+
+The [Interaction Timeline](operator-tour.md#inspect-an-interactive-task)
+reads `meta.interaction` from the existing task detail response. It works with
+both service and retained broker history on the 1.16.0 backend. A service can
+advertise `relayna.interactions.v1` and still have ordinary tasks. Studio shows
+the panel only for records with a nonnegative integer revision that match the
+task and service being viewed.
+
+Studio preserves history order, shows the newest entry first and checks the
+separately fetched latest status. If only the latest status is available, the
+panel says so. Use **Reload** on Task Detail for a new snapshot. The live event
+stream updates the separate **Task Timeline**.
+
+Questions and approvals show their prompt, choices and deadline when provided.
+Feedback shows the worker's action, interaction ID, disposition and reason.
+The panel omits action inputs and arbitrary metadata. A parent ID without a
+known matching service stays plain text. Following a link uses the normal
+task detail permission checks. Studio sends no interaction requests.
+
 ### Workflow, logs, events, and DLQ views
 
 These views depend on backend support:

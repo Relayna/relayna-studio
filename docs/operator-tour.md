@@ -144,6 +144,25 @@ select an event to center logs and resource charts on the same 30 seconds
 either side. Pod CPU and memory may include other work. Missing providers,
 gaps or out-of-order records are reasons to seek more evidence.
 
+### Inspect an interactive task
+
+On a connected service that records interactions, open **Task Detail → Overview**.
+The **Interaction Timeline** below the task summary shows the newest status
+first. Choose **Reload** at the top of Task Detail to refresh the history.
+The static report in this tour has no interactions.
+
+For example, a translation worker might ask “Which bank?” at revision 0.
+If it rejects a stale answer, the reason appears next to **Rejected** and
+the same question can remain **Active**. Look for **Applied** and the revision
+reported by the worker. A submission receipt alone does not confirm a change.
+An approval request can follow with a new question ID.
+
+Respond in the client that started the task. Studio is read-only here, even
+for administrators. Check the question ID, deadline and revision before
+responding. If the request is closed, expired or unclear, reload and check the
+originating client. For a follow-up task, use the parent link to inspect the
+earlier run when its registered service is known in the selected environment.
+
 ## Compare the two failure records
 
 **Indexed message.** In a connected instance, open the service and choose

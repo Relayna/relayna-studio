@@ -1,6 +1,8 @@
 import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
+import { InteractionTimeline } from "../interaction-timeline";
+import { extractRecordTimestamp, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -39,25 +41,13 @@ import type {
   StudioTraceSpan,
 } from "../types";
 
+export { extractRecordTimestamp, parseTimestamp } from "../task-history";
+
 const GraphSurface = lazy(() =>
   import("../graph-surface").then((module) => ({ default: module.GraphSurface })),
 );
 
 const TASK_QUEUED_STATUSES = new Set(["queued"]);
-const TASK_TERMINAL_STATUSES = new Set([
-  "cancelled",
-  "canceled",
-  "complete",
-  "completed",
-  "dead_lettered",
-  "dead-lettered",
-  "error",
-  "errored",
-  "failed",
-  "timeout",
-  "timed_out",
-  "timed-out",
-]);
 const TASK_FAILURE_STATUSES = new Set([
   "dead_lettered",
   "dead-lettered",
@@ -244,27 +234,6 @@ export function extractTaskResourceDelta(taskDetail: StudioTaskDetail | null) {
 
 export function normalizeStatusValue(value: unknown) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
-}
-
-export function parseTimestamp(value: string | null | undefined) {
-  if (!value) {
-    return null;
-  }
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
-export function extractRecordTimestamp(record: Record<string, unknown> | null | undefined) {
-  if (!record) {
-    return null;
-  }
-  for (const key of ["timestamp", "event_timestamp", "created_at", "updated_at", "ingested_at"]) {
-    const value = record[key];
-    if (typeof value === "string" && parseTimestamp(value)) {
-      return value;
-    }
-  }
-  return null;
 }
 
 export function statusFromTimelineEvent(item: StudioControlPlaneEvent) {
@@ -612,7 +581,8 @@ function TracePathExplorer({
 export function TaskDetailPage() {
   const workspaceView = useWorkspaceView();
   const { serviceId = "", taskId = "" } = useParams();
-  const [taskDetail, setTaskDetail] = useState<StudioTaskDetail | null>(null);
+  const [loadedDetail, setTaskDetail] = useState<StudioTaskDetail | null>(null);
+  const taskDetail = loadedDetail?.service_id === serviceId && loadedDetail.task_id === taskId ? loadedDetail : null;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -956,6 +926,7 @@ export function TaskDetailPage() {
   const graph = taskDetail?.execution_graph || null;
   const mermaid = graph ? buildMermaid(graph) : "";
   const latestStatusValue = String(taskDetail?.latest_status?.event?.status || graph?.summary.status || "unknown");
+  const waitingForResponse = latestStatusValue === "waiting_for_input" || latestStatusValue === "waiting_for_approval";
   const historyCount = taskDetail?.history?.count ?? 0;
   const dlqCount = taskDetail?.dlq_messages?.items.length ?? 0;
   const taskTimelineItems = taskTimeline?.items || [];
@@ -1052,7 +1023,9 @@ export function TaskDetailPage() {
             <section className={`studio-incident-header${failedTask ? " studio-incident-header--failure" : ""}`}>
               <div className="studio-incident-header__status">
                 <span>Task status</span>
-                <strong>{latestStatusValue}</strong>
+                <strong style={waitingForResponse && !failedTask ? { color: "var(--studio-info)" } : undefined}>
+                  {waitingForResponse ? latestStatusValue.replace(/_/g, " ") : latestStatusValue}
+                </strong>
               </div>
               <div className="studio-incident-header__identity">
                 <p className="studio-page-eyebrow">{taskDetail.service.name}</p>
@@ -1061,10 +1034,20 @@ export function TaskDetailPage() {
               </div>
               <div className="studio-incident-header__reason">
                 <span>{failedTask ? "Failure summary" : "Current signal"}</span>
-                <strong>{failedTask ? failureReason : "Task has no terminal failure signal."}</strong>
-                <p>{failedTask ? "Inspect timeline and DLQ evidence before retrying." : "Follow live timeline updates for the next transition."}</p>
+                {waitingForResponse && !failedTask ? (
+                  <>
+                    <strong>The worker requested a response.</strong>
+                    <p>Check the originating client for the current request.</p>
+                  </>
+                ) : (
+                  <>
+                    <strong>{failedTask ? failureReason : "Task has no terminal failure signal."}</strong>
+                    <p>{failedTask ? "Inspect timeline and DLQ evidence before retrying." : "Follow live timeline updates for the next transition."}</p>
+                  </>
+                )}
               </div>
             </section>
+            <InteractionTimeline detail={taskDetail} />
             <label className="studio-filter-field"><span>Shared telemetry window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
               const mode = event.target.value as TaskLogWindowMode;
               if (!mode || !taskDetail) return;
