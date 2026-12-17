@@ -3356,7 +3356,10 @@ describe("App", () => {
     const detail = taskDetailResponse({ dlqItems: [] });
     const event = {
       status: "completed", result: { text: "Published translation", token: "hidden" },
-      meta: { conversation: { content_revision: 1 }, interaction: { revision: 7, input: { text: "hidden" } } },
+      meta: {
+        conversation: { content_revision: 1 }, interaction: { revision: 7, input: { text: "hidden" } },
+        revision_usage: { model: "translation-small", latency_ms: 30, private: "hidden" },
+      },
     };
     let denied = false;
     fetchMock.mockImplementation(async (input, init) => {
@@ -3366,18 +3369,24 @@ describe("App", () => {
         ...detail,
         service: { ...detail.service, capabilities: { feature_flags: ["spooltail.task_history.v1"] } },
         latest_status: { ...detail.latest_status, event },
-        history: { ...detail.history, events: [event], count: 1 },
+        history: {
+          ...detail.history, events: [event], count: 1,
+          gateway_usage: { observations: 0, source_available: true, input_tokens: 0, output_tokens: 0, total_tokens: 0, estimated_cost_usd: null },
+        },
       });
     });
     render(<App />);
     fireEvent.click(await screen.findByText("View content revision 1", {}, { timeout: 5000 }));
     expect(screen.getByText("Published translation")).toBeVisible();
+    expect(screen.getByText("translation-small")).toBeVisible();
+    expect(screen.getByText(/No retained Gateway observations/)).toBeVisible();
     expect(screen.queryByLabelText("Task result JSON")).toBeNull();
     expect(screen.queryByText(/hidden/)).toBeNull();
     denied = true;
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Task access denied");
     expect(screen.queryByText("Published translation")).toBeNull();
+    expect(screen.queryByText("translation-small")).toBeNull();
     expect(fetchMock.mock.calls.every(([, init]) => (init?.method || "GET") === "GET")).toBe(true);
   });
 

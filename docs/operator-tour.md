@@ -175,12 +175,22 @@ worker can reply to a question without changing either number. Match **Reply
 to** with the interaction ID. **Partial output** shows the latest retained
 update for an unfinished revision. Reload to check for a newer update.
 
-Open **Compare content revisions** and choose **To**, then **From**. For
-example, if content 3 restored content 1, Studio selects 1 and 3 by default.
-Choose 2 under **From** to see what the restore replaced. The highlight spans
-the first through the last difference, including any unchanged text between
-them. Use **View content revision** when only one version is available.
-Compare within a task. Follow the parent task link to inspect an earlier run.
+Open **Compare content revisions** and choose any two retained versions.
+If content 3 restored content 1, Studio selects 1 and 3 by default. Choose 2
+under **From** to see what the restore replaced. **Lineage** follows the
+reported parents of each selection. For example, `1 → 3` skips version 2.
+If an ancestor is unavailable, Studio stops tracing that branch there.
+Deletions and additions highlight changed words. For large edits, a notice
+identifies a single highlight spanning the first through the last difference.
+Use **View content revision** when only one version is available. Follow the
+parent task link to inspect a different run.
+
+Use **Version usage** to see which model rendered each published version,
+how long the render took, how many segments it reused and any reported
+token counts and cost estimate. A zero means the service reported zero.
+An unavailable field means the evidence is missing, invalid or inconsistent.
+**Gateway** covers retained requests for the entire task. Keep these figures
+separate because they may include some of the same work.
 
 ## Compare the two failure records
 

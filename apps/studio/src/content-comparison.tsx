@@ -1,36 +1,107 @@
+/// <reference lib="es2022.intl" />
 import { useState } from "react";
 
 import type { interactionHistory } from "./task-history";
 import { inputStyle } from "./ui";
 
-type Snapshots = ReturnType<typeof interactionHistory>["snapshots"];
+type ComparisonProps = Pick<ReturnType<typeof interactionHistory>, "snapshots" | "versions">;
 
-// A single changed range keeps comparison linear even for long, unrelated
-// translations. Work in Unicode code points so an edit never splits a surrogate.
-function changedRange(before: string, after: string) {
-  const left = Array.from(before);
-  const right = Array.from(after);
+function lineage(id: number, versions: Map<number, ComparisonProps["versions"][number]>) {
+  const path = [];
+  // Only strictly older parent IDs survive validation. Never fill gaps by order.
+  while (true) {
+    const item = versions.get(id);
+    if (!item || item.text === null) {
+      path.push(`${id} (unavailable)`);
+      break;
+    }
+    path.push(String(id));
+    if (item.parent == null) {
+      if (id !== 1 || item.parent === null) path.push("Parent unknown");
+      break;
+    }
+    id = item.parent;
+  }
+  return path.reverse().join(" → ");
+}
+
+const words = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+
+function tokenize(text: string) {
+  return words ? Array.from(words.segment(text), (part) => part.segment) : Array.from(text);
+}
+
+function differences(before: string, after: string) {
+  const left = tokenize(before);
+  const right = tokenize(after);
   const length = Math.min(left.length, right.length);
   let start = 0;
   let end = 0;
   while (start < length && left[start] === right[start]) start++;
   while (end < length - start && left[left.length - end - 1] === right[right.length - end - 1]) end++;
-  return {
-    prefix: left.slice(0, start).join(""),
-    removed: left.slice(start, left.length - end).join(""),
-    added: right.slice(start, right.length - end).join(""),
-    suffix: left.slice(left.length - end).join(""),
-  };
+
+  // Bound the longest-common-subsequence table to 1 MiB even for unrelated
+  // translations. For larger edits show a single changed range with a notice.
+  const a = left.slice(start, left.length - end);
+  const b = right.slice(start, right.length - end);
+  const stride = b.length + 1;
+  const size = (a.length + 1) * stride;
+  const coarse = size > 524288;
+  const matches = new Uint16Array(coarse ? 0 : size);
+  if (!coarse) {
+    for (let i = a.length - 1; i >= 0; i--) {
+      for (let j = b.length - 1; j >= 0; j--) {
+        const k = i * stride + j;
+        matches[k] = a[i] === b[j] ? 1 + matches[k + stride + 1] : Math.max(matches[k + stride], matches[k + 1]);
+      }
+    }
+  }
+
+  const prefix = left.slice(0, start).join("");
+  const suffix = left.slice(left.length - end).join("");
+  const removed: React.ReactNode[] = [prefix];
+  const added: React.ReactNode[] = [prefix];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    const from = i;
+    const to = j;
+    if (coarse) {
+      i = a.length;
+      j = b.length;
+    } else {
+      while (i < a.length && j < b.length && a[i] !== b[j]) {
+        const k = i * stride + j;
+        if (matches[k + stride] >= matches[k + 1]) i++;
+        else j++;
+      }
+      if (i === a.length || j === b.length) {
+        i = a.length;
+        j = b.length;
+      }
+    }
+    if (i > from) removed.push(<del key={from}>{a.slice(from, i).join("")}</del>);
+    if (j > to) added.push(<ins key={to}>{b.slice(to, j).join("")}</ins>);
+    if (i < a.length) {
+      removed.push(a[i++]);
+      added.push(b[j++]);
+    }
+  }
+  removed.push(suffix);
+  added.push(suffix);
+  return { removed, added, coarse };
 }
 
-export function ContentComparison({ snapshots }: { snapshots: Snapshots }) {
+export function ContentComparison({ snapshots, versions }: ComparisonProps) {
   const [from, setFrom] = useState<number>();
   const [to, setTo] = useState<number>();
   const latest = snapshots[0];
   if (!latest) return null;
+  const byId = new Map(versions.map((version) => [version.id, version]));
   if (snapshots.length === 1) return (
     <details>
       <summary>View content revision {latest.id}</summary>
+      <div className="studio-inline-meta">Lineage · {lineage(latest.id, byId)}</div>
       <div className="conversation-text" dir="auto">{latest.text}</div>
     </details>
   );
@@ -38,31 +109,44 @@ export function ContentComparison({ snapshots }: { snapshots: Snapshots }) {
   const after = snapshots.find((item) => item.id === to) ?? latest;
   const before = snapshots.find((item) => item.id === (from ?? after.parent) && item !== after) ??
     snapshots.find((item) => item !== after)!;
-  const { prefix, removed, added, suffix } = changedRange(before.text, after.text);
+  const diff = before.text === after.text ? null : differences(before.text, after.text);
   return (
     <details>
       <summary>Compare content revisions ({snapshots.length})</summary>
       <div className="conversation-compare">
-        <label>From
-          <select style={inputStyle} value={before.id} onChange={(event) => setFrom(Number(event.target.value))}>
-            {snapshots.filter((item) => item !== after).map(({ id }) => <option key={id} value={id}>Content {id}</option>)}
-          </select>
-        </label>
-        <label>To
-          <select style={inputStyle} value={after.id} onChange={(event) => {
-            setTo(Number(event.target.value));
-            setFrom(undefined);
-          }}>
-            {snapshots.map(({ id }) => <option key={id} value={id}>Content {id}</option>)}
-          </select>
-        </label>
+        <div>
+          <label>From
+            <select style={inputStyle} value={before.id} onChange={(event) => setFrom(Number(event.target.value))}>
+              {snapshots.filter((item) => item !== after).map(({ id }) => <option key={id} value={id}>Content {id}</option>)}
+            </select>
+          </label>
+          <div className="studio-inline-meta">Lineage · {lineage(before.id, byId)}</div>
+        </div>
+        <div>
+          <label>To
+            <select style={inputStyle} value={after.id} onChange={(event) => {
+              const id = Number(event.target.value);
+              setTo(id);
+              if (id === from) setFrom(undefined);
+            }}>
+              {snapshots.map(({ id }) => <option key={id} value={id}>Content {id}</option>)}
+            </select>
+          </label>
+          <div className="studio-inline-meta">Lineage · {lineage(after.id, byId)}</div>
+        </div>
       </div>
-      {removed || added ? (
+      {diff ? (
         <>
-          <p className="studio-inline-meta">Highlighted from the first difference to the last.</p>
+          {diff.coarse && <p className="studio-inline-meta">Large edit. Highlighted from the first difference to the last.</p>}
           <div className="conversation-compare">
-            <div className="conversation-text" dir="auto">{prefix}<del>{removed}</del>{suffix}</div>
-            <div className="conversation-text" dir="auto">{prefix}<ins>{added}</ins>{suffix}</div>
+            <div>
+              <strong>Content {before.id}</strong>
+              <div className="conversation-text" dir="auto">{diff.removed}</div>
+            </div>
+            <div>
+              <strong>Content {after.id}</strong>
+              <div className="conversation-text" dir="auto">{diff.added}</div>
+            </div>
           </div>
         </>
       ) : <><p>Identical text</p><div className="conversation-text" dir="auto">{after.text}</div></>}

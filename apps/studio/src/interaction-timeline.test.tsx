@@ -202,6 +202,103 @@ describe("conversation history", () => {
     status: "running", result: { text },
     meta: { interaction: { revision }, conversation: { partial: true, sequence } },
   });
+  const measured = (id: number, revision_usage: unknown, parent?: number) => {
+    const event = published(id, `Text ${id}`, parent);
+    return { ...event, meta: { ...event.meta, revision_usage } };
+  };
+  const usageRows = () => within(screen.getByRole("region", { name: "Version usage" })).getAllByRole("listitem");
+
+  it("meters each publication once across replays, completion and latest without allocating Gateway usage", () => {
+    const first = measured(1, { latency_ms: 0, input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0, reused_segments: 0 });
+    const second = { ...measured(2, {
+      input_tokens: 6, output_tokens: 7, estimated_cost_usd: 0.00000015, model: "translation-small",
+      latency_ms: 12345, reused_segments: 2, arbitrary: "hidden",
+    }, 1), status: "revising" };
+    const final = { ...second, status: "completed" };
+    const gateway = { observations: 2, source_available: false, total_tokens: 99, input_tokens: 88, output_tokens: 11, estimated_cost_usd: 0.02 };
+    const { container } = render(timeline([first, first, second, final], final, gateway));
+    const rows = usageRows();
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("Content 2Modeltranslation-smallInput tokens6Output tokens7Total tokens13");
+    expect(rows[0]).toHaveTextContent("Est. cost (USD)$0.00000015Render time12345 msReused segments2");
+    expect(rows[1]).toHaveTextContent("Content 1ModelUnavailableInput tokens0Output tokens0Total tokens0");
+    expect(rows[1]).toHaveTextContent("$0.000000Render time0 msReused segments0");
+    expect(screen.getByText("Task tokens · 99 (export unavailable)")).toBeVisible();
+    expect(screen.getByText("Task estimate (USD) · $0.020000")).toBeVisible();
+    expect(container).not.toHaveTextContent("hidden");
+  });
+
+  it("keeps missing or invalid fields unknown and rejects unrelated, gated or non-public usage", () => {
+    const hidden = measured(1, { model: "hidden", latency_ms: 13 });
+    const partial = frame(0, 1, "partial");
+    const { container, rerender } = render(timeline([
+      { ...hidden, task_id: "foreign" }, { ...hidden, service_id: "foreign" },
+      { ...partial, meta: { ...partial.meta, revision_usage: hidden.meta.revision_usage } },
+      { ...hidden, status: "feedback" }, { ...hidden, status: "failed" },
+      { meta: { revision_usage: hidden.meta.revision_usage } },
+    ]));
+    expect(container).not.toHaveTextContent(/hidden|Version usage/);
+    rerender(timeline([hidden, approval]));
+    expect(container).not.toHaveTextContent(/hidden|Version usage/);
+    rerender(timeline([hidden, approval], { ...measured(2, { latency_ms: 121 }), status: "completed" }));
+    expect(usageRows()).toHaveLength(1);
+    expect(usageRows()[0]).toHaveTextContent("Render time121 ms");
+    expect(container).not.toHaveTextContent("hidden");
+    rerender(timeline([
+      published(1, "legacy"), measured(2, []), measured(3, {
+        input_tokens: 10, output_tokens: "0", model: "Bearer hidden", estimated_cost_usd: -1, latency_ms: 1.1, reused_segments: -2,
+      }), measured(4, { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1, estimated_cost_usd: Infinity, model: 9 }),
+    ], undefined, { observations: 0, source_available: true, total_tokens: 0, input_tokens: 0, output_tokens: 0, estimated_cost_usd: 0 }));
+    const rows = usageRows();
+    expect(rows[0]).toHaveTextContent("Total tokensUnavailableEst. cost (USD)Unavailable");
+    expect(rows[1]).toHaveTextContent("ModelUnavailableInput tokens10Output tokensUnavailableTotal tokensUnavailable");
+    expect(rows[1]).toHaveTextContent("Est. cost (USD)UnavailableRender timeUnavailableReused segmentsUnavailable");
+    expect(screen.getAllByText("Usage unavailable")).toHaveLength(2);
+    expect(screen.getByText("Task tokens · unavailable")).toBeVisible();
+    expect(screen.getByText("Task estimate (USD) · Unavailable")).toBeVisible();
+    expect(container).not.toHaveTextContent("hidden");
+  });
+
+  it("fills missing data from latest, withholds conflicting evidence and never counts a stale snapshot", () => {
+    const first = measured(1, { input_tokens: 25, model: "small" });
+    const second = measured(2, { latency_ms: 35, model: "large" }, 1);
+    const { rerender } = render(timeline([published(1, "Text 1")], first));
+    expect(usageRows()[0]).toHaveTextContent("ModelsmallInput tokens25");
+    rerender(timeline([
+      first, measured(1, { input_tokens: 27, model: "small" }), first,
+      second, published(2, "conflict", 1), second, { ...measured(3, null), timestamp: "2026-01-02" },
+    ], { ...measured(4, { model: "stale" }), timestamp: "2026-01-01" }));
+    const rows = usageRows();
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent("Usage unavailable");
+    expect(rows[1]).toHaveTextContent("Conflicting publications");
+    expect(rows[2]).toHaveTextContent("ModelsmallInput tokensUnavailable");
+    expect(screen.queryByText("large")).toBeNull();
+    expect(screen.queryByText("stale")).toBeNull();
+  });
+
+  it("compares across branches in either order and marks missing, invalid and conflicting ancestors", () => {
+    const history = [published(1, "root"), published(2, "left", 1), published(3, "right", 1),
+      published(4, "deep", 2), published(6, "gap", 5), published(7, "bad", 7),
+      published(8, "ambiguous", 2), published(8, "ambiguous", 3)];
+    const { container, rerender } = render(timeline(history));
+    fireEvent.click(screen.getByText("Compare content revisions (7)"));
+    const from = screen.getByRole("combobox", { name: "From" });
+    const to = screen.getByRole("combobox", { name: "To" });
+    expect(screen.getByText("Lineage · Parent unknown → 8")).toBeVisible();
+    expect(screen.getByText("Lineage · Parent unknown → 7")).toBeVisible();
+    fireEvent.change(from, { target: { value: "4" } });
+    fireEvent.change(to, { target: { value: "3" } });
+    expect(from).toHaveValue("4");
+    expect(screen.getByText("Lineage · 1 → 2 → 4")).toBeVisible();
+    expect(screen.getByText("Lineage · 1 → 3")).toBeVisible();
+    expect(container.querySelector("del")).toHaveTextContent("deep");
+    expect(container.querySelector("ins")).toHaveTextContent("right");
+    fireEvent.change(to, { target: { value: "6" } });
+    expect(screen.getByText("Lineage · 5 (unavailable) → 6")).toBeVisible();
+    rerender(timeline([published(2, "only", 1)]));
+    expect(screen.getByText("Lineage · 1 (unavailable) → 2")).toBeInTheDocument();
+  });
 
   it("compares unique publications, defaults to the branch parent and handles Unicode without interpreting markup", () => {
     const first = published(1, "a😀<b>end");
@@ -225,6 +322,27 @@ describe("conversation history", () => {
     fireEvent.change(to, { target: { value: "1" } });
     expect(from).toHaveValue("3");
     expect(container).not.toHaveTextContent("hidden");
+  });
+
+  it("marks separate word edits while preserving whitespace, punctuation and unchanged text", () => {
+    const before = "Revenue increased 8% in March.\nCosts held steady. 😀";
+    const after = "Revenue rose 8% in March.\nCosts were unchanged. 😀";
+    const { container, rerender } = render(timeline([published(1, before), published(2, after, 1)]));
+    fireEvent.click(screen.getByText("Compare content revisions (2)"));
+    const texts = () => Array.from(container.querySelectorAll(".conversation-text"), (node) => node.textContent);
+    expect(texts()).toEqual([before, after]);
+    expect(container.querySelectorAll("del").length).toBeGreaterThan(1);
+    expect(container.querySelectorAll("ins").length).toBeGreaterThan(1);
+    for (const edit of container.querySelectorAll("del, ins")) expect(edit).not.toHaveTextContent("March");
+    rerender(timeline([published(1, "Now"), published(2, "Now live")]));
+    expect(texts()).toEqual(["Now", "Now live"]);
+    expect(container.querySelector("del")).toBeNull();
+    rerender(timeline([published(1, "Now live"), published(2, "Now")]));
+    expect(container.querySelector("ins")).toBeNull();
+    const long = ["left ".repeat(1000), "right ".repeat(1000)];
+    rerender(timeline([published(1, long[0]), published(2, long[1])]));
+    expect(screen.getByText(/Large edit/)).toBeVisible();
+    expect(texts()).toEqual(long);
   });
 
   it("keeps feedback replies distinct at a single command revision and omits unrelated messages", () => {

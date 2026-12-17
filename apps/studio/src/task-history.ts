@@ -48,14 +48,24 @@ function strings(value: unknown) {
   return Array.isArray(value) ? value.filter((item): item is string => !!text(item)) : undefined;
 }
 
-function readRevision(value: unknown) {
+function nonnegativeInteger(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", minimumFractionDigits: 6, maximumFractionDigits: 20,
+});
+
+export function estimatedCost(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value) || value < 0) return "Unavailable";
+  // Keep sub-microdollar estimates distinct from a reported zero.
+  return value > 0 && value < 1e-20 ? "$" + String(value) : usd.format(value);
 }
 
 function readInteraction(event: Record<string, unknown>) {
   const data = record(event.meta) && event.meta.interaction;
   if (!record(data)) return null;
-  const revision = readRevision(data.revision);
+  const revision = nonnegativeInteger(data.revision);
   if (revision === undefined) return null;
   const question = record(data.question) ? data.question : undefined;
   const expires = question?.expires_at;
@@ -71,7 +81,7 @@ function readInteraction(event: Record<string, unknown>) {
     reason: text(data.reason),
     parentId: text(data.parent_task_id),
     parentService: text(data.parent_service),
-    parentRevision: readRevision(data.parent_revision),
+    parentRevision: nonnegativeInteger(data.parent_revision),
     actions: strings(data.allowed_actions),
     question: question && {
       id: text(question.id),
@@ -90,25 +100,42 @@ function displayText(value: unknown, limit = 32_768) {
   return value;
 }
 
+function readUsage(value: unknown) {
+  if (!record(value)) return undefined;
+  const cost = value.estimated_cost_usd;
+  return {
+    input: nonnegativeInteger(value.input_tokens),
+    output: nonnegativeInteger(value.output_tokens),
+    cost: typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined,
+    model: displayText(value.model, 256),
+    latency: nonnegativeInteger(value.latency_ms),
+    reused: nonnegativeInteger(value.reused_segments),
+  };
+}
+
 function readConversation(event: Record<string, unknown>, gated: boolean) {
-  const data = record(event.meta) && event.meta.conversation;
+  if (!record(event.meta)) return null;
+  const data = event.meta.conversation;
   if (!record(data) || (gated && event.status !== "completed")) return null;
   if (data.partial !== undefined && typeof data.partial !== "boolean") return null;
   const partial = data.partial === true;
-  const content = readRevision(data.content_revision);
-  const parent = readRevision(data.parent_content_revision);
-  const sequence = readRevision(data.sequence);
+  const content = nonnegativeInteger(data.content_revision);
+  const parent = nonnegativeInteger(data.parent_content_revision);
+  const sequence = nonnegativeInteger(data.sequence);
   if (partial && (gated || sequence === undefined || data.content_revision !== undefined)) return null;
   const reply = displayText(data.reply_to, 256);
   const description = displayText(data.description, 256);
   if (!partial && !content && !reply && !description && !parent) return null;
+  const published = !!content && (event.status === "running" || event.status === "revising" || event.status === "completed");
   return {
     content: content || undefined,
-    parent: parent && (!content || parent < content) ? parent : undefined,
+    parent: parent && (!content || parent < content) ? parent : data.parent_content_revision == null ? undefined : null,
+    published,
+    usage: published ? readUsage(event.meta.revision_usage) : undefined,
     sequence: partial ? sequence : undefined,
     reply, description,
     message: reply && !gated ? displayText(event.message) : undefined,
-    output: (partial || content) && record(event.result) ? displayText(event.result.text) : undefined,
+    output: (partial || published) && record(event.result) ? displayText(event.result.text) : undefined,
   };
 }
 
@@ -142,11 +169,47 @@ function isNewSnapshot(snapshot: Status, events: Status[]) {
   const conversation = snapshot.conversation;
   if (conversation && (snapshot.eventId || conversation.sequence !== last.conversation?.sequence ||
       conversation.content !== last.conversation?.content || conversation.reply !== last.conversation?.reply ||
+      conversation.parent !== last.conversation?.parent ||
+      JSON.stringify(conversation.usage) !== JSON.stringify(last.conversation?.usage) ||
       conversation.message !== last.conversation?.message || conversation.output !== last.conversation?.output ||
       conversation.description !== last.conversation?.description)) return true;
   if (!next && snapshot.status === last.status) return false;
   return snapshot.status !== last.status || next?.revision !== previous?.revision ||
     next?.id !== previous?.id || next?.question?.id !== previous?.question?.id;
+}
+
+// Missing fields carry no evidence. Once two copies disagree, keep that
+// field unavailable even if a later replay repeats one of the values.
+function reconcile<T>(previous: T | null | undefined, next: T | null | undefined) {
+  if (previous === undefined) return next;
+  return next === undefined || previous === next ? previous : null;
+}
+
+type Usage = NonNullable<ReturnType<typeof readUsage>>;
+type Publication = {
+  id: number;
+  text?: string | null;
+  parent?: number | null;
+  usage: { [K in keyof Usage]?: Usage[K] | null };
+};
+
+function retainPublication(versions: Map<number, Publication>, id: number, conversation: NonNullable<Status["conversation"]>) {
+  const previous = versions.get(id);
+  const { output, parent, usage } = conversation;
+  const prior = previous?.usage;
+  versions.set(id, {
+    id,
+    text: reconcile(previous?.text, output),
+    parent: reconcile(previous?.parent, parent),
+    usage: {
+      input: reconcile(prior?.input, usage?.input),
+      output: reconcile(prior?.output, usage?.output),
+      model: reconcile(prior?.model, usage?.model),
+      latency: reconcile(prior?.latency, usage?.latency),
+      reused: reconcile(prior?.reused, usage?.reused),
+      cost: reconcile(prior?.cost, usage?.cost),
+    },
+  });
 }
 
 export function interactionHistory(detail: StudioTaskDetail) {
@@ -167,7 +230,7 @@ export function interactionHistory(detail: StudioTaskDetail) {
   if (snapshot && isNewSnapshot(snapshot, events)) events.push(snapshot);
 
   const rows = [];
-  const revisions = new Map<number, { text: string; parent?: number } | null>();
+  const revisions = new Map<number, Publication>();
   let open: Status["interaction"] = null;
   let partial: Status | null = null;
   let revision = -1;
@@ -190,19 +253,13 @@ export function interactionHistory(detail: StudioTaskDetail) {
       }
       continue;
     }
-    if (conversation?.content) {
+    if (conversation?.published && conversation.content) {
       if (next === undefined || next === revision) {
         partial = null;
         publishedRevision = revision;
       }
-      const { content, output, parent } = conversation;
-      if (output) {
-        if (firstOutput === undefined) firstOutput = event.timestamp;
-        const previous = revisions.get(content);
-        // A replay may repeat a publication. Conflicting copies are unsafe to compare.
-        if (previous === undefined) revisions.set(content, { text: output, parent });
-        else if (previous?.text !== output) revisions.set(content, null);
-      }
+      if (conversation.output && firstOutput === undefined) firstOutput = event.timestamp;
+      retainPublication(revisions, conversation.content, conversation);
     }
     // A rejection or read-only answer can leave the current question open.
     const feedback = status === "feedback" && (interaction?.disposition === "rejected" || conversation?.reply);
@@ -214,10 +271,11 @@ export function interactionHistory(detail: StudioTaskDetail) {
   }
   const start = events.find((event) => event.status === "queued")?.timestamp;
   const delay = start && firstOutput ? Date.parse(firstOutput) - Date.parse(start) : -1;
-  const snapshots = Array.from(revisions, ([id, value]) => value ? [{ id, ...value }] : []).flat().sort((a, b) => b.id - a.id);
+  const versions = Array.from(revisions.values()).sort((a, b) => b.id - a.id);
+  const snapshots = versions.filter((item): item is Publication & { text: string } => !!item.text);
   return {
     usage: detail.history && matches(detail.history) ? detail.history.gateway_usage : null,
     rows: rows.reverse(), open, latestOnly: !history.length && !!snapshot,
-    snapshots, partial, partialCount, firstOutputMs: delay >= 0 ? delay : null,
+    versions, snapshots, partial, partialCount, firstOutputMs: delay >= 0 ? delay : null,
   };
 }
