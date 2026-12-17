@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
 from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
+from relayna_studio.registry import CapabilityRefreshError, HttpCapabilityFetcher
 
 from relayna.api import AliasConfigSummary, CapabilityDocument, CapabilityServiceMetadata
 
@@ -926,7 +928,8 @@ def test_task_detail_tolerates_partial_failures_and_derives_latest_from_history(
         ]
 
 
-def test_spooltail_task_detail_reads_registered_service_history_pages(monkeypatch) -> None:
+@pytest.mark.parametrize("backend", ["spooltail", "rabbitmq_redis"])
+def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch, backend) -> None:
     monkeypatch.setattr(studio_app, "Redis", FakeRedis)
     monkeypatch.setenv("RELAYNA_STUDIO_GATEWAY_URL", "https://gateway.example.test/")
     monkeypatch.setenv("RELAYNA_STUDIO_GATEWAY_USAGE_TOKEN", "operator-usage-test")
@@ -981,6 +984,7 @@ def test_spooltail_task_detail_reads_registered_service_history_pages(monkeypatc
         if request.url.path == "/status/task-123":
             return httpx.Response(200, json={"task_id": "task-123", "event": terminal})
         if request.url.path == "/relayna/broker":
+            assert backend == "spooltail"
             assert "authorization" not in request.headers
             return httpx.Response(200, json={"broker": "spooltail", "payload_reads": 8, "recovered_frames": 2})
         if request.url.path == "/admin-ui/admin/usage/events":
@@ -1035,7 +1039,12 @@ def test_spooltail_task_detail_reads_registered_service_history_pages(monkeypatc
                 capabilities=make_capability_document(
                     supported_routes=["status.latest", "status.history", "status.events"]
                 )
-                | {"feature_flags": ["spooltail.task_history.v1", "spooltail.broker.v1"]},
+                | {
+                    "topology_kind": backend,
+                    "feature_flags": ["spooltail.task_history.v1", "spooltail.broker.v1"]
+                    if backend == "spooltail"
+                    else ["relayna.task_history.v1"],
+                },
             ),
         )
         response = client.get("/studio/tasks/reference/task-123")
@@ -1046,7 +1055,10 @@ def test_spooltail_task_detail_reads_registered_service_history_pages(monkeypatc
         assert detail["history"]["events"][0]["attempt_id"] == "attempt-a"
         assert detail["history"]["count"] == 2 and detail["errors"] == []
         assert cursors == [None, "first", "second"]
-        assert detail["history"]["broker_stats"]["payload_reads"] == 8
+        if backend == "spooltail":
+            assert detail["history"]["broker_stats"]["payload_reads"] == 8
+        else:
+            assert detail["history"]["broker_stats"] is None
         assert detail["history"]["gateway_usage"] == {
             "source_available": True,
             "observations": 1,
@@ -1078,7 +1090,7 @@ def test_spooltail_task_detail_reads_registered_service_history_pages(monkeypatc
         assert client.get(history, params={"task_id": "invalid"}).json()["code"] == "invalid_response_shape"
         gap = client.get(history, params={"task_id": "gap"}).json()
         assert gap["code"] == "history_cursor_gap" and gap["retryable"] is True
-        assert client.get(history, params={"task_id": "slow", "max_seconds": 0.01}).json()["events"] == []
+        assert client.get(history, params={"task_id": "slow", "max_seconds": 0.01}).json()["code"] == "upstream_timeout"
 
 
 def test_task_detail_join_all_adds_cross_service_identity_refs(monkeypatch) -> None:
@@ -1700,3 +1712,169 @@ def test_failed_task_fanout_respects_concurrency_and_keeps_partial_errors(monkey
         assert len(response.json()["errors"]) == 1
         assert len(response.json()["scanned_services"]) == 5
     assert 1 < peak <= 2
+
+
+def _portable_document(backend: str, mode: str) -> dict:
+    schema = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+    flags = ["relayna.service.v1", "relayna.task_history.v1", "relayna.cancel.v1"]
+    if backend == "spooltail":
+        flags.extend(["spooltail.task_history.v1", "spooltail.broker.v1", "spooltail.cancel.v1"])
+    document = make_capability_document(supported_routes=["status.latest", "status.history", "status.events"]) | {
+        "topology_kind": backend,
+        "feature_flags": flags,
+        "service_profile": {
+            "version": "1.0",
+            "title": "Review",
+            "description": "Form details",
+            "input_schema": schema,
+            "backend": backend,
+            "mode": mode,
+            "output": "text",
+            "side_effects": "read_only",
+            "cancellation": True,
+        },
+    }
+    if mode != "standard":
+        flags.append("relayna.interactions.v1")
+        document["interaction"] = {
+            "version": "1.0",
+            "title": "Review",
+            "input_schema": schema,
+            "actions": [
+                {
+                    "name": "approve",
+                    "title": "Approve",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"approved": {"type": "boolean"}},
+                        "required": ["approved"],
+                    },
+                }
+            ],
+        }
+    if mode == "conversational":
+        flags.append("relayna.conversation.v1")
+        document["conversation"] = {
+            "version": "1.0",
+            "output": "text",
+            "side_effects": "read_only",
+            "natural_language": False,
+            "revisions": True,
+            "streaming": False,
+            "strategy": "live",
+        }
+    return document
+
+
+@pytest.mark.parametrize("backend", ["rabbitmq_redis", "spooltail"])
+@pytest.mark.parametrize("mode", ["standard", "interactive", "conversational"])
+def test_portable_discovery_and_service_backed_task_detail(monkeypatch, backend, mode) -> None:
+    monkeypatch.setattr(studio_app, "Redis", FakeRedis)
+    document = _portable_document(backend, mode)
+    event = {"task_id": "review-1", "event_id": "1-0", "status": "queued", "timestamp": "2026-11-27T00:00:01Z"}
+    latest = event | {"event_id": "2-0", "status": "completed", "result": {"text": "Published"}}
+    if mode != "standard":
+        latest["meta"] = {"interaction": {"revision": 2, "action": "approve", "disposition": "applied"}}
+    if mode == "conversational":
+        latest["meta"].update({"conversation": {"content_revision": 1}, "revision_usage": {"input_tokens": 2}})
+    cursors = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        path = request.url.path
+        if path == "/relayna/capabilities":
+            return httpx.Response(200, json=document)
+        if path == "/status/review-1":
+            return httpx.Response(200, json={"task_id": "review-1", "event": latest})
+        if path == "/history/review-1":
+            after = request.url.params.get("after")
+            cursors.append(after)
+            events = {None: [event], "1-0": [latest], "2-0": []}[after]
+            return httpx.Response(200, json={"task_id": "review-1", "events": events, "count": len(events)})
+        if path == "/relayna/broker" and backend == "spooltail":
+            return httpx.Response(200, json={"broker": backend, "payload_reads": 2, "recovered_frames": 0})
+        if path in {"/history/wrong", "/status/wrong"}:
+            return httpx.Response(200, json={"events": [event], "event": latest})
+        if path == "/history/gone":
+            return httpx.Response(410)
+        if path == "/status/gone":
+            return httpx.Response(403)
+        raise AssertionError(path)
+
+    def factory(timeout):
+        return TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=timeout)
+
+    app = create_studio_app(
+        redis_url="redis://studio-test/0",
+        capability_fetcher=HttpCapabilityFetcher(client_factory=factory),
+        federation_client_factory=factory,
+    )
+    with TestClient(app) as client:
+        install_service(app, make_record(service_id="review", base_url="https://review.example.test"))
+        service = "/studio/services/review"
+        refresh = client.post(f"{service}/refresh")
+        assert refresh.status_code == 200
+        stored = client.get(service).json()["capabilities"]
+        assert stored["service_profile"]["backend"] == backend
+        assert stored["service_profile"]["mode"] == mode
+        assert stored.get("conversation") == document.get("conversation")
+        assert "Form details" not in str(stored) and "input_schema" not in str(stored)
+        detail = client.get("/studio/tasks/review/review-1").json()
+        assert detail["errors"] == []
+        assert detail["latest_status"]["event"] == latest
+        assert detail["history"]["events"][-1]["result"] == latest["result"]
+        assert detail["history"]["events"][-1].get("meta") == latest.get("meta")
+        assert cursors == [None, "1-0", "2-0"]
+        assert bool(detail["history"]["broker_stats"]) == (backend == "spooltail")
+        denied = client.get("/studio/tasks/review/gone").json()
+        assert denied["history"] is None and denied["latest_status"] is None
+        assert any(error["code"] == "history_cursor_gap" for error in denied["errors"])
+        wrong = client.get("/studio/tasks/review/wrong").json()
+        assert wrong["history"] is None and wrong["latest_status"] is None
+        assert [error["code"] for error in wrong["errors"]] == ["invalid_response_shape"] * 2
+        document["supported_routes"].remove("status.history")
+        assert client.post(f"{service}/refresh").status_code == 200
+        assert client.get(f"{service}/history?task_id=review-1").json()["code"] == "unsupported_route"
+        assert cursors == [None, "1-0", "2-0"]
+
+
+@pytest.mark.parametrize("backend", ["rabbitmq_redis", "spooltail"])
+def test_portable_conversation_accepts_empty_actions(backend) -> None:
+    document = _portable_document(backend, "conversational")
+    document["interaction"]["actions"] = []
+    document["conversation"].update({"strategy": "reexecute", "revisions": False, "output": "sources"})
+    document["service_profile"]["output"] = "sources"
+    fetcher = HttpCapabilityFetcher(
+        client_factory=lambda timeout: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)), timeout=timeout
+        )
+    )
+    capabilities = asyncio.run(fetcher.fetch("https://search.example.test")).model_dump()
+    assert capabilities["conversation"] == document["conversation"]
+    assert capabilities["service_profile"]["backend"] == backend
+
+
+@pytest.mark.parametrize("invalid", ["topology", "spooltail", "cancel", "schema", "actions", "output", "missing"])
+def test_portable_discovery_rejects_contradictory_capabilities(invalid) -> None:
+    document = _portable_document("rabbitmq_redis", "interactive" if invalid == "actions" else "conversational")
+    if invalid == "topology":
+        document["topology_kind"] = "spooltail"
+    elif invalid == "spooltail":
+        document["feature_flags"].append("spooltail.broker.v1")
+    elif invalid == "cancel":
+        document["service_profile"]["cancellation"] = False
+    elif invalid == "schema":
+        document["interaction"]["input_schema"] = {}
+    elif invalid == "actions":
+        document["interaction"]["actions"] = []
+    elif invalid == "output":
+        document["conversation"]["output"] = "sources"
+    else:
+        del document["service_profile"]
+    fetcher = HttpCapabilityFetcher(
+        client_factory=lambda timeout: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)), timeout=timeout
+        )
+    )
+    with pytest.raises(CapabilityRefreshError, match="invalid capability document"):
+        asyncio.run(fetcher.fetch("https://review.example.test"))

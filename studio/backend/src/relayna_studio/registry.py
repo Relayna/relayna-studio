@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 
 from relayna.api import CapabilityDocument, build_legacy_fallback_capability_document
 
+from ._portable import _read_capabilities
+
 if TYPE_CHECKING:
     from ._observability_profiles import _ProfileStore
     from .health import StudioHealthRefreshService
@@ -579,7 +581,7 @@ class HttpCapabilityFetcher:
             raise CapabilityRefreshError(f"Capability endpoint for '{base_url}' returned invalid JSON.") from exc
 
         try:
-            return CapabilityDocument.model_validate(payload)
+            return _read_capabilities(payload)
         except ValidationError as exc:
             raise CapabilityRefreshError(
                 f"Capability endpoint for '{base_url}' returned an invalid capability document."

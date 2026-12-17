@@ -100,6 +100,12 @@ function displayText(value: unknown, limit = 32_768) {
   return value;
 }
 
+export function completedText(event: Record<string, unknown>) {
+  if (event.status !== "completed" || !record(event.result)) return undefined;
+  if (record(event.meta) && "conversation" in event.meta) return undefined;
+  return displayText(event.result.text);
+}
+
 function readUsage(value: unknown) {
   if (!record(value)) return undefined;
   const cost = value.estimated_cost_usd;

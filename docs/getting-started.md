@@ -1,7 +1,7 @@
 # Start Studio and verify access
 
 Choose the [local tour](operator-tour.md) for a UI walkthrough without credentials.
-Use this guide for a **connected** Studio 1.16.0 instance. Run commands from the
+Use this guide for a **connected** Studio 1.17.0 instance. Run commands from the
 root of the Studio checkout in a POSIX shell. For the complete local ecosystem
 including a worker, see [Relayna Deploy](https://github.com/Relayna/relayna-deploy).
 
@@ -14,7 +14,7 @@ frontend and backend and starts PostgreSQL 16 and Redis 7. It does not start a
 task service, a worker or an identity provider. The backend runs database
 migrations on startup. Use a **new Compose project** for a sandbox. For an
 existing installation, [back up first](studio-persistence.md#backup-restore-and-rollback)
-and follow the [upgrade guide](releases.md#upgrading-to-studio-1160).
+and follow the [upgrade guide](releases.md#upgrading-to-studio-1170).
 
 ### Prepare the browser origin and credentials
 

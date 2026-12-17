@@ -842,11 +842,34 @@ Task detail trace behavior is optional:
 - the trace action can apply the trace ID to the task log text filter so logs
   and spans can be compared in one task view
 
+### Portable services
+
+After deploying the [Studio 1.17.0 backend](studio-backend.md#portable-service-discovery-and-history),
+refresh each registration. **Services**, the service overview and **Task Detail**
+show the advertised mode and backend, for example **Interactive · Spooltail**
+or **Standard · RabbitMQ + Redis**. The service overview also identifies
+output, side effects and advertised graceful cancellation. Missing profile
+data on an older registration does not imply standard mode.
+
+| Task | What to check |
+| --- | --- |
+| Standard report | Open **Task Result** for the completed `result.text`. |
+| Interactive review | Inspect the approval prompt. Respond in the originating client, then reload to see the disposition and completed text. |
+| Conversational translation | Check published content, compare two retained revisions and review per-version usage. |
+
+**Reload Timeline** refreshes both status and retained history from the
+registered service on either provider. A missing read is unavailable. A
+successful empty read means no retained events. The execution path can
+include Gateway and Cell observations. Spooltail counters appear only when
+reported. Studio never submits approvals, messages, finish or cancellation
+on the operator's behalf. A task history flag alone grants no recovery
+actions. Service permissions and advertised recovery routes still apply.
+
 ### Interaction history
 
 The [Interaction Timeline](operator-tour.md#inspect-an-interactive-task)
 reads `meta.interaction` from the existing task detail response. It works with
-both service and retained broker history on the 1.16.0 backend. A service can
+both portable task history and older Spooltail history. A service can
 advertise `relayna.interactions.v1` and still have ordinary tasks. Studio shows
 interaction rows for records with a nonnegative integer revision that match
 the task and service being viewed. Conversation events can also appear without
@@ -854,8 +877,9 @@ an interaction record.
 
 Studio preserves history order, shows the newest entry first and checks the
 separately fetched latest status. If only the latest status is available, the
-panel says so. Use **Reload** on Task Detail for a new snapshot. The live event
-stream updates the separate **Task Timeline**.
+panel says so. Use **Reload** on Task Detail for a new snapshot. For services
+without a task history flag, the live Studio event stream updates the separate
+**Task Timeline**.
 
 Questions and approvals show their prompt, choices and deadline when provided.
 Feedback shows the worker's action, interaction ID, disposition and reason.
@@ -865,11 +889,11 @@ task detail permission checks. Studio sends no interaction requests.
 
 ### Conversation evidence
 
-The registry marks services advertising `relayna.conversation.v1`. Studio
-1.16.0 retains the feature flag but its SDK omits the optional `conversation`
-descriptor on refresh. Service details show settings only when a complete
-v1 descriptor is available. Task evidence uses the existing authorized
-history and latest status reads independently of capability refresh.
+Studio 1.17.0 retains the `conversation` settings for portable services
+advertising `relayna.conversation.v1`. Legacy registrations can retain just
+the flag. Service details show settings only for a complete v1 descriptor.
+Task evidence uses the existing authorized history and latest status reads
+independently of capability refresh.
 
 - `meta.conversation.reply_to` ties a worker's `message` to an interaction.
   A content revision belongs to one task. Its `parent_content_revision`

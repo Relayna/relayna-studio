@@ -193,6 +193,36 @@ describe("conversation discovery", () => {
   });
 });
 
+describe("portable service discovery", () => {
+  it.each(["rabbitmq_redis", "spooltail"])("requires consistent flags and metadata for %s", (backend) => {
+    const provider = backend === "spooltail" ? "Spooltail" : "RabbitMQ + Redis";
+    const profile = { version: "1.0", mode: "standard", backend, cancellation: false, side_effects: "external", output: "sources" };
+    const card = (service_profile: Event, feature_flags: string[], compact = false) =>
+      <ConversationCapability service={{ ...service, capabilities: { topology_kind: backend, feature_flags, service_profile } }} compact={compact} />;
+    const flags = ["relayna.service.v1"];
+    const { container, rerender } = render(card(profile, []));
+    expect(container).toBeEmptyDOMElement();
+    rerender(card({ ...profile, backend: "invalid" }, flags));
+    expect(container).toBeEmptyDOMElement();
+    rerender(card(profile, [...flags, "relayna.cancel.v1"]));
+    expect(container).toBeEmptyDOMElement();
+    rerender(card(profile, flags, true));
+    expect(screen.getByText("Standard · " + provider)).toBeVisible();
+    rerender(card(profile, flags));
+    expect(screen.getByText(/Sources · External side effects/)).toBeVisible();
+    expect(screen.queryByText(/cancellation/)).toBeNull();
+    const interactive = { ...profile, mode: "interactive", output: "text", side_effects: "read_only", cancellation: true };
+    flags.push("relayna.interactions.v1", "relayna.cancel.v1");
+    rerender(card(interactive, flags));
+    expect(screen.getByText("Interactive · " + provider)).toBeVisible();
+    expect(screen.getByText(/Text · Read only · Graceful cancellation/)).toBeVisible();
+    expect(screen.queryByText(/Conversation v1/)).toBeNull();
+    rerender(card({ ...interactive, mode: "conversational" }, [...flags, "relayna.conversation.v1"]));
+    expect(screen.getByText("Conversational · " + provider)).toBeVisible();
+    expect(screen.getByText("Conversation v1 advertised")).toBeVisible();
+  });
+});
+
 describe("conversation history", () => {
   const published = (content_revision: number, text: string, parent_content_revision?: number) => ({
     status: "running", result: { text, secret: "hidden" },

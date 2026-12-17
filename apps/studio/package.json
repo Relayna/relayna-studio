@@ -1,7 +1,7 @@
 {
   "name": "@relayna/studio",
   "private": true,
-  "version": "1.16.0",
+  "version": "1.17.0",
   "type": "module",
   "engines": {
     "node": "^24.22.1"
@@ -27,12 +27,12 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^6.0.2",
-    "@vitest/coverage-v8": "^4.1.8",
+    "@vitest/coverage-v8": "^4.1.12",
     "editorconfig-checker": "7.0.0",
     "jsdom": "^25.0.1",
     "oxlint": "1.96.0",
     "typescript": "^5.7.2",
-    "vite": "^8.0.16",
-    "vitest": "^4.1.8"
+    "vite": "^8.3.8",
+    "vitest": "^4.1.12"
   }
 }

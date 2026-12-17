@@ -12,7 +12,7 @@ Registration, live checks and recovery require administrator access.
 ## Run the local tour
 
 From the root of this documentation checkout, use Make, Node.js 24.22.1
-and npm. The helper is included with these docs. The release tag alone
+and npm. The helper is included with these docs. The 1.16.0 tag alone
 contains the UI but predates the helper.
 
 ```bash
@@ -134,7 +134,9 @@ for the timeline. The task and correlation IDs stay together.*
 The fixture uses Studio-ingested events. When the service advertises
 `spooltail.task_history.v1`, Studio shows retained [Spooltail](https://github.com/Relayna/relayna-spooltail)
 history instead. Reload to check for new events. If the history changed during
-replay, reload before drawing conclusions.
+replay, reload before drawing conclusions. For [portable services](studio-frontend.md#portable-services),
+`relayna.task_history.v1` selects the same task-scoped timeline for Spooltail
+and RabbitMQ + Redis. Check the mode and backend beside the task ID.
 
 On a connected instance, use **Task lifetime** in the shared window and examine
 the available sources. **Open Graph** shows reported execution steps. **Trace
@@ -165,7 +167,8 @@ earlier run when its registered service is known in the selected environment.
 
 ### Compare published content
 
-Look for **Conversation v1** in **Services**. Open the service to check what
+In **Services**, look for **Conversational** beside the provider name or
+**Conversation v1** on a legacy registration. Open the service to check what
 it advertises, then use **Task Search** to open a task. The registry may only
 have the feature flag. The task's recorded events show what actually happened.
 

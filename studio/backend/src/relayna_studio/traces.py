@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
 from .events import StudioEventIngestService
-from .federation import StudioFederationError, StudioFederationService
+from .federation import _TASK_HISTORY_FEATURES, StudioFederationError, StudioFederationService
 from .logs import StudioLogQuery, StudioLogQueryService
 from .registry import (
     OutboundUrlPolicyError,
@@ -957,10 +957,14 @@ def _component_observations(detail: Mapping[str, Any]) -> list[Mapping[str, Any]
 
 def _collect_detail_trace_ids(detail: Mapping[str, Any], output: set[str]) -> None:
     history = _mapping_or_empty(detail.get("history"))
-    if "component_events" not in history:
+    # A gap can leave only a status snapshot. Never search user output for trace IDs.
+    capabilities = _mapping_or_empty(_mapping_or_empty(detail.get("service")).get("capabilities"))
+    flags = capabilities.get("feature_flags")
+    scoped = isinstance(flags, list) and any(flag in flags for flag in _TASK_HISTORY_FEATURES)
+    if "component_events" not in history and not scoped:
         _collect_trace_ids(detail, output)
         return
-    # Spooltail status results can contain user data. Use scoped Gateway observations.
+    # Only scoped Gateway observations can identify traces for task history services.
     for item in _component_observations(detail):
         if item.get("event_type") == "gateway.usage" and item.get("task_id") == detail.get("task_id"):
             trace_id = _string(_mapping_or_empty(item.get("payload")).get("trace_id"))

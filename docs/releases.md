@@ -14,12 +14,14 @@ includes the backend wheel, its checksum, both image SBOMs, and
 
 ## Preview and publish
 
-Update the backend version, frontend version and npm lockfile together.
-Update the pinned SDK in `studio/backend/uv.lock` when adopting a new SDK
-revision. Add a `## Studio X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`.
+Update the backend and frontend versions and both lockfiles together. Keep
+the SDK pin unless adopting a new SDK revision. Add a
+`## Studio X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`. Check the extracted
+notes locally before requesting a workflow preview.
 
 ```sh
-gh workflow run release.yml -f release_tag=studio-v1.16.0
+uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.17.0 --notes-out release-notes.md
+gh workflow run release.yml -f release_tag=studio-v1.17.0
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -31,6 +33,33 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.17.0
+
+Deploy the backend and frontend from the same 1.17.0 revision. Keep
+`STUDIO_BACKEND_UPSTREAM` pointed at the Studio backend. The existing SDK
+pin, PostgreSQL revision `0003_recovery`, role checks and Studio routes
+remain in place. No backfill or direct broker access is required.
+
+1. Refresh each registration as an administrator. In **Services**, check
+   the mode and backend against the [discovery document](studio-backend.md#portable-service-discovery-and-history).
+   Older services without a profile keep their previous labels and routes.
+2. Open a known completed task in its original environment. Reload the
+   timeline and check the status and result. Spooltail and RabbitMQ + Redis
+   both support service-backed history. A cursor gap or a denied read leaves
+   the affected evidence unavailable.
+3. For an [interactive task](operator-tour.md#inspect-an-interactive-task),
+   verify the prompt and worker disposition. Reply or approve in the
+   originating client. For a conversation, match a reply to its interaction,
+   then [compare two published revisions](operator-tour.md#compare-published-content)
+   and check their parents. A partial update is not a published revision.
+4. Check **Version usage** against the worker's observations. Keep it separate
+   from the **Gateway** task total to avoid double counting.
+
+For rollback, restore both previous images, reload the browser and refresh
+registrations. Leave tasks on their original provider. Studio 1.16.0 drops
+portable profiles on refresh and cannot replay portable RabbitMQ + Redis
+history. Use the originating client for those reads during rollback.
 
 ## Upgrading to Studio 1.16.0
 
