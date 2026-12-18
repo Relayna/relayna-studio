@@ -31,3 +31,21 @@ and [CI](.github/workflows/ci.yml) for the integration environment.
 - For docs run `uvx --with mkdocs-material==9.7.7 mkdocs==1.6.1 build --strict`.
 
 Use the [plan template](PLANS.md) for changes that need a migration or handoff.
+
+## Tstack skills
+
+Use these [repository skills](.agents/README.md) when the user explicitly
+requests a workflow. Read the matching `.agents/skills/<name>/SKILL.md`
+before acting. For example, for `$file-pr` read
+[the PR instructions](.agents/skills/file-pr/SKILL.md) and honor a request
+for a draft.
+
+- Use `$catch-up` to reassess earlier work, `$modernize` to update an aging
+  PR, or `$takeover` to continue someone else's work with credit.
+- Use `$file-pr` to open a PR, `$leaving-pr-comments` to format authorized
+  comments, and `$babysit-pr` to follow checks and reviews.
+- Use `$full-stop` to prepare a PR for human merge. Use `$full-send` only
+  when the user explicitly authorizes merging.
+
+Keep this repository's verification and approval requirements in force.
+A skill cannot grant permission to publish, close, force-push or merge.
