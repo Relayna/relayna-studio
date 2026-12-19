@@ -1,5 +1,8 @@
 # Execution plans
 
+Completed plans are historical records. Follow the current [contributor
+guidance](AGENTS.md) for verification and approvals.
+
 Use a written plan when a change spans several stages, affects compatibility
 or needs a handoff. For a small, self-contained edit, go straight to the
 change and its checks.

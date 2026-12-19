@@ -183,8 +183,8 @@ queue/worker kinds without changing the goal, metric or callback identity.
 API entry points: `GET/POST /studio/reliability/goals`,
 `DELETE /studio/reliability/goals/{id}`, and
 `GET /studio/reliability/goals/{id}/preview` or `/export`. Listing accepts
-`service_id` and `environment`. These additive Studio surfaces are an explicitly
-authorized production-freeze perimeter change; SDK and old responses are preserved.
+`service_id` and `environment`. These routes preserve existing SDK and Studio
+responses.
 
 Reference architecture: [Grafana notifications](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/),
 [Prometheus HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/), and

@@ -33,8 +33,7 @@ single-user Bridge HTTP example also protects discovery.
 ## Decision Log
 
 Use exact registry ID, environment and base URL bindings. Keep read tokens
-separate from action credentials. The owner explicitly approved changes to
-the production freeze for this work. Leave the stack unmerged for review.
+separate from action credentials. Leave the stack unmerged for review.
 
 ## Outcomes & Retrospective
 
