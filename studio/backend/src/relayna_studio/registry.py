@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 from relayna.api import CapabilityDocument, build_legacy_fallback_capability_document
 
 from ._portable import _read_capabilities
+from ._service_reads import _ReadAccess, _ReadDenied, _ServiceReads
 
 if TYPE_CHECKING:
     from ._observability_profiles import _ProfileStore
@@ -558,17 +559,23 @@ class HttpCapabilityFetcher:
         )
 
     async def fetch(self, base_url: str) -> CapabilityDocument:
+        return await self._fetch(base_url, None)
+
+    async def _fetch(self, base_url: str, access: _ReadAccess | None) -> CapabilityDocument:
         self._validate_base_url(base_url)
         url = f"{base_url.rstrip('/')}{self._capability_path}"
         try:
-            async with self._client_factory(self._timeout_seconds) as client:
-                response = await client.get(url)
+            if access:
+                response = await access.get(self._capability_path, timeout=self._timeout_seconds)
+            else:
+                async with self._client_factory(self._timeout_seconds) as client:
+                    response = await client.get(url)
         except httpx.TimeoutException as exc:
             raise CapabilityRefreshError(f"Capability refresh timed out for '{base_url}'.") from exc
         except httpx.HTTPError as exc:
             raise CapabilityRefreshError(f"Capability refresh failed for '{base_url}'.") from exc
 
-        if response.status_code in {404, 405, 501}:
+        if not access and response.status_code in {404, 405, 501}:
             return build_legacy_fallback_capability_document(capability_path=self._capability_path)
         if response.status_code != 200:
             raise CapabilityRefreshError(
@@ -724,6 +731,7 @@ class ServiceRegistryService:
     ) -> None:
         self._profile_store = profile_store
         self._store = store
+        self._reads = _ServiceReads()
         self._capability_fetcher = capability_fetcher or HttpCapabilityFetcher()
         self._search_indexer = search_indexer
         self._outbound_policy = outbound_policy or StudioOutboundUrlPolicy()
@@ -800,7 +808,16 @@ class ServiceRegistryService:
     async def fetch_capability_document(self, service_id: str) -> tuple[ServiceRecord, CapabilityDocument]:
         normalized_service_id = service_id.strip()
         existing = await self.get_service(normalized_service_id)
-        capability_document = await self._capability_fetcher.fetch(existing.base_url)
+        try:
+            access = self._reads.for_record(existing)
+            if access:
+                if not isinstance(self._capability_fetcher, HttpCapabilityFetcher):
+                    raise _ReadDenied
+                capability_document = await self._capability_fetcher._fetch(existing.base_url, access)
+            else:
+                capability_document = await self._capability_fetcher.fetch(existing.base_url)
+        except _ReadDenied:
+            raise CapabilityRefreshError("Protected capability read denied. Check the service binding.") from None
         return existing, capability_document
 
     async def store_capability_document(

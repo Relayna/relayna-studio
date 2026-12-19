@@ -31,6 +31,7 @@ from relayna.api import (
     CapabilityDocument,
 )
 
+from ._service_reads import _ReadDenied, _ServiceReads
 from .auth import StudioMember
 from .identity import (
     JoinKind,
@@ -206,6 +207,7 @@ class StudioFederationService:
     http_client: httpx.AsyncClient
     outbound_policy: StudioOutboundUrlPolicy | None = None
     search_max_concurrency: int = 8
+    _reads: _ServiceReads = field(default_factory=_ServiceReads, init=False, repr=False)
     _spooltail_evidence: _SpooltailEvidence | None = field(default=None, init=False, repr=False)
 
     async def get_service_status(self, service_id: str, task_id: str) -> dict[str, Any]:
@@ -1374,12 +1376,24 @@ class StudioFederationService:
 
         try:
             self._validate_service_base_url(service)
-            response = await self.http_client.request(
-                method,
-                f"{service.base_url.rstrip('/')}{path}",
-                params=self._map_query_params(service, params),
-                json=dict(json_payload) if json_payload is not None else None,
-            )
+            access = self._reads.for_record(service)
+            query = self._map_query_params(service, params)
+            if access and method == "GET" and capability_id in {STATUS_LATEST_ROUTE_ID, STATUS_HISTORY_ROUTE_ID}:
+                response = await access.get(path, timeout=self.http_client.timeout, params=query)
+            else:
+                response = await self.http_client.request(
+                    method,
+                    f"{service.base_url.rstrip('/')}{path}",
+                    params=query,
+                    json=dict(json_payload) if json_payload is not None else None,
+                )
+        except _ReadDenied:
+            raise StudioFederationError(
+                status_code=502,
+                detail="Protected task read denied. Check the service binding and task ID.",
+                code="upstream_auth_failure",
+                service_id=service.service_id,
+            ) from None
         except httpx.TimeoutException as exc:
             raise StudioFederationError(
                 status_code=504,
