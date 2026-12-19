@@ -844,7 +844,7 @@ Task detail trace behavior is optional:
 
 ### Portable services
 
-After deploying the [Studio 1.17.0 backend](studio-backend.md#portable-service-discovery-and-history),
+After deploying the [Studio 1.18.0 backend](studio-backend.md#portable-service-discovery-and-history),
 refresh each registration. **Services**, the service overview and **Task Detail**
 show the advertised mode and backend, for example **Interactive · Spooltail**
 or **Standard · RabbitMQ + Redis**. The service overview also identifies
@@ -934,11 +934,12 @@ Questions and approvals show their prompt, choices and deadline when provided.
 Feedback shows the worker's action, interaction ID, disposition and reason.
 The panel omits action inputs and arbitrary metadata. A parent ID without a
 known matching service stays plain text. Following a link uses the normal
-task detail permission checks. Studio sends no interaction requests.
+task detail permission checks. The timeline is read-only. Only the separate
+[Task controls](#decide-or-cancel-a-task) can send an approval decision.
 
 ### Conversation evidence
 
-Studio 1.17.0 retains the `conversation` settings for portable services
+Studio retains the `conversation` settings for portable services
 advertising `relayna.conversation.v1`. Legacy registrations can retain just
 the flag. Service details show settings only for a complete v1 descriptor.
 Task evidence uses the existing authorized history and latest status reads

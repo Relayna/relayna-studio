@@ -4,7 +4,7 @@ A task stopped after a timeout. Did the worker run? Which service owns the
 failure? Can an operator safely retry it? Use Studio to follow a task from its
 first recorded event to the evidence behind a recovery decision.
 
-**[Try the illustrated tour](operator-tour.md)** · [Start Studio](getting-started.md) · [Upgrade to 1.17.0](releases.md#upgrading-to-studio-1170)
+**[Try the illustrated tour](operator-tour.md)** · [Start Studio](getting-started.md) · [Upgrade to 1.18.0](releases.md#upgrading-to-studio-1180)
 
 [![Task Search showing one Reports API match for report-042 in the demo environment with DLQ status](assets/images/studio/v1.16.0/search.png)](assets/images/studio/v1.16.0/search.png)
 
@@ -20,6 +20,8 @@ dead-letter queue (DLQ). Open the matching service and task to investigate.*
 | Set up a team | [Start Studio](getting-started.md) and [configure access](studio-entra-auth.md) | Verify database readiness, same-origin routing and an active member. |
 | Connect a service | [Register a service](operator-tour.md#register-a-service) and [configure telemetry](studio-observability-profiles.md) | Verify the target, advertised routes and latest observation. |
 | Investigate a task | [Find one task](operator-tour.md#find-one-task) and [read the timeline](operator-tour.md#read-the-timeline) | Match service, task and correlation IDs across available sources. |
+| Follow a Bridge task | [Configure protected reads](studio-backend.md#read-a-protected-bridge-service) and [open Task Detail](studio-frontend.md#follow-a-bridge-task) | Check reported job progress, streaming text and the final result. |
+| Decide or cancel a task | [Delegate actions](studio-backend.md#delegate-portable-task-actions) and [review the confirmation](studio-frontend.md#decide-or-cancel-a-task) | Verify administrator access, the current task state and the worker's response. |
 | Check an approval | [Inspect an interactive task](operator-tour.md#inspect-an-interactive-task) | Match the question and response to the worker's disposition. |
 | Review a changed answer | [Compare published content](operator-tour.md#compare-published-content) | Trace a restore and check usage for each version. |
 | Integrate a portable service | [Discovery and history](studio-backend.md#portable-service-discovery-and-history) | Check flags, supported routes and pagination on either backend. |

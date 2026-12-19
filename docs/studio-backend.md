@@ -31,7 +31,7 @@ The browser should not call each registered service directly.
 
 ## Portable service discovery and history
 
-Deploy the Studio 1.17.0 **backend and UI** together. The 1.16.0 backend drops
+Deploy the Studio 1.18.0 **backend and UI** together. The 1.16.0 backend drops
 `service_profile` on refresh and only recognizes Spooltail's task history
 flag. No Studio database migration or broker connection is required. Keep
 Studio's own PostgreSQL and Redis separate from service state. In the example
@@ -47,7 +47,7 @@ can return the following discovery document.
 
 ```json
 {
-  "relayna_version": "1.17.0",
+  "relayna_version": "1.19.0",
   "topology_kind": "rabbitmq_redis",
   "alias_config_summary": {"aliasing_enabled": false, "payload_aliases": {}, "http_aliases": {}},
   "supported_routes": ["status.latest", "status.history", "status.events"],
