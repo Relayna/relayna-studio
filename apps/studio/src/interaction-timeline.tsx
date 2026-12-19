@@ -94,7 +94,7 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
     <SectionCard
       title="Interaction Timeline"
       className="interaction-timeline"
-      subtitle="Read-only. Respond in the originating client. Use Reload to refresh this history."
+      subtitle="Respond in the originating client unless Task controls are available below. Use Reload to refresh this history."
     >
       {parent && <ParentTask interaction={parent} detail={detail} />}
       {latestOnly && <div className="studio-inline-meta">Only the latest status is available.</div>}

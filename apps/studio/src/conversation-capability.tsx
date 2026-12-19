@@ -28,7 +28,7 @@ export function ConversationCapability({ service, compact = false }: { service: 
         <strong>{profile.label}</strong>
         <div className="studio-inline-meta">
           {profile.output === "text" ? "Text" : "Sources"} · {profile.side_effects === "external" ? "External side effects" : "Read only"}
-          {profile.cancellation && " · Graceful cancellation in the originating client"}
+          {profile.cancellation && " · Graceful cancellation supported"}
         </div>
       </div>
       {profile.mode === "conversational" && <ConversationSettings service={service} />}

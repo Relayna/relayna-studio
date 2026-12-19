@@ -19,6 +19,7 @@ from ._migrations import _upgrade_database
 from ._observability_profiles import _create_profile_router, _ProfileStore
 from ._recovery import _create_recovery_router, _RecoveryService
 from ._reliability import _create_reliability_router
+from ._task_actions import _task_action_router
 from .auth import (
     StudioAuthMiddleware,
     StudioAuthService,
@@ -752,6 +753,7 @@ def create_studio_app(
         )
     )
     app.include_router(create_federation_router(federation_service=runtime.federation_service))
+    app.include_router(_task_action_router(runtime.federation_service, runtime.database))
     app.include_router(_create_incident_router(runtime.federation_service, runtime.database))
     app.include_router(_create_recovery_router(runtime.recovery_service))
     app.include_router(
