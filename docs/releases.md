@@ -20,8 +20,8 @@ the SDK pin unless adopting a new SDK revision. Add a
 notes locally before requesting a workflow preview.
 
 ```sh
-uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.17.0 --notes-out release-notes.md
-gh workflow run release.yml -f release_tag=studio-v1.17.0
+uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.18.0 --notes-out release-notes.md
+gh workflow run release.yml -f release_tag=studio-v1.18.0
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -33,6 +33,41 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.18.0
+
+Deploy the backend and frontend together and reload open tabs. Studio
+keeps its SDK 1.14.0 pin and PostgreSQL revision `0003_recovery`. No
+migration, backfill or broker access is needed. Existing services can
+keep their settings. The new task routes are additive.
+
+1. For protected services, supply [read credentials](studio-backend.md#read-a-protected-bridge-service)
+   through `RELAYNA_STUDIO_SERVICE_READS` on the backend. Keep worker and
+   upstream API credentials with the worker. Restart Studio and refresh
+   each registration as an administrator. Check a completed task and
+   confirm that an ordinary service still returns its history.
+2. [Follow a Bridge task](studio-frontend.md#follow-a-bridge-task) from a
+   portable HTTP service. Check a running job or reload during a stream.
+   The new `GET /studio/tasks/{service_id}/{task_id}/changes` route signals
+   when to reread history. Studio polls active tasks if streaming is
+   unavailable. A denied stream stops automatic updates.
+3. To enable [task controls](studio-backend.md#delegate-portable-task-actions),
+   grant specific actions through `RELAYNA_STUDIO_TASK_ACTIONS` with a
+   separate credential. The new `GET` and `POST` routes at
+   `/studio/tasks/{service_id}/{task_id}/actions` check administrator
+   access and current service capabilities. Test with a disposable task.
+   Check that an unauthorized account cannot act, then confirm one action
+   as an administrator and verify the audit record and worker disposition.
+
+Studio permits one dispatch attempt per service and task. If the result is
+uncertain, check the original operation upstream. Do not repeat it. Keep
+submission, conversational replies and MCP Tasks operations in the original
+client.
+
+To roll back, remove the two optional settings and restore both 1.17.0
+images. Refresh the browser. Use the original client for protected reads
+and outstanding decisions. Retain audit records and reconcile in-flight
+operations with the service. Rolling back Studio does not undo a command.
 
 ## Upgrading to Studio 1.17.0
 

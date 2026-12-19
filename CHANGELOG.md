@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.18.0 - 2026-12-20
+
+- Follow SDK 1.19.0 Bridge tasks on Spooltail and RabbitMQ + Redis.
+  Task Detail shows reported phases, job progress, ordered streaming text
+  and the final result. It reloads retained events after a reconnect and
+  flags gaps. For `outcome_unknown`, reconcile the original request before
+  taking further action.
+- Refresh protected registrations and read task status, history and live
+  updates with a server-side credential scoped to one service, environment
+  and URL. Existing registrations continue to work without configuration.
+- Optionally let active administrators approve, deny or request graceful
+  cancellation. Studio requires a separate grant and credential, checks
+  fresh service and task evidence, and audits a single confirmed dispatch
+  attempt per service and task. Check the worker's final disposition.
+
+Deploy both Studio 1.18.0 images together and refresh registrations.
+The Studio SDK pin and PostgreSQL schema are unchanged. Authenticated
+reads and task actions are opt-in. See the
+[upgrade guide](https://relayna.github.io/relayna-studio/releases/#upgrading-to-studio-1180)
+for configuration, verification and rollback.
+
 ## Studio 1.17.0 - 2026-12-17
 
 - Follow questions, approvals and feedback in the read-only Interaction

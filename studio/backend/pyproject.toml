@@ -1,6 +1,6 @@
 [project]
 name = "relayna-studio"
-version = "1.17.0"
+version = "1.18.0"
 description = "Deployable Relayna Studio backend package."
 readme = "README.md"
 requires-python = ">=3.13"

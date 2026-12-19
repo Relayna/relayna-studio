@@ -4,7 +4,7 @@ Find a task across Relayna services, follow its execution and decide whether it
 is safe to retry. Studio brings the service registry, task history, telemetry
 and recovery controls into one operator console.
 
-[Try the console](docs/operator-tour.md) · [Documentation site](https://relayna.github.io/relayna-studio/) · [Start a connected instance](docs/getting-started.md) · [Guide index](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1170)
+[Try the console](docs/operator-tour.md) · [Documentation site](https://relayna.github.io/relayna-studio/) · [Start a connected instance](docs/getting-started.md) · [Guide index](docs/index.md) · [Upgrade](docs/releases.md#upgrading-to-studio-1180)
 
 [![Studio Task Detail showing the Reports API timeout, correlation batch-17 and one dead-letter message](docs/assets/images/studio/v1.16.0/task.png)](docs/assets/images/studio/v1.16.0/task.png)
 
@@ -44,7 +44,7 @@ Your role and the service's supported operations both matter.
 3. [Investigate a failure](docs/operator-tour.md#find-one-task). Check the
    scope, payload and prior attempts before using [Recovery Center](docs/studio-recovery-center.md).
 
-## Inspect a task in Studio 1.17.0
+## Inspect a task in Studio 1.18.0
 
 Deploy the backend and frontend together and refresh service registrations.
 The [service API guide](docs/studio-backend.md#portable-service-discovery-and-history)
@@ -54,7 +54,19 @@ standard, interactive and conversational examples. Use the
 [Interaction Timeline](docs/operator-tour.md#inspect-an-interactive-task)
 to check how a worker handled an answer or approval. For conversations,
 [compare published versions](docs/operator-tour.md#compare-published-content)
-and inspect usage for each revision. Respond in the client that started the task.
+and inspect usage for each revision.
+
+To [follow a Bridge task](docs/studio-frontend.md#follow-a-bridge-task),
+start the SDK 1.19.0 report demo and configure
+[protected reads](docs/studio-backend.md#read-a-protected-bridge-service).
+Submit from the original client and open the returned task ID in Studio.
+Check progress and the final result. If an external operation reports
+`outcome_unknown`, reconcile it with the upstream service before acting.
+
+Administrators with [delegated task controls](docs/studio-backend.md#delegate-portable-task-actions)
+can approve, deny or request graceful cancellation on supported tasks.
+These controls are off by default. Use the originating client for other
+interactions, including questions and conversation messages.
 
 ## Find the owner
 
