@@ -24,7 +24,7 @@ and Spooltail 0.1.0. Use synthetic tasks only.
 ## Progress
 
 Read bindings, portable update signals and Task Detail implemented.
-Next, gate operator actions and verify the audit trail.
+Verified opt-in approval, denial and cancellation on both brokers.
 
 ## Surprises & Discoveries
 
@@ -37,6 +37,12 @@ Use exact registry ID, environment and base URL bindings. Keep read tokens
 separate from action credentials. Leave the stack unmerged for review.
 
 ## Outcomes & Retrospective
+
+The SDK 1.19.0 HTTP, MCP, SSE, job and effect adapters returned final
+text on both brokers. Desktop and phone checks covered a mid-stream reload,
+reported progress and all three decisions. A single durable reservation
+prevents racing operators from repeating the command. The HTTP cancellation
+API cannot guarantee the remote operation stopped.
 
 Remove the new deployment settings and restart to disable authenticated
 reads. Roll back the Studio images together. Keep service workers and

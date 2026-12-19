@@ -3,6 +3,7 @@ import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
 import { bridgeProgress, BridgeProgress } from "../bridge-progress";
 import { usePortableUpdates } from "../portable-updates";
+import { TaskActions } from "../task-actions";
 import { InteractionTimeline } from "../interaction-timeline";
 import { serviceProfile } from "../conversation-capability";
 import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
@@ -638,7 +639,7 @@ export function TaskDetailPage() {
     void loadTaskDetail();
   }, [serviceId, taskId]);
 
-  const hasDetail = !!taskDetail;
+  const detailSnapshot = portableHistory ? !!taskDetail : taskDetail;
   useEffect(() => {
     setTaskLogSource("");
     setTaskLogWindowMode("auto");
@@ -666,7 +667,7 @@ export function TaskDetailPage() {
     } else if (showExecutionPath) {
       void loadTaskTracePath(serviceId, taskId);
     }
-  }, [hasDetail, serviceId, taskId, usesTaskHistory, showExecutionPath]);
+  }, [detailSnapshot, serviceId, taskId, usesTaskHistory, showExecutionPath]);
 
   const derivedTaskLogWindow = taskDetail ? deriveTaskLogWindow(taskDetail, taskTimeline, taskLogAutoNow) : null;
   const quickTaskLogWindow = resolveQuickTaskLogWindow(taskLogWindowMode);
@@ -1057,7 +1058,7 @@ export function TaskDetailPage() {
                 {waitingForResponse && !failedTask ? (
                   <>
                     <strong>The worker requested a response.</strong>
-                    <p>Check the originating client for the current request.</p>
+                    <p>Review the current request below or in the originating client.</p>
                   </>
                 ) : (
                   <>
@@ -1070,6 +1071,7 @@ export function TaskDetailPage() {
             </section>
             {bridge && <BridgeProgress progress={bridge} />}
             <InteractionTimeline detail={taskDetail} />
+            {profile && portableHistory && <TaskActions detail={taskDetail} />}
             <label className="studio-filter-field"><span>Shared telemetry window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
               const mode = event.target.value as TaskLogWindowMode;
               if (!mode || !taskDetail) return;

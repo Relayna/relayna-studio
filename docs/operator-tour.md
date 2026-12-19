@@ -159,8 +159,8 @@ the same question can remain **Active**. Look for **Applied** and the revision
 reported by the worker. A submission receipt alone does not confirm a change.
 An approval request can follow with a new question ID.
 
-Respond in the client that started the task. Studio is read-only here, even
-for administrators. Check the question ID, deadline and revision before
+Respond in the client that started the task unless an administrator has
+[delegated task controls](studio-frontend.md#decide-or-cancel-a-task). Check the question ID, deadline and revision before
 responding. If the request is closed, expired or unclear, reload and check the
 originating client. For a follow-up task, use the parent link to inspect the
 earlier run when its registered service is known in the selected environment.

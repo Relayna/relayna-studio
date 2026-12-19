@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .registry import ServiceRecord
 
 
-class _ReadAccess(BaseModel):
+class _ServiceBinding(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     base_url: str
     environment: str
@@ -36,6 +36,15 @@ class _ReadAccess(BaseModel):
             raise ValueError("Invalid service URL")
         return value.rstrip("/")
 
+    def matches(self, record: "ServiceRecord") -> bool:
+        return (
+            record.base_url == self.base_url
+            and record.environment == self.environment
+            and record.auth_mode == "internal_network"
+        )
+
+
+class _ReadAccess(_ServiceBinding):
     async def get(
         self, path: str, *, timeout: float | httpx.Timeout, params: dict[str, Any] | None = None
     ) -> httpx.Response:
@@ -72,10 +81,6 @@ class _ServiceReads:
 
     def for_record(self, record: "ServiceRecord") -> _ReadAccess | None:
         access = self._bindings.get(record.service_id)
-        if access and (
-            record.base_url != access.base_url
-            or record.environment != access.environment
-            or record.auth_mode != "internal_network"
-        ):
+        if access and not access.matches(record):
             raise _ReadDenied
         return access

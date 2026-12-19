@@ -854,16 +854,16 @@ data on an older registration does not imply standard mode.
 | Task | What to check |
 | --- | --- |
 | Standard report | Open **Task Result** for the completed `result.text`. |
-| Interactive review | Inspect the approval prompt. Respond in the originating client, then reload to see the disposition and completed text. |
+| Interactive review | Inspect the approval prompt. Check Task controls or respond in the originating client, then verify the worker decision. |
 | Conversational translation | Check published content, compare two retained revisions and review per-version usage. |
 
 **Reload Timeline** refreshes both status and retained history from the
 registered service on either provider. A missing read is unavailable. A
 successful empty read means no retained events. The execution path can
 include Gateway and Cell observations. Spooltail counters appear only when
-reported. Studio never submits approvals, messages, finish or cancellation
-on the operator's behalf. A task history flag alone grants no recovery
-actions. Service permissions and advertised recovery routes still apply.
+reported. Messages, follow-up input and finish remain in the originating
+client. A task history flag alone grants no recovery actions. Service
+permissions and advertised recovery routes still apply.
 
 ### Follow a Bridge task
 
@@ -894,6 +894,25 @@ is a separate client-facing protocol. Register an independently authorized
 portable HTTP URL in Studio. Keep MCP discovery, submission and owner-scoped
 MCP operations in the originating MCP client. An MCP-only endpoint cannot
 be registered as a portable service.
+
+### Decide or cancel a task
+
+For an active administrator with a [service grant](studio-backend.md#delegate-portable-task-actions),
+**Task controls** can appear below the timeline. If absent, check access
+and refresh the registration. Use the originating client for unsupported
+actions and for submissions, questions and conversation messages.
+
+1. Match the service, environment and task ID. Check the current prompt,
+   deadline and revision before choosing **Approve** or **Deny**.
+   Approval may authorize a real external write. **Request cancellation**
+   asks the worker to stop. A remote job or request may still finish.
+2. Review the consequence and type the task ID to confirm. A changed event,
+   stale question or expired approval invalidates the decision.
+3. Check the worker's later status and interaction disposition. A receipt
+   alone confirms no final result. A denial can produce `approval_denied`.
+   If disconnected after confirming, inspect the audit log and reload the
+   original task. Never repeat an ambiguous operation. Studio allows one
+   dispatch attempt per task, including a cancellation.
 
 ### Interaction history
 

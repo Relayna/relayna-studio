@@ -133,6 +133,86 @@ No token goes to unrelated routes, including broker statistics, or into
 registry exports. Keep request headers out of diagnostic logging.
 Remove the binding and restart to restore anonymous reads.
 
+### Delegate portable task actions
+
+Task actions default to off. Use PostgreSQL and authenticated Studio
+sessions. Only active administrators may act. Browser writes require the
+normal Studio CSRF token. Shared operator deployments attribute actions
+to `shared-operator`. Use individual identities for personal accountability.
+
+Configure an **independent** action bearer in the Studio backend secret
+store. Bind the exact normalized URL, environment and registry ID just as
+for [protected reads](#read-a-protected-bridge-service). Grant only actions
+the service independently authorizes for Studio's identity. Every active
+Studio administrator can exercise that grant. Keep worker credentials and
+checkpoint access in the worker deployment. Restart Studio after changes.
+
+For example, with `REPORT_REVIEW_TOKEN` supplied by a secret manager,
+configure a registered interactive service named `review` as follows.
+Adapt the URL and environment to the deployment.
+
+```bash
+export RELAYNA_STUDIO_TASK_ACTIONS="$(python3 - <<'PY'
+import json, os
+print(json.dumps({"review": {
+    "base_url": "https://review.example.test",
+    "environment": "demo",
+    "actions": ["approve", "deny"],
+    "token": os.environ["REPORT_REVIEW_TOKEN"],
+}}))
+PY
+)"
+```
+
+Add `cancel` only when graceful cancellation is permitted. The upstream
+application must enforce the task policy on its cancellation endpoint.
+For approvals it must authorize interactions and advertise the Boolean
+`approve` action. The single-token SDK HTTP demo cannot test separation
+of read and write credentials. To try a review, start an approval-gated
+[EffectBridge](https://github.com/Relayna/relayna-sdk/blob/sdk-v1.19.0/docs/bridge.md#authorize-an-external-write)
+with a portable HTTP router, register it, refresh and submit a synthetic
+task from its client. Leave the decision open.
+
+The following Python example lists authorized actions without performing
+one. Run it in an operator-mode test deployment with `STUDIO_URL`,
+`STUDIO_OPERATOR_TOKEN`, `SERVICE_ID` and `TASK_ID` set. Use a trusted Studio
+URL with HTTPS or local loopback and a Python environment with HTTPX.
+Use the [confirmation dialog](studio-frontend.md#decide-or-cancel-a-task)
+to exercise a command.
+
+```python
+import os
+from urllib.parse import quote
+import httpx
+
+service = quote(os.environ["SERVICE_ID"], safe="")
+task = quote(os.environ["TASK_ID"], safe="")
+with httpx.Client(base_url=os.environ["STUDIO_URL"], trust_env=False) as client:
+    client.headers["Authorization"] = "Bearer " + os.environ["STUDIO_OPERATOR_TOKEN"]
+    result = client.get(f"/studio/tasks/{service}/{task}/actions")
+    result.raise_for_status()
+    print(result.json())
+```
+
+The options endpoint checks the registered and live descriptors and latest
+event. `POST` to the same path takes `action`, `confirm_task_id`, `event_id`
+and the preview's `question_id` and `revision` when present. Studio checks
+them again before dispatch. Approval and denial send the same upstream
+`approve` command with `input.approved` true or false and the expected
+revision. Cancellation sends `{"mode":"graceful"}`. The SDK cancellation
+route has no conditional revision field. A task may finish between the
+check and the command. A 202 acknowledges receipt only.
+
+Studio records a `task_action.reserved` audit entry before sending and
+records `task_action.received`, `task_action.denied` or `task_action.unknown`
+with the operation ID. The immutable reservation allows **one dispatch
+attempt per registry ID and task ID**, including across replicas and restarts.
+A refused or uncertain attempt also blocks another Studio dispatch. A
+reservation without an outcome requires investigation. Reconcile the
+original operation in the service before considering any further action.
+Never reuse IDs or delete audit rows to enable a retry. Removing the grant
+and restarting disables new commands. No schema change is required.
+
 ### Task reads
 
 A signed-in operator can open `GET /studio/tasks/{service_id}/{task_id}`.
@@ -149,8 +229,8 @@ a different service is a different task.
 | `spooltail.broker.v1` on Spooltail | `GET /relayna/broker` | Optional process counters |
 
 Portable pages contain up to 64 events. Studio treats cursors as opaque,
-stops on an empty page and normally reads at most 200 events. When it
-sees a Bridge streaming phase an unbounded-by-caller read allows up to
+stops on an empty page and normally reads at most 200 events. When Studio
+sees a Bridge streaming phase and no explicit scan limit, it allows up to
 1,100 events to fit all 1,024 deltas plus lifecycle events. The Studio history
 endpoint `GET /studio/services/{service_id}/history?task_id=report-42` also
 accepts a smaller `max_scan` and a `max_seconds` budget. Task-scoped replay
