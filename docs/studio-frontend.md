@@ -865,6 +865,36 @@ reported. Studio never submits approvals, messages, finish or cancellation
 on the operator's behalf. A task history flag alone grants no recovery
 actions. Service permissions and advertised recovery routes still apply.
 
+### Follow a Bridge task
+
+Start the [SDK 1.19.0 report demo](https://github.com/Relayna/relayna-sdk/blob/sdk-v1.19.0/docs/bridge.md#run-the-report-demo)
+and configure [protected reads](studio-backend.md#read-a-protected-bridge-service).
+Submit from the originating client. With Studio open, replace
+`report-42` in `/tasks/monthly/report-42` with the returned task ID.
+
+**Bridge activity** appears when the service reports Bridge metadata.
+An HTTP call or wrapped MCP tool can show **Requesting** and a final result
+without intermediate text. A job shows only observed progress. A missing
+percentage differs from a reported zero. For a streaming task, reload the
+page mid-stream. Studio rebuilds the partial text from retained deltas in
+sequence order. Missing or conflicting pieces suppress the preview. Check
+the separately published final result. A failed operation with
+`outcome_unknown` needs reconciliation against the original upstream
+request. Never resubmit it just to check the outcome.
+
+The live view uses the service's portable status stream through Studio.
+It reloads authorized history after changes, cursor gaps or reconnects.
+When streaming is unavailable Studio checks active tasks every three
+seconds. An explicit stream denial stops automatic updates. **Reload**
+is always available. Closing the page leaves the worker running.
+
+**MCPBridge** calls a configured upstream MCP tool in the worker.
+The optional [MCP Tasks server](https://github.com/Relayna/relayna-sdk/blob/sdk-v1.19.0/docs/bridge.md#serve-a-bridge-tool-through-mcp-tasks)
+is a separate client-facing protocol. Register an independently authorized
+portable HTTP URL in Studio. Keep MCP discovery, submission and owner-scoped
+MCP operations in the originating MCP client. An MCP-only endpoint cannot
+be registered as a portable service.
+
 ### Interaction history
 
 The [Interaction Timeline](operator-tour.md#inspect-an-interactive-task)

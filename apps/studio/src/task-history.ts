@@ -94,7 +94,7 @@ function readInteraction(event: Record<string, unknown>) {
 
 // Keep output as inert text. Reject whole values rather than comparing a masked
 // or truncated pair as if it were the published content.
-function displayText(value: unknown, limit = 32_768) {
+export function displayText(value: unknown, limit = 32_768) {
   if (typeof value !== "string" || value.length > limit || !value.trim()) return undefined;
   if (/\b(?:bearer|basic)\s+\S+|(?:authorization|password|secret|token|api[_-]?key|signature)["']?\s*[:=]|-----BEGIN [\w ]*PRIVATE KEY-----|:\/\/[^\s/:]+:[^\s/]+@|\bsk-[\w-]{12,}/i.test(value)) return undefined;
   return value;
@@ -218,13 +218,18 @@ function retainPublication(versions: Map<number, Publication>, id: number, conve
   });
 }
 
-export function interactionHistory(detail: StudioTaskDetail) {
+export function scopedTaskEvents(detail: StudioTaskDetail) {
   const matches = (event: Record<string, unknown>) =>
     record(event) && (event.task_id == null || event.task_id === detail.task_id) &&
     (event.service_id == null || event.service_id === detail.service_id);
   const history = detail.history && matches(detail.history) ? detail.history.events.filter(matches) : [];
   const latest = detail.latest_status;
   const current = latest && matches(latest) && matches(latest.event) ? latest.event : null;
+  return { history, current, matches };
+}
+
+export function interactionHistory(detail: StudioTaskDetail) {
+  const { history, current, matches } = scopedTaskEvents(detail);
   const approval = (event: Record<string, unknown>) => event.status === "waiting_for_approval" ||
     (record(event.meta) && record(event.meta.interaction) && strings(event.meta.interaction.allowed_actions)?.includes("approve"));
   const gated = history.some(approval) || !!(current && approval(current));

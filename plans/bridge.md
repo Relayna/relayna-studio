@@ -23,7 +23,8 @@ and Spooltail 0.1.0. Use synthetic tasks only.
 
 ## Progress
 
-Read bindings and tests implemented. Task Detail is next.
+Read bindings, portable update signals and Task Detail implemented.
+Next, gate operator actions and verify the audit trail.
 
 ## Surprises & Discoveries
 
