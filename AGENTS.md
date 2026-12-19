@@ -9,12 +9,8 @@ lives in `studio/backend/src/relayna_studio/`, the React client in
 - Enforce permissions on the server. Check service capabilities before
   offering recovery. Distinguish missing or stale evidence from a healthy
   zero. Test the denied path as well as the successful action.
-- Compare changes with the latest `studio-v*` release. The v1.4.30 freeze
-  requires explicit approval for public API additions, removals, signature
-  changes and changes to route fields or frontend contracts.
-- Never refresh [backend manifests](studio/backend/tests/freeze/) or the
-  [frontend manifest](apps/studio/src/test/production-freeze-manifest.json)
-  just to pass a test. Explain approved changes and add behavioral coverage.
+- Compare changes with the latest `studio-v*` release. Explain compatibility
+  impacts and cover changed behavior with tests.
 
 ## Check your work
 

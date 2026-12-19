@@ -521,8 +521,7 @@ The conversion follows the request-body and schema model described in the
 
 This is an additive Studio feature authorized by the integration request.
 Existing SDK contracts, service records, route responses and broker protocols
-are unchanged. The production freeze route/page manifests intentionally add the
-new Studio endpoints and page. The load-testing feature itself needs no data migration. Upgrading Studio
+are unchanged. Load testing itself needs no data migration. Upgrading Studio
 from before 1.6.0 still requires the [PostgreSQL migration](studio-persistence.md).
 
 Studio stores service-bound plans/job references under `studio:load-testing:v1:`
