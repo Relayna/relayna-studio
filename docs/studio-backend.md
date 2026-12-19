@@ -149,12 +149,22 @@ a different service is a different task.
 | `spooltail.broker.v1` on Spooltail | `GET /relayna/broker` | Optional process counters |
 
 Portable pages contain up to 64 events. Studio treats cursors as opaque,
-stops on an empty page and reads at most 200 events. The Studio history
+stops on an empty page and normally reads at most 200 events. When it
+sees a Bridge streaming phase an unbounded-by-caller read allows up to
+1,100 events to fit all 1,024 deltas plus lifecycle events. The Studio history
 endpoint `GET /studio/services/{service_id}/history?task_id=report-42` also
 accepts a smaller `max_scan` and a `max_seconds` budget. Task-scoped replay
 requires `start_offset=first`. A 410 becomes retryable `history_cursor_gap`.
 A timeout or malformed page leaves history unavailable. Inspect `errors` on
 task detail even if one of the two reads succeeds.
+
+For a service advertising portable status events, Studio accepts
+`GET /studio/tasks/{service_id}/{task_id}/changes?after={event_id}`. The
+backend waits up to 12 seconds on `GET /events/{task_id}`, passing the last
+Relayna event ID in `Last-Event-ID`. Grant the read identity access to this
+route for live updates. Only a change, gap, idle, unavailable or denied
+signal reaches the browser. History and status remain the data source.
+The upstream feed's numeric delta sequences are independent of this cursor.
 
 Gateway task usage needs the existing service mapping and export access on
 either backend. A history gap leaves trace IDs from task output untrusted.

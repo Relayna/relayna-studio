@@ -1,6 +1,8 @@
 import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
+import { bridgeProgress, BridgeProgress } from "../bridge-progress";
+import { usePortableUpdates } from "../portable-updates";
 import { InteractionTimeline } from "../interaction-timeline";
 import { serviceProfile } from "../conversation-capability";
 import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
@@ -618,6 +620,11 @@ export function TaskDetailPage() {
   const flags = taskDetail?.service.capabilities?.feature_flags;
   const profile = serviceProfile(taskDetail?.service);
   const portableHistory = Array.isArray(flags) && flags.includes("relayna.task_history.v1");
+  const portableMessage = usePortableUpdates(
+    portableHistory && profile && !loading && workspaceView !== "monitor" ? taskDetail : null,
+    setTaskDetail,
+  );
+  const bridge = portableHistory && profile && taskDetail ? bridgeProgress(taskDetail) : null;
   const usesTaskHistory = portableHistory || (Array.isArray(flags) && flags.includes("spooltail.task_history.v1"));
   const useLiveTimeline = !!taskDetail && !usesTaskHistory;
   const showExecutionPath = usesTaskHistory && !taskDetail?.execution_graph;
@@ -631,6 +638,7 @@ export function TaskDetailPage() {
     void loadTaskDetail();
   }, [serviceId, taskId]);
 
+  const hasDetail = !!taskDetail;
   useEffect(() => {
     setTaskLogSource("");
     setTaskLogWindowMode("auto");
@@ -658,7 +666,7 @@ export function TaskDetailPage() {
     } else if (showExecutionPath) {
       void loadTaskTracePath(serviceId, taskId);
     }
-  }, [taskDetail, serviceId, taskId, usesTaskHistory, showExecutionPath]);
+  }, [hasDetail, serviceId, taskId, usesTaskHistory, showExecutionPath]);
 
   const derivedTaskLogWindow = taskDetail ? deriveTaskLogWindow(taskDetail, taskTimeline, taskLogAutoNow) : null;
   const quickTaskLogWindow = resolveQuickTaskLogWindow(taskLogWindowMode);
@@ -951,8 +959,8 @@ export function TaskDetailPage() {
     taskTracePath?.nodes.find((node) => node.id === selectedTracePathNodeId) || taskTracePath?.nodes[0] || null;
   const statusEvent = taskDetail?.latest_status?.event || {};
   const conversation = taskDetail && hasConversationEvidence(taskDetail);
-  const resultText = profile && profile.mode !== "conversational" ? completedText(statusEvent) : undefined;
-  const failureReason = String(
+  const resultText = !bridge && profile && profile.mode !== "conversational" ? completedText(statusEvent) : undefined;
+  const failureReason = bridge?.failure ?? String(
     taskDetail?.dlq_messages?.items[0]?.reason ||
       statusEvent.error_message ||
       statusEvent.error ||
@@ -1023,7 +1031,7 @@ export function TaskDetailPage() {
         }
       >
         <p role="status" style={mutedTextStyle}>
-          {portableHistory ? "Reload to refresh status and history from the service." :
+          {portableHistory ? portableMessage || "Reload to refresh status and history from the service." :
             usesTaskHistory ? "Showing broker history. Reload to check for new events." : streamState}
         </p>
         {loading ? <p style={mutedTextStyle}>Loading task detail...</p> : null}
@@ -1033,7 +1041,8 @@ export function TaskDetailPage() {
             <section className={`studio-incident-header${failedTask ? " studio-incident-header--failure" : ""}`}>
               <div className="studio-incident-header__status">
                 <span>Task status</span>
-                <strong style={waitingForResponse && !failedTask ? { color: "var(--studio-info)" } : undefined}>
+                <strong style={(waitingForResponse || bridge) && !failedTask ?
+                  { color: latestStatusValue === "completed" ? "var(--studio-success)" : "var(--studio-info)" } : undefined}>
                   {waitingForResponse ? latestStatusValue.replace(/_/g, " ") : latestStatusValue}
                 </strong>
               </div>
@@ -1052,13 +1061,14 @@ export function TaskDetailPage() {
                   </>
                 ) : (
                   <>
-                    <strong>{failedTask ? failureReason : latestStatusValue === "unknown" ? "Latest status unavailable." : "Task has no terminal failure signal."}</strong>
+                    <strong>{failedTask ? failureReason : bridge?.final ? "Final result available." : latestStatusValue === "unknown" ? "Latest status unavailable." : "Task has no terminal failure signal."}</strong>
                     <p>{usesTaskHistory ? "Check retained events in the task timeline." :
                       failedTask ? "Inspect timeline and DLQ evidence before retrying." : "Follow live timeline updates for the next transition."}</p>
                   </>
                 )}
               </div>
             </section>
+            {bridge && <BridgeProgress progress={bridge} />}
             <InteractionTimeline detail={taskDetail} />
             <label className="studio-filter-field"><span>Shared telemetry window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
               const mode = event.target.value as TaskLogWindowMode;

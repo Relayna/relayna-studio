@@ -31,6 +31,7 @@ from relayna.api import (
     CapabilityDocument,
 )
 
+from ._portable_updates import _wait_for_change
 from ._service_reads import _ReadDenied, _ServiceReads
 from .auth import StudioMember
 from .identity import (
@@ -644,9 +645,7 @@ class StudioFederationService:
     async def _build_task_detail_bundle(self, service: ServiceRecord, task_id: str) -> _TaskDetailBundle:
         normalized_task_id = task_id.strip()
         latest_task = asyncio.create_task(self._capture(self._fetch_status(service, normalized_task_id)))
-        history_task = asyncio.create_task(
-            self._capture(self._fetch_history(service, task_id=normalized_task_id, max_scan=_TASK_HISTORY_LIMIT))
-        )
+        history_task = asyncio.create_task(self._capture(self._fetch_history(service, task_id=normalized_task_id)))
         dlq_task = asyncio.create_task(
             self._capture(self._fetch_dlq_messages(service, task_id=normalized_task_id, limit=50))
         )
@@ -925,6 +924,7 @@ class StudioFederationService:
         events: list[dict[str, Any]] = []
         after: str | None = None
         seen: set[str] = set()
+        by_id: dict[str, dict[str, Any]] = {}
         try:
             async with asyncio.timeout(max_seconds):
                 while len(events) < limit:
@@ -945,7 +945,27 @@ class StudioFederationService:
                     if items == []:
                         break
                     if isinstance(items, list) and all(isinstance(item, dict) for item in items):
-                        events.extend(items[: limit - len(events)])
+                        for item in items:
+                            event_id = item.get("event_id")
+                            if isinstance(event_id, str) and event_id:
+                                if event_id in by_id:
+                                    if item != by_id[event_id]:
+                                        raise StudioFederationError(
+                                            status_code=502,
+                                            detail="Conflicting copies of a task event.",
+                                            code="history_cursor_gap",
+                                            service_id=service.service_id,
+                                        )
+                                    continue
+                                by_id[event_id] = item
+                            meta = item.get("meta")
+                            bridge = meta.get("bridge") if isinstance(meta, dict) else None
+                            if max_scan is None and isinstance(bridge, dict) and bridge.get("phase") == "streaming":
+                                # SDK 1.19 permits 1,024 deltas plus lifecycle events.
+                                limit = 1100
+                            events.append(item)
+                            if len(events) >= limit:
+                                break
                         cursor = items[-1].get("event_id")
                         if isinstance(cursor, str) and cursor and cursor not in seen:
                             seen.add(cursor)
@@ -1590,6 +1610,26 @@ def create_federation_router(
     prefix: str = "/studio",
 ) -> APIRouter:
     router = APIRouter()
+
+    @router.get(f"{prefix}/tasks/{{service_id}}/{{task_id}}/changes")
+    async def portable_changes(service_id: str, task_id: str, after: str):
+        try:
+            service = await federation_service._get_proxyable_service(service_id)
+            federation_service._validate_service_base_url(service)
+            document = federation_service._capability_document(service)
+            if not (
+                document
+                and "relayna.service.v1" in document.feature_flags
+                and federation_service._supports_capability(service, "status.events")
+            ):
+                return {"state": "unavailable"}
+            access = federation_service._reads.for_record(service)
+            state = await _wait_for_change(service.base_url, task_id, after, access)
+            return JSONResponse({"state": state}, headers={"Cache-Control": "no-store"})
+        except _ReadDenied:
+            return {"state": "denied"}
+        except StudioFederationError as exc:
+            return exc.to_response()
 
     @router.get(f"{prefix}/services/{{service_id}}/status/{{task_id}}")
     async def service_status(service_id: str, task_id: str):
