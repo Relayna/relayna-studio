@@ -87,6 +87,52 @@ existing `capabilities` map, plus conversation settings when applicable.
 Read the original service document to build forms. Never put credentials or
 connection settings in discovery metadata.
 
+### Read a protected Bridge service
+
+Studio speaks the [portable API in SDK 1.19.0](https://github.com/Relayna/relayna-sdk/blob/sdk-v1.19.0/docs/portable-api.md).
+Leave the worker, its checkpoint store and upstream API credentials in
+their own deployment. Give Studio a separate service identity with GET
+access only to discovery, task status and task history. Scope it to data
+that **every authorized Studio reader** may inspect. This identity does
+not impersonate individual Studio users.
+
+To try the [single-user HTTP demo](https://github.com/Relayna/relayna-sdk/blob/sdk-v1.19.0/docs/bridge.md#run-the-report-demo),
+start its two loopback servers and submit a report as directed there.
+The demo uses a single all-access token, suitable only for isolated testing.
+Run this in the demo shell before starting a local Studio backend with
+its usual database and sign-in settings. Keep shell tracing off.
+
+```bash
+export RELAYNA_STUDIO_CAPABILITY_REFRESH_ALLOWED_NETWORKS=127.0.0.1/32
+export RELAYNA_STUDIO_SERVICE_READS="$(python3 - <<'PY'
+import json, os
+print(json.dumps({"monthly": {
+    "base_url": "http://127.0.0.1:8090",
+    "environment": "demo",
+    "token": os.environ["BRIDGE_ACCESS_TOKEN"],
+}}))
+PY
+)"
+```
+
+In **Services**, register `monthly` in environment `demo` with that exact
+base URL and auth mode `internal_network`. Refresh it as an administrator.
+Open Task Detail with service ID `monthly` and the submitted task ID.
+Look for the completed report. An absent binding sends no authorization.
+A missing or denied demo token causes a failed refresh or a task read
+error. Inspect the binding and service access before retrying a read.
+
+In production inject the JSON as a backend-only secret and restart Studio
+to rotate it. The keys are registry IDs. Use the normalized registered URL
+including any path prefix, HTTPS outside literal loopback and the usual
+outbound allowlist. Editing a bound registration's destination or environment
+blocks the read until the deployment binding matches. Invalid credentials
+or URLs can prevent startup. The built-in HTTP fetcher isolates cookies,
+ignores environment proxies and refuses redirects for protected reads.
+No token goes to unrelated routes, including broker statistics, or into
+registry exports. Keep request headers out of diagnostic logging.
+Remove the binding and restart to restore anonymous reads.
+
 ### Task reads
 
 A signed-in operator can open `GET /studio/tasks/{service_id}/{task_id}`.
