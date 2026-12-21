@@ -4,14 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-- Batch PostgreSQL health and activity reads for the service list and gateway
-  export. Limit each backend process to six connections by default, with zero
-  overflow. Existing overrides still apply. Coordinated workers need at least
-  two slots. Check the [shared server budget](docs/studio-persistence.md#protecting-a-shared-postgresql-server)
-  before rollout or rollback.
-- Expose PostgreSQL pool metrics, back off idle recovery and outbox polling,
-  and bound Redis waits during outbox delivery. Idle work can take up to one
-  second to resume at the defaults. No schema migration is required.
+## Studio 1.18.1 - 2026-12-21
+
+- Reduce connection spikes that can prevent other applications from logging
+  in to a shared PostgreSQL server. Studio now reads health and activity for
+  the entire service list or gateway export in one query.
+- Default to six PostgreSQL connections per backend process with zero
+  overflow. Limit concurrent background work and expose pool usage and
+  connection counts on `/metrics`.
+- Back off idle recovery and outbox polling to one second at the defaults.
+  Limit Redis publish waits to three seconds per outbox batch and keep
+  pending messages available for retry.
+
+**Before upgrading**, review existing pool overrides. They still take
+precedence. Coordinated workers need at least two slots per process.
+Deploy both Studio 1.18.1 images together. No schema migration is required.
+See the [upgrade and rollback guide](https://relayna.github.io/relayna-studio/releases/#upgrading-to-studio-1181).
 
 ## Studio 1.18.0 - 2026-12-20
 

@@ -20,8 +20,8 @@ the SDK pin unless adopting a new SDK revision. Add a
 notes locally before requesting a workflow preview.
 
 ```sh
-uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.18.0 --notes-out release-notes.md
-gh workflow run release.yml -f release_tag=studio-v1.18.0
+uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.18.1 --notes-out release-notes.md
+gh workflow run release.yml -f release_tag=studio-v1.18.1
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -33,6 +33,32 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.18.1
+
+Studio now batches health and activity reads for the service list and
+gateway export. This reduces connection spikes on shared PostgreSQL servers.
+The SDK pin stays at 1.14.0 and the database stays at `0003_recovery`.
+Upgrading from 1.18.0 requires no migration, backfill or registration refresh.
+
+1. **Check the [shared server budget](studio-persistence.md#protecting-a-shared-postgresql-server)
+   before rollout.** Existing overrides still apply. The new defaults are
+   `RELAYNA_STUDIO_DATABASE_POOL_SIZE=6` and
+   `RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW=0` per backend process.
+   Include all workers and overlapping replicas. Coordinated workers require
+   at least two slots per process.
+2. Deploy the backend and frontend images tagged `1.18.1` together. Check
+   `/readyz`, refresh the service list and confirm another application can
+   still connect. Compare the capacity reported by
+   `relayna_studio_db_pool_capacity` on `/metrics` with the planned limit.
+3. Monitor outbox age, feed lag and pool usage. At the defaults, idle recovery
+   and outbox workers can take up to one second to poll again. Redis publishes
+   share a three-second deadline per batch.
+
+To roll back, restore both 1.18.0 images and **keep the explicit pool limits**
+in the backend environment. Otherwise the older defaults allow up to 30
+connections per process. Check the effective settings again if reverting the
+Compose file, since the older file did not pass these variables to the backend.
 
 ## Upgrading to Studio 1.18.0
 
