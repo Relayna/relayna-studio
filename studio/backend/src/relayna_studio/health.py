@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -207,7 +208,21 @@ class StudioHealthRefreshService:
     async def build_service_records(self, services: list[ServiceRecord]) -> list[ServiceRecord]:
         if not services:
             return []
+        from .database import PostgresStudioEventStore, PostgresStudioHealthStore
+
         service_ids = [service.service_id for service in services]
+        if (
+            isinstance(self.health_store, PostgresStudioHealthStore)
+            and isinstance(self.activity_reader, PostgresStudioEventStore)
+            and self.health_store.database is self.activity_reader.database
+        ):
+            evidence = await self.health_store._health_and_activity(service_ids)
+            records = []
+            for service in services:
+                stored, snapshot = evidence[service.service_id]
+                health = self._materialize_document(service, snapshot, stored)
+                records.append(service.model_copy(update={"health": health.model_dump(mode="json")}))
+            return records
         if isinstance(self.health_store, RedisStudioHealthStore) and isinstance(
             self.activity_reader, RedisStudioEventStore
         ):
@@ -313,8 +328,13 @@ class StudioHealthRefreshService:
         return document
 
     async def refresh_all_services(self) -> None:
+        from .database import PostgresStudioHealthStore
+
         services = await self.registry_service.list_services()
-        semaphore = asyncio.Semaphore(10)
+        concurrency = 10
+        if isinstance(self.health_store, PostgresStudioHealthStore):
+            concurrency = min(concurrency, max(1, self.health_store.database.capacity // 2))
+        semaphore = asyncio.Semaphore(concurrency)
 
         async def refresh(service: ServiceRecord) -> None:
             async with semaphore:
@@ -540,12 +560,15 @@ class StudioHealthRefreshWorker:
 
     async def run_forever(self) -> None:
         while not self._stopped.is_set():
-            if self.coordinator is None:
-                await self.health_service.refresh_all_services()
-            else:
-                async with self.coordinator.try_lock("studio-health-refresh") as acquired:
-                    if acquired:
-                        await self.health_service.refresh_all_services()
+            try:
+                if self.coordinator is None:
+                    await self.health_service.refresh_all_services()
+                else:
+                    async with self.coordinator.try_lock("studio-health-refresh") as acquired:
+                        if acquired:
+                            await self.health_service.refresh_all_services()
+            except Exception:
+                logging.getLogger(__name__).exception("Studio health refresh iteration failed.")
             try:
                 await asyncio.wait_for(self._stopped.wait(), timeout=self.interval_seconds)
             except TimeoutError:

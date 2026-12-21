@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from fastapi import APIRouter, Query, Request, Response
+from prometheus_client import CollectorRegistry, Counter, Gauge
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from sqlalchemy import (
@@ -29,6 +30,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    any_,
     delete,
     func,
     insert,
@@ -42,11 +44,15 @@ from sqlalchemy import (
 from sqlalchemy import (
     cast as sql_cast,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (
+    event as sql_event,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from .audit_context import current_actor_user_id
@@ -62,6 +68,7 @@ from .auth import (
     _Session,
     _token_digest,
 )
+from .config import DEFAULT_DATABASE_POOL_MAX_OVERFLOW, DEFAULT_DATABASE_POOL_SIZE
 from .events import (
     StudioControlPlaneEvent,
     StudioEventEnvelope,
@@ -453,9 +460,18 @@ def _json_model(value: Any) -> Any:
 
 
 class StudioDatabase:
-    def __init__(self, url: str, *, pool_size: int = 10, pool_max_overflow: int = 20) -> None:
+    def __init__(
+        self,
+        url: str,
+        *,
+        pool_size: int = DEFAULT_DATABASE_POOL_SIZE,
+        pool_max_overflow: int = DEFAULT_DATABASE_POOL_MAX_OVERFLOW,
+    ) -> None:
         if not url.startswith(("postgresql+asyncpg://", "postgresql://")):
             raise RuntimeError("RELAYNA_STUDIO_DATABASE_URL must be a PostgreSQL URL.")
+        if pool_size <= 0 or pool_max_overflow < 0:
+            raise ValueError("Studio requires a positive pool size and nonnegative overflow.")
+        self.capacity = pool_size + pool_max_overflow
         async_url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
         self.url = async_url
         self.engine: AsyncEngine = create_async_engine(
@@ -465,6 +481,17 @@ class StudioDatabase:
             max_overflow=pool_max_overflow,
         )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+
+    def register_metrics(self, registry: CollectorRegistry) -> None:
+        # Scraping must work even when every slot is busy or PostgreSQL is down.
+        prefix = "relayna_studio_db_"
+        Gauge(prefix + "pool_capacity", "Maximum connections per process.", registry=registry).set(self.capacity)
+        checked_out = Gauge(prefix + "pool_checked_out", "Connections in use.", registry=registry)
+        idle = Gauge(prefix + "pool_idle", "Connections ready for reuse.", registry=registry)
+        checked_out.set_function(lambda: cast(AsyncAdaptedQueuePool, self.engine.pool).checkedout())
+        idle.set_function(lambda: cast(AsyncAdaptedQueuePool, self.engine.pool).checkedin())
+        opened = Counter(prefix + "connections_opened_total", "Physical connections opened.", registry=registry)
+        sql_event.listen(self.engine.sync_engine, "connect", lambda *_: opened.inc())
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncSession]:
@@ -810,6 +837,22 @@ async def _upsert_task_projection(
     )
 
 
+_ACTIVITY_COLUMNS = (
+    func.max(events.c.event_timestamp).filter(events.c.source_kind == "status").label("status_at"),
+    func.max(events.c.event_timestamp).filter(events.c.source_kind == "observation").label("observation_at"),
+    func.max(events.c.ingested_at).label("ingested_at"),
+)
+
+
+def _activity_snapshot(service_id: str, row: RowMapping) -> StudioServiceActivitySnapshot:
+    return StudioServiceActivitySnapshot(
+        service_id=service_id,
+        latest_status_event_at=_iso_or_none(row["status_at"]),
+        latest_observation_event_at=_iso_or_none(row["observation_at"]),
+        latest_ingested_at=_iso_or_none(row["ingested_at"]),
+    )
+
+
 class PostgresStudioEventStore:
     def __init__(
         self,
@@ -1057,22 +1100,11 @@ class PostgresStudioEventStore:
     async def get_service_activity_snapshot(self, service_id: str) -> StudioServiceActivitySnapshot:
         async with self.database.sessions() as session:
             row = (
-                await session.execute(
-                    select(
-                        func.max(events.c.event_timestamp).filter(events.c.source_kind == "status").label("status_at"),
-                        func.max(events.c.event_timestamp)
-                        .filter(events.c.source_kind == "observation")
-                        .label("observation_at"),
-                        func.max(events.c.ingested_at).label("ingested_at"),
-                    ).where(events.c.service_id == service_id)
-                )
-            ).one()
-        return StudioServiceActivitySnapshot(
-            service_id=service_id,
-            latest_status_event_at=_iso_or_none(row.status_at),
-            latest_observation_event_at=_iso_or_none(row.observation_at),
-            latest_ingested_at=_iso_or_none(row.ingested_at),
-        )
+                (await session.execute(select(*_ACTIVITY_COLUMNS).where(events.c.service_id == service_id)))
+                .mappings()
+                .one()
+            )
+        return _activity_snapshot(service_id, row)
 
     async def prune_expired(self) -> int:
         now = _utcnow()
@@ -1467,6 +1499,41 @@ class PostgresStudioHealthStore:
     def __init__(self, database: StudioDatabase) -> None:
         self.database = database
 
+    async def _health_and_activity(
+        self, service_ids: list[str]
+    ) -> dict[str, tuple[StudioServiceHealthDocument | None, StudioServiceActivitySnapshot]]:
+        # Aggregate before joining so the health JSON is read once per service.
+        # One array parameter also avoids PostgreSQL's bind limit for large registries.
+        ids = sql_cast(service_ids, ARRAY(Text))
+        requested = select(func.unnest(ids).label("service_id")).subquery()
+        activity = (
+            select(events.c.service_id, *_ACTIVITY_COLUMNS)
+            .where(events.c.service_id == any_(ids))
+            .group_by(events.c.service_id)
+            .subquery()
+        )
+        statement = (
+            select(
+                requested.c.service_id,
+                health_current.c.document,
+                activity.c.status_at,
+                activity.c.observation_at,
+                activity.c.ingested_at,
+            )
+            .select_from(requested)
+            .outerjoin(health_current, health_current.c.service_id == requested.c.service_id)
+            .outerjoin(activity, activity.c.service_id == requested.c.service_id)
+        )
+        async with self.database.sessions() as session:
+            rows = (await session.execute(statement)).mappings().all()
+        return {
+            row["service_id"]: (
+                StudioServiceHealthDocument.model_validate(row["document"]) if row["document"] else None,
+                _activity_snapshot(row["service_id"], row),
+            )
+            for row in rows
+        }
+
     async def get_health(self, service_id: str) -> StudioServiceHealthDocument | None:
         async with self.database.sessions() as session:
             payload = await session.scalar(
@@ -1843,6 +1910,8 @@ class PostgresNotificationHistoryStore:
 
 
 class PostgresOutboxRelay:
+    _publish_budget_seconds = 3.0
+
     def __init__(
         self,
         database: StudioDatabase,
@@ -1876,9 +1945,16 @@ class PostgresOutboxRelay:
                 .mappings()
                 .all()
             )
+            # Share one deadline across the batch. A stalled Redis must not
+            # hold row locks and a connection for a full timeout per message.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._publish_budget_seconds
             for row in rows:
+                if loop.time() >= deadline:
+                    break
                 try:
-                    await self.redis.publish(row["channel"], json.dumps(row["payload"], separators=(",", ":")))
+                    async with asyncio.timeout_at(deadline):
+                        await self.redis.publish(row["channel"], json.dumps(row["payload"], separators=(",", ":")))
                 except Exception as exc:
                     attempts = int(row["attempt_count"] or 0) + 1
                     retry_delay = min(60, 2 ** min(attempts, 6))
@@ -1887,7 +1963,7 @@ class PostgresOutboxRelay:
                         .where(outbox.c.id == row["id"])
                         .values(
                             attempt_count=attempts,
-                            last_error=str(exc)[:2000],
+                            last_error=(str(exc) or type(exc).__name__)[:2000],
                             available_at=_utcnow() + timedelta(seconds=retry_delay),
                         )
                     )
@@ -1901,13 +1977,16 @@ class PostgresOutboxRelay:
         return delivered
 
     async def run_forever(self) -> None:
+        delay = self.interval_seconds
         while not self._stopped.is_set():
             try:
-                await self.relay_once()
+                delivered = await self.relay_once()
             except Exception:
                 LOGGER.exception("Studio outbox relay iteration failed.")
+                delivered = 0
+            delay = self.interval_seconds if delivered else min(delay * 2, max(1.0, self.interval_seconds))
             try:
-                await asyncio.wait_for(self._stopped.wait(), timeout=self.interval_seconds)
+                await asyncio.wait_for(self._stopped.wait(), timeout=delay)
             except TimeoutError:
                 continue
 
@@ -1917,11 +1996,13 @@ class PostgresAdvisoryCoordinator:
 
     def __init__(self, database: StudioDatabase) -> None:
         self.database = database
+        # Each lock holder needs a second checkout to perform its work.
+        self._slots = asyncio.Semaphore(max(1, database.capacity - 1))
 
     @asynccontextmanager
     async def try_lock(self, name: str) -> AsyncIterator[bool]:
         lock_id = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
-        async with self.database.engine.connect() as connection:
+        async with self._slots, self.database.engine.connect() as connection:
             # Session locks survive statement completion; worker network waits
             # must not keep an implicit PostgreSQL transaction open.
             await connection.execution_options(isolation_level="AUTOCOMMIT")

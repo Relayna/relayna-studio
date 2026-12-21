@@ -844,8 +844,9 @@ Task detail trace behavior is optional:
 
 ### Portable services
 
-After deploying the [Studio 1.18.0 backend](studio-backend.md#portable-service-discovery-and-history),
-refresh each registration. **Services**, the service overview and **Task Detail**
+The [Studio 1.18.1 backend](studio-backend.md#portable-service-discovery-and-history)
+uses the capabilities saved at registration. Refresh a registration when the
+service advertises new capabilities. **Services**, the service overview and **Task Detail**
 show the advertised mode and backend, for example **Interactive · Spooltail**
 or **Standard · RabbitMQ + Redis**. The service overview also identifies
 output, side effects and advertised graceful cancellation. Missing profile
