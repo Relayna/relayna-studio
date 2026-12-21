@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import re
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
@@ -774,12 +775,15 @@ class StudioRetentionWorker:
 
     async def run_forever(self) -> None:
         while not self._stopped.is_set():
-            if self.coordinator is None:
-                await self._prune_once()
-            else:
-                async with self.coordinator.try_lock("studio-retention") as acquired:
-                    if acquired:
-                        await self._prune_once()
+            try:
+                if self.coordinator is None:
+                    await self._prune_once()
+                else:
+                    async with self.coordinator.try_lock("studio-retention") as acquired:
+                        if acquired:
+                            await self._prune_once()
+            except Exception:
+                logging.getLogger(__name__).exception("Studio retention iteration failed.")
             try:
                 await asyncio.wait_for(self._stopped.wait(), timeout=self.interval_seconds)
             except TimeoutError:

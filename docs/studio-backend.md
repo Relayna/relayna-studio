@@ -321,9 +321,9 @@ session settings, route policy, and deployment guidance.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `RELAYNA_STUDIO_DATABASE_POOL_SIZE` | `10` | PostgreSQL connections retained per replica. |
-| `RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW` | `20` | Temporary PostgreSQL overflow connections per replica. |
-| `RELAYNA_STUDIO_OUTBOX_RELAY_INTERVAL_SECONDS` | `0.25` | PostgreSQL outbox relay poll interval. |
+| `RELAYNA_STUDIO_DATABASE_POOL_SIZE` | `6` | Connections retained per backend process. Must be positive. |
+| `RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW` | `0` | Extra connections allowed per process. Must be nonnegative. |
+| `RELAYNA_STUDIO_OUTBOX_RELAY_INTERVAL_SECONDS` | `0.25` | Active outbox poll interval. Idle polls back off to one second or the configured interval, whichever is longer. |
 | `RELAYNA_STUDIO_REGISTRY_PREFIX` | `studio:services` | Legacy Redis registry prefix used only by the migration command and compatibility-only direct app construction. |
 | `RELAYNA_STUDIO_CAPABILITY_REFRESH_ALLOWED_HOSTS` | unset | Comma-separated host suffix allowlist for Studio backend egress to registered services, Loki, Prometheus, and Tempo. |
 | `RELAYNA_STUDIO_CAPABILITY_REFRESH_ALLOWED_NETWORKS` | unset | Comma-separated CIDR allowlist for Studio backend egress to literal IP targets. |

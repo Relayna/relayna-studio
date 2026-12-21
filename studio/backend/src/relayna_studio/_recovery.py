@@ -653,10 +653,10 @@ class _RecoveryService:
                 )
             await self._item_change(plan["plan_id"], item["failure_id"], changes, "recovery.observed")
 
-    async def tick(self) -> None:
+    async def tick(self) -> bool:
         plan = await self.store.due()
         if plan is None:
-            return
+            return False
         await self._dispatch(plan)
         plan = await self.store.get(plan["plan_id"])
         candidates = [
@@ -679,14 +679,16 @@ class _RecoveryService:
             return False
 
         await self.store.change(plan["plan_id"], settle, "recovery.batch.finished")
+        return True
 
     async def run(self) -> None:
         while True:
             try:
-                await self.tick()
+                worked = await self.tick()
             except Exception:
                 _LOG.exception("Recovery tick failed; committed intents will be reconciled, never resent")
-            await asyncio.sleep(0.2)
+                worked = False
+            await asyncio.sleep(0.2 if worked else 1.0)
 
 
 def _create_recovery_router(service: _RecoveryService | None) -> APIRouter:

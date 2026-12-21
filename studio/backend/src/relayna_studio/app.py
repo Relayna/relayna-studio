@@ -28,6 +28,7 @@ from .auth import (
     create_studio_auth_router,
 )
 from .cockpit import _create_cockpit_router
+from .config import DEFAULT_DATABASE_POOL_MAX_OVERFLOW, DEFAULT_DATABASE_POOL_SIZE
 from .database import (
     HybridStudioAuthStore,
     PostgresAdvisoryCoordinator,
@@ -223,6 +224,15 @@ class _StudioLifespan:
                 if self._database_url
                 else None
             )
+            if database is not None:
+                if database.capacity < 2 and (
+                    self._pull_sync_interval_seconds is not None
+                    or self._health_refresh_interval_seconds is not None
+                    or self._retention_prune_interval_seconds is not None
+                    or self._failed_task_email_configured()
+                ):
+                    raise RuntimeError("Studio periodic workers require at least two PostgreSQL pool slots.")
+                database.register_metrics(metrics.registry)
             coordinator = PostgresAdvisoryCoordinator(database) if database is not None else None
             registry_store = (
                 PostgresServiceRegistryStore(database)
@@ -652,8 +662,8 @@ def create_studio_app(
     *,
     redis_url: str,
     database_url: str | None = None,
-    database_pool_size: int = 10,
-    database_pool_max_overflow: int = 20,
+    database_pool_size: int = DEFAULT_DATABASE_POOL_SIZE,
+    database_pool_max_overflow: int = DEFAULT_DATABASE_POOL_MAX_OVERFLOW,
     outbox_relay_interval_seconds: float = 0.25,
     title: str = "Relayna Studio Backend",
     app_state_key: str = "studio",

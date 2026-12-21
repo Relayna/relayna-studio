@@ -32,12 +32,76 @@ normalized internally to `postgresql+asyncpg://`.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `RELAYNA_STUDIO_DATABASE_URL` | none | Required async PostgreSQL connection URL. |
-| `RELAYNA_STUDIO_DATABASE_POOL_SIZE` | `10` | Per-replica steady connection pool. |
-| `RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW` | `20` | Per-replica temporary overflow connections. |
-| `RELAYNA_STUDIO_OUTBOX_RELAY_INTERVAL_SECONDS` | `0.25` | Delay between outbox relay polls. |
+| `RELAYNA_STUDIO_DATABASE_POOL_SIZE` | `6` | Connections retained per backend process. Must be positive. |
+| `RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW` | `0` | Extra connections allowed per process. Must be nonnegative. |
+| `RELAYNA_STUDIO_OUTBOX_RELAY_INTERVAL_SECONDS` | `0.25` | Active outbox poll interval. Idle polls back off to one second or the configured interval, whichever is longer. |
 
-Budget PostgreSQL connections across all replicas. For example, four replicas
-with the defaults can open up to 120 connections under peak overflow.
+### Protecting a shared PostgreSQL server
+
+**Check existing environment overrides before rollout.** Studio 1.18.0 used
+10 retained connections plus 20 overflow. Explicit settings still win, including
+old values in an environment file passed to Compose. Set both variables on all
+backend processes. Keep the same explicit limits if rolling back to 1.18.0.
+The schema stays at `0003_recovery`.
+
+1. Subtract reserved slots, other applications' peak use, maintenance and
+   safety headroom from the server limit. Allocate Studio only what remains.
+   Include one-off migration and backfill clients separately.
+2. Multiply the maximum simultaneous backend process count by the sum of pool
+   size and overflow. Include every worker in each pod, autoscaling and rollout
+   overlap. Four processes at the defaults can open 24 client connections.
+   A fifth during a rollout raises that to 30. Keep the total within budget.
+3. Use a dedicated non-superuser Studio login and have the database administrator
+   enforce the aggregate budget with a role connection limit. A separate database
+   on the same server still shares the server's connection slots.
+4. Leave overflow at zero on a shared server. Pool exhaustion then queues new
+   work in Studio. With periodic advisory-lock workers enabled, each process
+   requires at least two slots so a lock holder can run queries. If this exceeds
+   the budget, reduce simultaneous processes or provide more database capacity.
+5. Canary the change. Refresh the service list while background jobs run and
+   check readiness, feed lag, outbox age, pool timeouts and successful logins
+   from another service. Verify the Studio login's session count and remaining
+   server headroom during the rollout.
+
+Scrape each backend process at `/metrics`. These metrics read local pool state
+even when no connections are available. Alert on sustained pressure, for example
+with this Prometheus rule in a rule group.
+
+```yaml
+- alert: StudioPostgresPoolPressure
+  expr: relayna_studio_db_pool_checked_out / relayna_studio_db_pool_capacity >= 0.8
+  for: 5m
+  labels:
+    severity: warning
+  annotations:
+    summary: "Studio is using at least 80% of its PostgreSQL pool"
+```
+
+Watch `relayna_studio_db_pool_idle` for retained sessions and
+`rate(relayna_studio_db_connections_opened_total[5m])` for connection churn.
+Also monitor PostgreSQL itself for low free slots and rejected logins
+(SQLSTATE `53300`). A process metric cannot see other services' pools.
+Use an existing monitoring session to count client connections across databases.
+
+```sql
+SELECT usename, datname, client_addr, state, wait_event_type, count(*) AS sessions
+FROM pg_stat_activity
+WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
+GROUP BY usename, datname, client_addr, state, wait_event_type
+ORDER BY sessions DESC;
+```
+
+### Refresh and background work
+
+The service list and gateway export read health and event activity for all
+requested services in a single PostgreSQL query. Missing evidence stays missing.
+Periodic health refreshes process up to half the pool capacity concurrently
+(with a maximum of ten services). Lock holders leave at least one slot for work.
+Recovery polls every second when idle and every 200 ms after processing a plan.
+An idle outbox can add up to one second of polling delay at the defaults.
+Redis publishes share a three-second deadline per batch. Unattempted messages
+stay pending and failed messages retain their retry schedule. A publish that
+times out after Redis received it can be delivered again.
 
 Capability and health refreshes update task search metadata only when the
 service name or environment changes. Those edits remain atomic with the service
@@ -52,6 +116,8 @@ pooled connection while work is running, without holding a database transaction
 open during upstream requests. An error during lock acquisition or release
 invalidates that connection so an uncertain session lock cannot return to the
 pool. These changes require no schema migration or configuration changes.
+
+### Startup and readiness
 
 Since 1.13.0, the backend automatically runs its bundled Alembic migrations to `head` during
 application startup, before schema validation, authentication initialization, or

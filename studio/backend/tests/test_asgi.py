@@ -218,3 +218,28 @@ def test_get_studio_runtime_rejects_missing_runtime() -> None:
 
     with pytest.raises(RuntimeError, match="app.state.custom"):
         get_studio_runtime(app, app_state_key="custom")  # type: ignore[arg-type]
+
+
+def test_database_budget_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("RELAYNA_STUDIO_DATABASE_POOL_SIZE", raising=False)
+    monkeypatch.delenv("RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW", raising=False)
+    settings = StudioBackendSettings.from_env()
+    assert (settings.database_pool_size, settings.database_pool_max_overflow) == (6, 0)
+    monkeypatch.setenv("RELAYNA_STUDIO_DATABASE_POOL_SIZE", "3")
+    monkeypatch.setenv("RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW", "1")
+    settings = StudioBackendSettings.from_env()
+    assert (settings.database_pool_size, settings.database_pool_max_overflow) == (3, 1)
+
+
+@pytest.mark.parametrize(
+    ("size", "overflow", "error"),
+    [(0, 0, ValueError), (1, -1, ValueError), (1, 0, RuntimeError)],
+)
+def test_direct_app_rejects_unbounded_or_insufficient_pool(size, overflow, error):
+    with pytest.raises(error, match="pool"):
+        create_studio_app(
+            redis_url="redis://studio-test/0",
+            database_url="postgresql://db/studio",
+            database_pool_size=size,
+            database_pool_max_overflow=overflow,
+        )

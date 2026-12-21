@@ -5,7 +5,7 @@ import copy
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
 
 import pytest
@@ -566,21 +566,9 @@ async def test_invalid_acceptance_and_wrong_task_evidence_do_not_claim_recovery(
 @pytest.mark.asyncio
 async def test_background_worker_survives_tick_failure_and_can_be_cancelled(upstream, caplog):
     service = _RecoveryService(None, upstream.federation)
-    progressed = asyncio.Event()
-
-    async def tick():
-        if not progressed.is_set():
-            progressed.set()
-            raise RuntimeError("Temporary database outage")
-
-    service.tick = AsyncMock(side_effect=tick)
-    task = asyncio.create_task(service.run())
-    try:
-        await asyncio.wait_for(progressed.wait(), timeout=1)
-        await asyncio.sleep(0.25)
-        assert service.tick.await_count >= 2
-        assert "never resent" in caplog.text
-    finally:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    service.tick = AsyncMock(side_effect=[RuntimeError("Temporary database outage"), False, True])
+    sleep = AsyncMock(side_effect=[None, None, asyncio.CancelledError()])
+    with patch("relayna_studio._recovery.asyncio.sleep", sleep), pytest.raises(asyncio.CancelledError):
+        await service.run()
+    assert sleep.await_args_list == [call(1.0), call(1.0), call(0.2)]
+    assert "never resent" in caplog.text

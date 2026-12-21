@@ -4,11 +4,11 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterator
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -68,6 +68,7 @@ from relayna_studio.health import (
     HttpStatusSummary,
     ObservationFreshnessState,
     ObservationFreshnessSummary,
+    StudioHealthRefreshService,
     StudioHealthRefreshWorker,
     StudioHttpReachability,
     StudioOverallHealthStatus,
@@ -83,6 +84,7 @@ from relayna_studio.registry import (
     ServiceRecord,
     ServiceRegistryService,
     StudioOutboundUrlPolicy,
+    create_service_registry_router,
 )
 from relayna_studio.search import (
     StudioRetentionWorker,
@@ -1932,3 +1934,159 @@ async def test_contention_loki_failures_release_registry_connection(database: St
             for _ in range(3):
                 assert (await client.get("/studio/tasks/payments-api/task-1/logs")).status_code == 502
                 assert database.engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_batch_preserves_evidence_with_one_checkout(database, redis):
+    store = PostgresServiceRegistryStore(database)
+    registry = ServiceRegistryService(store=store)
+    activity = PostgresStudioEventStore(database, redis)
+    health = PostgresStudioHealthStore(database)
+    payments = await store.create(service_record())
+    others = [await store.create(service_record(f"s{i}", base_url=f"https://s{i}.test")) for i in range(24)]
+    await health.set_health(payments.service_id, health_document())
+    stale = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    await activity.insert_event(event_envelope(timestamp=stale))
+    observation = event_envelope(event_id="obs", timestamp=datetime.now(UTC).isoformat())
+    observation.event.source_kind = ServiceEventSourceKind.OBSERVATION
+    observation.service_id = others[0].service_id
+    await activity.insert_event(observation)
+
+    async with AsyncClient() as upstream:
+        service = StudioHealthRefreshService(registry, health, activity, upstream)
+        app = FastAPI()
+        app.include_router(create_service_registry_router(service_registry=registry, health_service=service))
+        sample = [others[1], payments, others[0], payments]
+        expected = [await service.build_service_record(item) for item in sample]
+        assert [item.health["observation_freshness"]["state"] for item in expected] == [
+            "missing",
+            "stale",
+            "fresh",
+            "stale",
+        ]
+        checkouts = []
+        statements = []
+        sqlalchemy_event.listen(database.engine.sync_engine, "checkout", lambda *_: checkouts.append(1))
+        sqlalchemy_event.listen(database.engine.sync_engine, "before_cursor_execute", lambda *_: statements.append(1))
+        assert await service.build_service_records([]) == []
+        assert await service.build_service_records(sample) == expected
+        assert len(checkouts) == len(statements) == 1
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            paths = ["/studio/services", "/studio/gateway/services"] * 5
+            results = await asyncio.gather(*(client.get(path) for path in paths))
+            assert all(result.status_code == 200 for result in results)
+            assert results[0].json()["count"] == 25
+        assert len(checkouts) == len(statements) == 1 + 2 * len(paths)
+        assert database.engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+async def test_pool_budget_defaults_and_metrics(database):
+    app = create_studio_app(
+        database_url=DATABASE_URL,
+        redis_url=REDIS_URL,
+        pull_sync_interval_seconds=None,
+        health_refresh_interval_seconds=None,
+        retention_prune_interval_seconds=None,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c,
+    ):
+        rt = get_studio_runtime(app)
+        rt.outbox_relay.stop()
+        rt.recovery_task.cancel()
+        await asyncio.gather(rt.outbox_relay_task, rt.recovery_task, return_exceptions=True)
+
+        async with AsyncExitStack() as stack:
+            for _ in range(6):
+                await stack.enter_async_context(rt.database.engine.connect())
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(rt.database.check_ready(), timeout=0.1)
+            metrics = await asyncio.wait_for(c.get("/metrics"), timeout=1)
+            assert "relayna_studio_db_pool_capacity 6.0" in metrics.text
+            assert "relayna_studio_db_pool_checked_out 6.0" in metrics.text
+            assert "relayna_studio_db_connections_opened_total 6.0" in metrics.text
+        assert (await c.get("/readyz")).status_code == 200
+        assert "relayna_studio_db_pool_checked_out 0.0" in (await c.get("/metrics")).text
+
+
+@pytest.mark.asyncio
+async def test_pool_budget_leaves_room_for_work_with_two_slots():
+    db = StudioDatabase(DATABASE_URL, pool_size=2, pool_max_overflow=0)
+    coordinator = PostgresAdvisoryCoordinator(db)
+
+    async def job(name):
+        async with coordinator.try_lock(name) as acquired:
+            assert acquired
+            await asyncio.sleep(0.02)
+            await db.check_ready()
+
+    try:
+        async with asyncio.timeout(2):
+            await asyncio.gather(job("one"), job("two"), job("three"))
+        assert db.engine.pool.checkedout() == 0
+        assert db.engine.pool.checkedin() <= 2
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stalled_redis_releases_outbox_and_preserves_retry(database, redis):
+    await PostgresServiceRegistryStore(database).create(service_record())
+    assert await PostgresStudioEventStore(database, redis).insert_event(event_envelope())
+
+    class Stalled:
+        async def publish(self, *_):
+            await asyncio.Event().wait()
+
+    relay = PostgresOutboxRelay(database, Stalled())
+    relay._publish_budget_seconds = 0.05
+    assert await asyncio.wait_for(relay.relay_once(), timeout=1) == 0
+    assert database.engine.pool.checkedout() == 0
+    async with database.transaction() as session:
+        rows = (await session.execute(select(outbox).order_by(outbox.c.id).with_for_update(nowait=True))).all()
+        assert [row.attempt_count for row in rows] == [1, 0]
+        assert rows[0].last_error == "TimeoutError"
+        assert all(row.delivered_at is None for row in rows)
+        await session.execute(update(outbox).values(available_at=datetime.now(UTC)))
+    assert await PostgresOutboxRelay(database, redis).relay_once() == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_class", [StudioHealthRefreshWorker, StudioRetentionWorker])
+async def test_pool_budget_periodic_workers_retry_after_temporary_failure(worker_class):
+    progressed = asyncio.Event()
+
+    async def retry():
+        if operation.await_count == 1:
+            raise TimeoutError("pool busy")
+        progressed.set()
+
+    operation = AsyncMock(side_effect=retry)
+    service = SimpleNamespace(refresh_all_services=operation, prune_expired_task_documents=operation)
+    worker = worker_class(service, interval_seconds=0.01)
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(progressed.wait(), timeout=1)
+    finally:
+        worker.stop()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_outbox_idle_delay_is_bounded_and_resets_after_delivery(database, redis):
+    relay = PostgresOutboxRelay(database, redis)
+    relay.relay_once = AsyncMock(side_effect=[0, 0, 0, 1])
+    delays = []
+
+    async def record_delay(wait, timeout):
+        wait.close()
+        delays.append(timeout)
+        if len(delays) == 4:
+            relay.stop()
+        raise TimeoutError
+
+    with patch("relayna_studio.database.asyncio.wait_for", record_delay):
+        await relay.run_forever()
+    assert delays == [0.5, 1.0, 1.0, 0.25]

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Batch PostgreSQL health and activity reads for the service list and gateway
+  export. Limit each backend process to six connections by default, with zero
+  overflow. Existing overrides still apply. Coordinated workers need at least
+  two slots. Check the [shared server budget](docs/studio-persistence.md#protecting-a-shared-postgresql-server)
+  before rollout or rollback.
+- Expose PostgreSQL pool metrics, back off idle recovery and outbox polling,
+  and bound Redis waits during outbox delivery. Idle work can take up to one
+  second to resume at the defaults. No schema migration is required.
+
 ## Studio 1.18.0 - 2026-12-20
 
 - Follow SDK 1.19.0 Bridge tasks on Spooltail and RabbitMQ + Redis.

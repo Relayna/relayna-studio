@@ -6,6 +6,9 @@ from typing import TypedDict
 
 from .auth import StudioEntraConfig
 
+DEFAULT_DATABASE_POOL_SIZE = 6
+DEFAULT_DATABASE_POOL_MAX_OVERFLOW = 0
+
 
 class StudioAppKwargs(TypedDict):
     redis_url: str
@@ -125,8 +128,8 @@ def _env_csv(name: str) -> tuple[str, ...] | None:
 class StudioBackendSettings:
     redis_url: str
     database_url: str = ""
-    database_pool_size: int = 10
-    database_pool_max_overflow: int = 20
+    database_pool_size: int = DEFAULT_DATABASE_POOL_SIZE
+    database_pool_max_overflow: int = DEFAULT_DATABASE_POOL_MAX_OVERFLOW
     outbox_relay_interval_seconds: float = 0.25
     title: str = "Relayna Studio Backend"
     host: str = "0.0.0.0"
@@ -221,8 +224,10 @@ class StudioBackendSettings:
             operator_token=_env_str("RELAYNA_STUDIO_OPERATOR_TOKEN", ""),
             redis_url=_env_required("RELAYNA_STUDIO_REDIS_URL"),
             database_url=_env_required("RELAYNA_STUDIO_DATABASE_URL"),
-            database_pool_size=_env_int("RELAYNA_STUDIO_DATABASE_POOL_SIZE", 10),
-            database_pool_max_overflow=_env_int("RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW", 20),
+            database_pool_size=_env_int("RELAYNA_STUDIO_DATABASE_POOL_SIZE", DEFAULT_DATABASE_POOL_SIZE),
+            database_pool_max_overflow=_env_int(
+                "RELAYNA_STUDIO_DATABASE_POOL_MAX_OVERFLOW", DEFAULT_DATABASE_POOL_MAX_OVERFLOW
+            ),
             outbox_relay_interval_seconds=_env_float("RELAYNA_STUDIO_OUTBOX_RELAY_INTERVAL_SECONDS", 0.25),
             title=_env_str("RELAYNA_STUDIO_TITLE", "Relayna Studio Backend"),
             host=_env_str("RELAYNA_STUDIO_HOST", "0.0.0.0"),
