@@ -4,7 +4,7 @@ A task stopped after a timeout. Did the worker run? Which service owns the
 failure? Can an operator safely retry it? Use Studio to follow a task from its
 first recorded event to the evidence behind a recovery decision.
 
-**[Try the illustrated tour](operator-tour.md)** · [Start Studio](getting-started.md) · [Upgrade to 1.18.1](releases.md#upgrading-to-studio-1181)
+**[Try the illustrated tour](operator-tour.md)** · [Start Studio](getting-started.md) · [Upgrade to 1.18.2](releases.md#upgrading-to-studio-1182)
 
 [![Task Search showing one Reports API match for report-042 in the demo environment with DLQ status](assets/images/studio/v1.16.0/search.png)](assets/images/studio/v1.16.0/search.png)
 

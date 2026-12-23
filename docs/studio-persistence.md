@@ -145,7 +145,7 @@ send traffic only after `/readyz` succeeds.
 From `studio/backend/`, set `RELAYNA_STUDIO_DATABASE_URL` through your
 secret manager. First inspect the target with `make db-current`. For a planned
 upgrade, confirm the target database, backup and release before running
-`make db-upgrade`. Check `make db-current` again. Studio 1.18.1 expects
+`make db-upgrade`. Check `make db-current` again. Studio 1.18.2 expects
 `0003_recovery (head)`. A downgrade is a separate destructive rollback.
 
 The backend image contains `alembic`, `alembic.ini`, and all revision files, so

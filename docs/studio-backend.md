@@ -31,7 +31,7 @@ The browser should not call each registered service directly.
 
 ## Portable service discovery and history
 
-Deploy the Studio 1.18.1 **backend and UI** together. The 1.16.0 backend drops
+Deploy the Studio 1.18.2 **backend and UI** together. The 1.16.0 backend drops
 `service_profile` on refresh and only recognizes Spooltail's task history
 flag. No Studio database migration or broker connection is required. Keep
 Studio's own PostgreSQL and Redis separate from service state. In the example
