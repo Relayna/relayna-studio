@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## Studio 1.18.2 - 2026-12-24
+
+- Fix pod telemetry when Kubernetes reuses a name. Studio checks ownership
+  and pod identity before attributing CPU, memory and network usage.
+- Show gaps for missing samples and preserve measured zeros. Conflicting
+  pod identities can leave totals incomplete. Service Detail keeps one
+  button per pod name and explains how that name filters logs.
+- Update the frontend test parser to parse5 8.1.1 to address
+  [GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84).
+
+Deploy both Studio 1.18.2 images together. Upgrading from 1.18.1 requires
+no migration. See the [upgrade and rollback guide](https://relayna.github.io/relayna-studio/releases/#upgrading-to-studio-1182).
+
 ## Studio 1.18.1 - 2026-12-21
 
 - Reduce connection spikes that can prevent other applications from logging

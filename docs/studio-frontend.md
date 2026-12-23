@@ -844,7 +844,7 @@ Task detail trace behavior is optional:
 
 ### Portable services
 
-The [Studio 1.18.1 backend](studio-backend.md#portable-service-discovery-and-history)
+The [Studio 1.18.2 backend](studio-backend.md#portable-service-discovery-and-history)
 uses the capabilities saved at registration. Refresh a registration when the
 service advertises new capabilities. **Services**, the service overview and **Task Detail**
 show the advertised mode and backend, for example **Interactive · Spooltail**

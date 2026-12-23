@@ -20,8 +20,8 @@ the SDK pin unless adopting a new SDK revision. Add a
 notes locally before requesting a workflow preview.
 
 ```sh
-uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.18.1 --notes-out release-notes.md
-gh workflow run release.yml -f release_tag=studio-v1.18.1
+uv run --project studio/backend --locked scripts/validate-release-metadata.py studio-v1.18.2 --notes-out release-notes.md
+gh workflow run release.yml -f release_tag=studio-v1.18.2
 ```
 
 The preview builds and checks both images and uploads the release files.
@@ -33,6 +33,22 @@ anonymous pulls. GitHub initially creates container packages as private.
 Install the backend wheel alongside a compatible [Relayna SDK artifact](https://github.com/Relayna/relayna-sdk/releases)
 or the pinned SDK source. The Studio wheel declares its SDK compatibility
 floor and the backend image installs the exact SDK lock.
+
+## Upgrading to Studio 1.18.2
+
+Deploy the backend and frontend images tagged `1.18.2` together and reload
+open tabs. The SDK pin stays at 1.14.0 and PostgreSQL stays at
+`0003_recovery`. No migration, backfill or registration refresh is needed
+when upgrading from 1.18.1.
+
+In **Service Detail**, check a service with known pod activity. Keep the
+pod `uid` on kube-state-metrics and the cgroup `id` on cAdvisor scrapes.
+When Studio cannot attribute usage reliably, charts can have gaps and
+totals can be partial. [Check pod identity and gaps](aks-observability.md#pod-identity-and-gaps)
+before investigating a drop in usage. Log filters still use pod names.
+
+To roll back, restore both 1.18.1 images. That version can attribute
+usage to the wrong service after a pod name is reused.
 
 ## Upgrading to Studio 1.18.1
 

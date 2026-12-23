@@ -171,11 +171,11 @@ def test_prometheus_provider_builds_queries_and_normalizes_series() -> None:
         assert response.series[0].metric == "cpu_usage"
         assert response.series[0].unit == "cores"
         assert response.series[0].points[-1].value == 0.25
+        assert "partial totals" in response.warnings[0]
 
     asyncio.run(scenario())
     assert observed_queries[0].startswith(
-        'sum(rate(container_cpu_usage_seconds_total{container!="",image!="",namespace="prod",pod=~".+"}[5m])'
-        " * on(namespace, pod) group_left() max by (namespace, pod) ("
+        'sum((rate(container_cpu_usage_seconds_total{container!="",image!="",namespace="prod",pod=~".+",uid!=""}[5m])'
     )
     assert 'kube_pod_labels{namespace="prod"}' in observed_queries[0]
     assert 'kube_pod_labels{label_app="payments-api",namespace="prod"}' in observed_queries[0]
@@ -221,7 +221,7 @@ def test_prometheus_provider_builds_owned_pod_joins_for_platform_queries() -> No
     asyncio.run(scenario())
     assert len(observed_queries) == len(platform_groups)
     assert all(
-        " * on(namespace, pod) group_left() max by (namespace, pod) (" in query
+        " and on(namespace, pod, uid) " in query
         and 'kube_pod_labels{namespace="prod"}' in query
         and 'kube_pod_labels{label_app="payments-api",namespace="prod"}' in query
         for query in observed_queries
@@ -352,8 +352,7 @@ def test_prometheus_provider_translates_service_selectors_to_kube_pod_labels() -
     asyncio.run(scenario())
     query = observed_queries[0]
     assert query.startswith(
-        'sum(rate(container_cpu_usage_seconds_total{container!="",image!="",namespace="prod",pod=~".+"}[5m])'
-        " * on(namespace, pod) group_left() max by (namespace, pod) ("
+        'sum((rate(container_cpu_usage_seconds_total{container!="",image!="",namespace="prod",pod=~".+",uid!=""}[5m])'
     )
     assert 'kube_pod_labels{label_app_kubernetes_io_name="payments",namespace="prod"}' in query
     assert 'kube_pod_labels{label_app_kubernetes_io_name_conflict1="payments",namespace="prod"}' in query
@@ -387,9 +386,9 @@ def test_prometheus_provider_queries_current_service_pods() -> None:
     assert observed["path"] == "/api/v1/query"
     assert observed["query"].startswith(
         '(kube_pod_status_phase{namespace="prod",phase=~"Pending|Running|Succeeded|Failed|Unknown",pod=~".+"} == 1)'
-        " * on(namespace, pod) group_left(label_app"
+        " * on(namespace, pod, uid) group_left(label_app"
     )
-    assert "topk by (namespace, pod) (1, " in observed["query"]
+    assert "group by (namespace, pod, uid, label_app" in observed["query"]
     assert 'kube_pod_labels{label_app="payments-api",namespace="prod"}' in observed["query"]
 
 
@@ -421,9 +420,9 @@ def test_prometheus_provider_deduplicates_ownership_by_configured_join_labels() 
     )
     pod_query = provider._build_pod_list_query(config)
 
-    assert "* on(kube_namespace, pod_name) group_left() max by (kube_namespace, pod_name) (" in metric_query
-    assert "* on(kube_namespace, pod_name) group_left(" in pod_query
-    assert "topk by (kube_namespace, pod_name) (1, " in pod_query
+    assert "and on(kube_namespace, pod_name, uid) " in metric_query
+    assert "* on(kube_namespace, pod_name, uid) group_left(" in pod_query
+    assert "group by (kube_namespace, pod_name, uid, label_app" in pod_query
     assert 'kube_pod_labels{kube_namespace="prod"}' in metric_query
     assert 'label_app_kubernetes_io_name_conflict9="payments"' in metric_query
     assert 'label_team_service_conflict9="payments-platform"' in metric_query
