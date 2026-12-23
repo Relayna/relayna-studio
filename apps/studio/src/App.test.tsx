@@ -476,12 +476,19 @@ async function flushRenderPromises() {
 function customPodLabelMetricsResponse() {
   return {
     ...metricsResponse(null),
+    warnings: ["Pod identity is ambiguous."],
     series: [
       {
         metric: "cpu_usage",
         unit: "cores",
         labels: { kubernetes_pod_name: "payments-worker-prometheus", container: "worker", phase: "Running" },
-        points: [{ timestamp: "2026-04-08T10:05:00Z", value: 0.5 }],
+        points: [
+          { timestamp: "2026-04-08T10:02:30Z", value: 0.5 },
+          { timestamp: "2026-04-08T10:02:45Z", value: null },
+          { timestamp: "2026-04-08T10:03:00Z", value: 0 },
+          { timestamp: "2026-04-08T10:04:30Z", value: 0.25 },
+          { timestamp: "2026-04-08T10:05:00Z", value: 0.5 },
+        ],
       },
     ],
   };
@@ -1403,8 +1410,8 @@ describe("App", () => {
             {
               name: "payments-api-abc",
               namespace: "prod",
-              phase: "Running",
-              labels: { app: "service-api" },
+              phase: null,
+              labels: {},
             },
             {
               name: "payments-worker-def",
@@ -1421,6 +1428,7 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByText("Service Pods")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /payments-api-abc.*Status unavailable/ })).toBeInTheDocument();
     expect((await screen.findAllByText("payments-worker-def")).length).toBeGreaterThan(0);
     expect(await screen.findByText("Selected pods: payments-api-abc, payments-worker-def")).toBeInTheDocument();
 
@@ -2162,7 +2170,10 @@ describe("App", () => {
       });
       expect(matchingCall).toBeTruthy();
     });
-    expect(screen.getAllByLabelText("Pod metric graph").length).toBeGreaterThan(0);
+    expect(screen.getByText("Pod identity is ambiguous.")).toBeInTheDocument();
+    const path = screen.getAllByLabelText("Pod metric graph")[0].querySelector("path");
+    // Explicit null and an omitted step both break the line. Zero remains a visible sample.
+    expect(path?.getAttribute("d")).toBe("M46.0,28.0l0,0 M160.0,158.0l0,0 M502.0,93.0l0,0 L616.0,28.0");
     expect(await screen.findByText("payments-worker-prometheus")).toBeInTheDocument();
     const cpuLegend = screen.getByLabelText("Cpu Usage legend");
     expect(within(cpuLegend).getByText("payments-worker-prometheus")).toBeInTheDocument();

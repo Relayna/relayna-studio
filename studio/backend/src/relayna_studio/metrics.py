@@ -59,6 +59,10 @@ _TASK_APPROXIMATION_WARNING = (
 )
 _KUBE_POD_LABEL_UNSAFE_CHARS = re.compile(r"[^a-zA-Z0-9_]")
 _KUBE_POD_LABEL_CONFLICT_SUFFIXES = ("", *(f"_conflict{index}" for index in range(1, 10)))
+# kubelet exports the cgroup path as id. systemd escapes UID hyphens as underscores.
+_POD_CGROUP = (
+    ".*[/-]pod([0-9a-f]{8})[-_]([0-9a-f]{4})[-_]([0-9a-f]{4})[-_]([0-9a-f]{4})[-_]([0-9a-f]{12})([.]slice)?(/.*)?"
+)
 _PROMETHEUS_DIAGNOSTIC_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 _PROMETHEUS_DIAGNOSTIC_LIMIT = 1_000
 LOGGER = logging.getLogger(__name__)
@@ -276,6 +280,20 @@ class PrometheusMetricsProvider:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         series = [item for result in results for item in result]
+        response_warnings = list(warnings or [])
+        if any(
+            group in groups
+            for group in (
+                StudioMetricGroup.CPU_USAGE,
+                StudioMetricGroup.MEMORY_USAGE,
+                StudioMetricGroup.NETWORK_RECEIVE,
+                StudioMetricGroup.NETWORK_TRANSMIT,
+            )
+        ):
+            response_warnings.append(
+                "Pod usage can have gaps or partial totals when pod identity is ambiguous. "
+                "Without a UID or recognizable cgroup, attribution relies on observed pod name history."
+            )
         return StudioMetricsResponse.model_validate(
             {
                 "service_id": service.service_id,
@@ -284,7 +302,7 @@ class PrometheusMetricsProvider:
                 "to": _iso(end),
                 "step_seconds": step_seconds,
                 "approximate": approximate,
-                "warnings": warnings or [],
+                "warnings": response_warnings,
                 "series": series,
             }
         )
@@ -433,13 +451,17 @@ class PrometheusMetricsProvider:
         if group == StudioMetricGroup.CPU_USAGE:
             return self._owned_pod_sum(
                 config,
-                f"rate(container_cpu_usage_seconds_total{{{cadvisor_container_selector}}}[5m])",
+                self._cadvisor_usage(
+                    config, "container_cpu_usage_seconds_total", cadvisor_container_selector, counter=True
+                ),
                 query=query,
             )
         if group == StudioMetricGroup.MEMORY_USAGE:
             return self._owned_pod_sum(
                 config,
-                f"container_memory_working_set_bytes{{{cadvisor_container_selector}}}",
+                self._cadvisor_usage(
+                    config, "container_memory_working_set_bytes", cadvisor_container_selector, counter=False
+                ),
                 query=query,
             )
         if group == StudioMetricGroup.CPU_REQUESTS:
@@ -493,13 +515,13 @@ class PrometheusMetricsProvider:
         if group == StudioMetricGroup.NETWORK_RECEIVE:
             return self._owned_pod_sum(
                 config,
-                f"rate(container_network_receive_bytes_total{{{selector}}}[5m])",
+                self._cadvisor_usage(config, "container_network_receive_bytes_total", selector, counter=True),
                 query=query,
             )
         if group == StudioMetricGroup.NETWORK_TRANSMIT:
             return self._owned_pod_sum(
                 config,
-                f"rate(container_network_transmit_bytes_total{{{selector}}}[5m])",
+                self._cadvisor_usage(config, "container_network_transmit_bytes_total", selector, counter=True),
                 query=query,
             )
         if group == StudioMetricGroup.TASKS_STARTED_RATE:
@@ -535,18 +557,12 @@ class PrometheusMetricsProvider:
                 config.pod_label: ("=~", ".+"),
             },
         )
-        ownership = self._single_pod_ownership_selector(config)
-        group_labels = sorted(
-            {
-                candidate
-                for key in config.service_selector_labels
-                for candidate in _kube_pod_label_metric_name_candidates(key)
-            }
-        )
-        group_left = f"group_left({', '.join(group_labels)})" if group_labels else "group_left()"
+        identity = f"{config.namespace_label}, {config.pod_label}, uid"
+        labels = self._selector_labels(config)
+        ownership = self._pod_ownership_selector(config)
         return (
             f"(kube_pod_status_phase{{{selector}}} == 1) "
-            f"* on({config.namespace_label}, {config.pod_label}) {group_left} {ownership}"
+            f"* on({identity}) group_left({labels}) group by ({identity}, {labels}) ({ownership})"
         )
 
     def _metric_selector(
@@ -572,25 +588,64 @@ class PrometheusMetricsProvider:
     def _pod_series_requested(self, query: StudioMetricsQuery) -> bool:
         return query.split_by_pod or query.pod is not None
 
+    def _selector_labels(self, config: PrometheusMetricsConfig) -> str:
+        return ", ".join(
+            sorted(
+                {
+                    candidate
+                    for key in config.service_selector_labels
+                    for candidate in _kube_pod_label_metric_name_candidates(key)
+                }
+            )
+        )
+
     def _pod_ownership_selector(self, config: PrometheusMetricsConfig) -> str:
-        namespace_selector = self._format_selector({config.namespace_label: ("=", config.namespace)})
-        ownership = f"kube_pod_labels{{{namespace_selector}}}"
+        name = f"{config.namespace_label}, {config.pod_label}"
+        all_pods = f"kube_pod_labels{{{self._metric_selector(config)}}}"
+        ownership = all_pods
         for key, value in config.service_selector_labels.items():
             selectors = [
-                self._format_selector({config.namespace_label: ("=", config.namespace), candidate: ("=", value)})
+                self._metric_selector(config, extra={candidate: ("=", value)})
                 for candidate in _kube_pod_label_metric_name_candidates(key)
             ]
             candidates = " or ".join(f"kube_pod_labels{{{selector}}}" for selector in selectors)
-            ownership = f"({ownership} and on({config.namespace_label}, {config.pod_label}) ({candidates}))"
-        return ownership
+            # Default set matching intersects whole label sets, including scrape and UID.
+            ownership = f"({ownership} and ({candidates}))"
 
-    def _unique_pod_ownership_selector(self, config: PrometheusMetricsConfig) -> str:
-        join_labels = f"{config.namespace_label}, {config.pod_label}"
-        return f"max by ({join_labels}) ({self._pod_ownership_selector(config)})"
+        # Check uniqueness BEFORE filtering by service. A competing owner can
+        # otherwise disappear from view. Ignore replicas differing only by scrape.
+        identities = f"group by ({name}, uid, {self._selector_labels(config)}) ({all_pods})"
+        return f"({ownership} unless on({name}) (count by ({name}) ({identities}) > 1))"
 
-    def _single_pod_ownership_selector(self, config: PrometheusMetricsConfig) -> str:
-        join_labels = f"{config.namespace_label}, {config.pod_label}"
-        return f"topk by ({join_labels}) (1, {self._pod_ownership_selector(config)})"
+    def _cadvisor_usage(self, config: PrometheusMetricsConfig, metric: str, selector: str, *, counter: bool) -> str:
+        def usage(matchers: str) -> str:
+            series = f"{metric}{{{selector},{matchers}}}"
+            return f"rate({series}[5m])" if counter else series
+
+        enriched = usage('uid!=""')
+        cgroups = usage(f'uid="",id=~"{_POD_CGROUP}"')
+        bridged = f'label_replace({cgroups}, "uid", "$1-$2-$3-$4-$5", "id", "{_POD_CGROUP}")'
+
+        # Never send a mismatched UID/cgroup back through the name-only path.
+        # Range functions ignore staleness markers, so inspect *all* owners
+        # observed during the lookback, including series which are now stale.
+        legacy = usage(f'uid="",id!~"{_POD_CGROUP}"')
+        name = f"{config.namespace_label}, {config.pod_label}"
+        pods = f"kube_pod_labels{{{self._metric_selector(config)}}}"
+        history = f"present_over_time({pods}[5m])"
+        identities = f"group by ({name}, uid, {self._selector_labels(config)}) ({history})"
+        stable = f"(group by ({name}, uid) ({history}) and on({name}) (count by ({name}) ({identities}) == 1))"
+        if counter:
+            # A recently discovered owner cannot vouch for earlier counters.
+            stable = f"({stable} and on({name}, uid) {pods} offset 5m)"
+        # Owner scrapes can miss a replacement. Multiple cAdvisor IDs for one
+        # container are independent evidence that the name is ambiguous.
+        container = f"{name}, {config.container_label}"
+        reported = f"present_over_time({metric}{{{selector}}}[5m])"
+        instances = f"group by ({container}, uid, id, name) ({reported})"
+        ambiguous = f"(count by ({container}) ({instances}) > 1)"
+        fallback = f"({legacy} * on({name}) group_left(uid) {stable} unless on({name}) {ambiguous})"
+        return f"({enriched} or {bridged} or {fallback})"
 
     def _unexpected_status_error(
         self,
@@ -639,11 +694,6 @@ class PrometheusMetricsProvider:
         )
         return failure_type("; ".join(detail_parts) + ".")
 
-    def _format_selector(self, labels: Mapping[str, tuple[str, str]]) -> str:
-        return ",".join(
-            f'{key}{operator}"{_escape_promql_string(value)}"' for key, (operator, value) in sorted(labels.items())
-        )
-
     def _owned_pod_sum(self, config: PrometheusMetricsConfig, expression: str, *, query: StudioMetricsQuery) -> str:
         group_labels = [config.pod_label] if self._pod_series_requested(query) else []
         return self._owned_pod_sum_by(config, group_labels, expression, query=query)
@@ -656,8 +706,8 @@ class PrometheusMetricsProvider:
         *,
         query: StudioMetricsQuery,
     ) -> str:
-        ownership = self._unique_pod_ownership_selector(config)
-        join = f"{expression} * on({config.namespace_label}, {config.pod_label}) group_left() {ownership}"
+        ownership = self._pod_ownership_selector(config)
+        join = f"{expression} and on({config.namespace_label}, {config.pod_label}, uid) {ownership}"
         if group_labels:
             formatted_labels = ", ".join(dict.fromkeys(group_labels))
             return f"sum by ({formatted_labels}) ({join})"
@@ -694,7 +744,7 @@ class PrometheusMetricsProvider:
         if not isinstance(result, list):
             raise StudioMetricsProviderError("Prometheus pod query returned an invalid result set.")
 
-        pods_by_key: dict[tuple[str, str], StudioServicePod] = {}
+        candidates: dict[tuple[str, str], list[dict[str, str]]] = {}
         for item in result:
             if not isinstance(item, Mapping):
                 continue
@@ -706,15 +756,16 @@ class PrometheusMetricsProvider:
             namespace = labels.get(config.namespace_label, config.namespace)
             if not pod_name:
                 continue
-            key = (namespace, pod_name)
-            pods_by_key[key] = StudioServicePod(
-                name=pod_name,
-                namespace=namespace,
-                phase=labels.get("phase"),
-                labels=labels,
-            )
+            candidates.setdefault((namespace, pod_name), []).append(labels)
 
-        pods = sorted(pods_by_key.values(), key=lambda pod: (pod.namespace, pod.name))
+        pods = []
+        for (namespace, pod_name), rows in sorted(candidates.items()):
+            # The UI and logs select a name. A phase or vector timestamp cannot
+            # establish which UID is current. Keep one row with unknown status.
+            labels = {}
+            if len({row.get("uid") for row in rows}) == 1:
+                labels = {k: v for k, v in sorted(rows[0].items()) if all(row.get(k) == v for row in rows)}
+            pods.append(StudioServicePod(name=pod_name, namespace=namespace, phase=labels.get("phase"), labels=labels))
         return StudioServicePodListResponse(service_id=service.service_id, count=len(pods), pods=pods)
 
     def _normalize_series(self, *, group: StudioMetricGroup, item: Mapping[str, Any]) -> StudioMetricSeries:

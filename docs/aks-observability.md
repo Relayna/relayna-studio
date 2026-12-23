@@ -287,11 +287,38 @@ selected pod over quick ranges such as 15 minutes, 1 hour, 12 hours, 24 hours,
 `kube_pod_labels`, cAdvisor, and kube-state-metrics sharing the configured
 `namespace_label` and `pod_label` values.
 
-Studio normalizes the fully filtered ownership vector before every arithmetic
-join. Multiple `kube_pod_labels` series for the same namespace and pod—such as
-overlapping UID or scrape-label variants during pod replacement—therefore do
-not cause Prometheus many-to-many execution errors. The current-pod query also
-selects one metadata series per join key so the UI retains its source label.
+### Pod identity and gaps
+
+Keep the pod `uid` label on [kube-state-metrics pod series](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md)
+and allowlist the Kubernetes labels in `service_selector_labels`. Every selector
+must match the same `kube_pod_labels` series. At each query step Studio checks
+all owners of a namespace and pod name, including pods outside the selected
+service. Replicas that agree on the UID and selector labels count once.
+Conflicting UIDs or selector values make that name unavailable for discovery
+and metrics at that step. Studio does not infer the newest pod from its phase.
+
+For CPU, memory and network usage, Studio uses a pod `uid` if your scrape
+adds one. The [kubelet cAdvisor exporter](https://github.com/kubernetes/kubernetes/blob/master/pkg/kubelet/server/server.go)
+normally provides a cgroup path in `id` instead. Keep that label intact.
+Studio recognizes Kubernetes pod UUIDs in cgroupfs paths such as
+`/kubepods/pod<uuid>/<container>` and in systemd paths ending in
+`-pod<uuid>.slice/<container>.scope`, where underscores replace UUID hyphens.
+A known UID must match the owner, even when old counters remain in a
+five-minute rate window.
+
+When neither identifier is available, Studio uses the pod name only if the
+last five minutes show a single ownership history and no competing container
+IDs. Rates also require the same owner at the start of the window. New pods
+and container restarts can therefore leave gaps in legacy data. If scrapes
+omit evidence of a replacement entirely, name reuse can be indistinguishable
+from continuous use. Retain UIDs and cgroup paths for reliable attribution.
+
+Missing samples leave gaps in charts. Totals include only attributable samples
+and can be partial. The metrics response includes a warning about these limits
+for usage queries. Pod buttons and log filters still select names, so logs
+can include earlier pods with the same name.
+
+### Scrape configuration
 
 Minimal Prometheus scrape config:
 

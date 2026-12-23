@@ -704,12 +704,14 @@ Field-by-field guidance:
 - `service_selector_labels`
   - low-cardinality Kubernetes pod labels that identify pods owned by this
     logical service
-  - Studio translates these to `kube_pod_labels` matchers such as
-    `label_service="<logical-service-name>"` and joins platform metrics by
-    namespace and pod
-  - after all selector filters, Studio reduces ownership to one series per
-    configured namespace/pod key; duplicate UID or scrape-label variants cannot
-    turn the arithmetic join into an invalid many-to-many match
+  - Studio matches every selector on one `kube_pod_labels` series and joins
+    Kubernetes metrics by namespace, pod name and UID at each query step.
+    See [pod identity and gaps](aks-observability.md#pod-identity-and-gaps)
+    for required labels, cAdvisor compatibility and partial totals.
+  - The current pod API returns at most one row per namespace and name.
+    If the provider returns conflicting UIDs, the row has `phase: null` and
+    empty labels. For duplicate scrapes of one UID, only shared labels survive.
+    Historical charts can include successive matching pods under the same name.
   - for AKS, this is usually `{ "service": "<logical-service-name>" }`
 - `runtime_service_label_value`
   - optional value for Relayna runtime metrics where the Prometheus label is

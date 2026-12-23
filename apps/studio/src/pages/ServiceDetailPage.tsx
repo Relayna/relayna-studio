@@ -432,7 +432,14 @@ export function formatChartOffset(milliseconds: number) {
   return `+${days}d`;
 }
 
-export function MetricLineChart({ series, podLabel, label = "Pod metric graph" }: { series: StudioMetricSeries[]; podLabel?: string | null; label?: string }) {
+export function MetricLineChart({
+  series, stepSeconds, podLabel, label = "Pod metric graph",
+}: {
+  series: StudioMetricSeries[];
+  stepSeconds: number;
+  podLabel?: string | null;
+  label?: string;
+}) {
   const width = 640;
   const height = 220;
   const paddingTop = 28;
@@ -522,17 +529,28 @@ export function MetricLineChart({ series, podLabel, label = "Pod metric graph" }
         {yAxisLabel}
       </text>
       {series.map((item, index) => {
-        const path = item.points
-          .filter((point): point is { timestamp: string; value: number } => point.value !== null)
-          .map((point, pointIndex) => {
-            const command = pointIndex === 0 ? "M" : "L";
-            return `${command}${x(new Date(point.timestamp).getTime()).toFixed(1)},${y(point.value).toFixed(1)}`;
-          })
-          .join(" ");
+        const path: string[] = [];
+        let previous: number | undefined;
+        for (const point of item.points) {
+          const timestamp = Date.parse(point.timestamp);
+          if (point.value === null || !Number.isFinite(timestamp)) {
+            previous = undefined;
+            continue;
+          }
+          const position = `${x(timestamp).toFixed(1)},${y(point.value).toFixed(1)}`;
+          // A round-capped, zero-length segment keeps isolated samples visible.
+          if (previous === undefined || timestamp - previous > stepSeconds * 1000) {
+            path.push(`M${position}l0,0`);
+          } else {
+            path.push(`L${position}`);
+          }
+          previous = timestamp;
+        }
         return (
           <path
             key={`${item.metric}-${seriesLabel(item, podLabel)}-${index}`}
-            d={path}
+            d={path.join(" ")}
+            strokeLinecap="round"
             fill="none"
             stroke={podMetricLineColor(index)}
             strokeWidth="2"
@@ -1431,6 +1449,7 @@ export function ServiceDetailPage() {
         {!podMetricsLoading && !podMetricsError && podMetrics && !podMetrics.series.length ? (
           <p style={mutedTextStyle}>No pod metrics matched the selected pod and window.</p>
         ) : null}
+        {podMetrics?.warnings.map((warning) => <p key={warning} style={mutedTextStyle}>{warning}</p>)}
         {podMetrics ? (
           <div className="studio-metrics-grid studio-metrics-grid--2">
             {podMetricGroups.map((metric) => {
@@ -1441,7 +1460,7 @@ export function ServiceDetailPage() {
                     <strong>{metricLabel(metric)}</strong>
                     <span className="studio-inline-meta">{series.length} series</span>
                   </div>
-                  <MetricLineChart series={series} podLabel={service.metrics_config?.pod_label} />
+                  <MetricLineChart series={series} stepSeconds={podMetrics.step_seconds} podLabel={service.metrics_config?.pod_label} />
                   {series.length ? (
                     <div className="studio-chart-legend" aria-label={`${metricLabel(metric)} legend`}>
                       {series.slice(0, 6).map((item, index) => (
@@ -1466,7 +1485,7 @@ export function ServiceDetailPage() {
 
       <SectionCard
         title="Service Pods"
-        subtitle="Current Kubernetes pods matched by this service's metrics selector; all pods are selected by default, and clicking a pod toggles it in the log and metric chart filter."
+        subtitle="Select pod names to filter charts and logs. All current matches start selected. Logs can include earlier pods with the same name."
         action={
           <button disabled={!service.metrics_config || servicePodsLoading} type="button" onClick={() => void loadServicePods()} style={secondaryButtonStyle}>
             <StudioIcon name="refresh" />
@@ -1570,7 +1589,7 @@ export function ServiceDetailPage() {
                   <span style={{ display: "grid", gap: 2, minWidth: 0 }}>
                     <strong style={{ lineHeight: 1.2 }}>{pod.name}</strong>
                     <span className="studio-inline-meta" style={{ fontSize: 12, lineHeight: 1.25 }}>
-                      {pod.namespace} · {pod.phase || "unknown"} · {servicePodSource(pod)}
+                      {pod.namespace} · {pod.phase ? `${pod.phase} · ${servicePodSource(pod)}` : "Status unavailable"}
                     </span>
                   </span>
                 </button>
