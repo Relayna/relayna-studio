@@ -420,17 +420,20 @@ export async function deleteService(serviceId: string) {
   });
 }
 
+function setTrimmed<T>(params: URLSearchParams, query: T, keys: (keyof T & string)[]) {
+  for (const key of keys) {
+    const value = query[key];
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (trimmed) params.set(key, trimmed);
+  }
+}
+
 export async function fetchServiceEvents(
   serviceId: string,
   query: { limit?: number; from?: string; to?: string } = {},
 ) {
   const params = new URLSearchParams({ limit: String(query.limit || 20) });
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+  setTrimmed(params, query, ["from", "to"]);
   return requestJson<StudioEventListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/events?${params.toString()}`,
   );
@@ -449,24 +452,7 @@ export async function fetchServiceLogs(
   query: { query?: string; level?: string; source?: string; pod?: string; limit?: number; from?: string; to?: string },
 ) {
   const params = new URLSearchParams({ limit: String(query.limit || 20) });
-  if (query.query?.trim()) {
-    params.set("query", query.query.trim());
-  }
-  if (query.level?.trim()) {
-    params.set("level", query.level.trim());
-  }
-  if (query.source?.trim()) {
-    params.set("source", query.source.trim());
-  }
-  if (query.pod?.trim()) {
-    params.set("pod", query.pod.trim());
-  }
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+  setTrimmed(params, query, ["query", "level", "source", "pod", "from", "to"]);
   return requestJson<StudioLogListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/logs?${params.toString()}`,
   );
@@ -487,74 +473,44 @@ export async function fetchTaskLogs(
   },
 ) {
   const params = new URLSearchParams({ limit: String(query.limit || 50) });
-  if (query.query?.trim()) {
-    params.set("query", query.query.trim());
-  }
-  if (query.level?.trim()) {
-    params.set("level", query.level.trim());
-  }
-  if (query.source?.trim()) {
-    params.set("source", query.source.trim());
-  }
-  if (query.pod?.trim()) {
-    params.set("pod", query.pod.trim());
-  }
-  if (query.correlation_id?.trim()) {
-    params.set("correlation_id", query.correlation_id.trim());
-  }
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+  setTrimmed(params, query, ["query", "level", "source", "pod", "correlation_id", "from", "to"]);
   return requestJson<StudioLogListResponse>(
     `/studio/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(taskId)}/logs?${params.toString()}`,
   );
 }
 
-function appendMetricsQuery(
-  params: URLSearchParams,
-  query: { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean },
-) {
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+type MetricsQuery = { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean };
+
+function metricsSuffix(query: MetricsQuery) {
+  const params = new URLSearchParams();
+  setTrimmed(params, query, ["from", "to"]);
   if (query.step) {
     params.set("step", String(query.step));
   }
-  if (query.pod?.trim()) {
-    params.set("pod", query.pod.trim());
-  }
+  setTrimmed(params, query, ["pod"]);
   if (query.split_by_pod) {
     params.set("split_by_pod", "true");
   }
   for (const group of query.groups || []) {
     params.append("group", group);
   }
+  return params.size ? `?${params}` : "";
 }
 
 export async function fetchServiceMetrics(
   serviceId: string,
-  query: { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean } = {},
+  query: MetricsQuery = {},
 ) {
-  const params = new URLSearchParams();
-  appendMetricsQuery(params, query);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
+  const suffix = metricsSuffix(query);
   return requestJson<StudioMetricsResponse>(`/studio/services/${encodeURIComponent(serviceId)}/metrics${suffix}`);
 }
 
 export async function fetchTaskMetrics(
   serviceId: string,
   taskId: string,
-  query: { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean } = {},
+  query: MetricsQuery = {},
 ) {
-  const params = new URLSearchParams();
-  appendMetricsQuery(params, query);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
+  const suffix = metricsSuffix(query);
   return requestJson<StudioMetricsResponse>(
     `/studio/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(taskId)}/metrics${suffix}`,
   );
@@ -581,54 +537,14 @@ export async function fetchTaskDetail(serviceId: string, taskId: string, join = 
 
 export async function searchTasks(query: StudioTaskSearchQuery) {
   const params = new URLSearchParams();
-  if (query.service_id?.trim()) {
-    params.set("service_id", query.service_id.trim());
-  }
-  if (query.task_id?.trim()) {
-    params.set("task_id", query.task_id.trim());
-  }
-  if (query.correlation_id?.trim()) {
-    params.set("correlation_id", query.correlation_id.trim());
-  }
-  if (query.status?.trim()) {
-    params.set("status", query.status.trim());
-  }
-  if (query.stage?.trim()) {
-    params.set("stage", query.stage.trim());
-  }
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
-  if (query.cursor?.trim()) {
-    params.set("cursor", query.cursor.trim());
-  }
+  setTrimmed(params, query, ["service_id", "task_id", "correlation_id", "status", "stage", "from", "to", "cursor"]);
   params.set("limit", String(query.limit || 50));
   return requestJson<StudioTaskSearchResponse>(`/studio/tasks/search?${params.toString()}`);
 }
 
 export async function searchServices(query: StudioServiceSearchQuery) {
   const params = new URLSearchParams();
-  if (query.query?.trim()) {
-    params.set("query", query.query.trim());
-  }
-  if (query.environment?.trim()) {
-    params.set("environment", query.environment.trim());
-  }
-  if (query.status?.trim()) {
-    params.set("status", query.status.trim());
-  }
-  if (query.health?.trim()) {
-    params.set("health", query.health.trim());
-  }
-  if (query.tag?.trim()) {
-    params.set("tag", query.tag.trim());
-  }
-  if (query.cursor?.trim()) {
-    params.set("cursor", query.cursor.trim());
-  }
+  setTrimmed(params, query, ["query", "environment", "status", "health", "tag", "cursor"]);
   params.set("limit", String(query.limit || 50));
   return requestJson<StudioServiceSearchResponse>(`/studio/services/search?${params.toString()}`);
 }
@@ -639,24 +555,7 @@ export async function fetchTopology(serviceId: string) {
 
 export async function fetchDlq(serviceId: string, state: DlqQueryState) {
   const params = new URLSearchParams({ limit: state.limit || "50" });
-  if (state.queue_name.trim()) {
-    params.set("queue_name", state.queue_name.trim());
-  }
-  if (state.task_id.trim()) {
-    params.set("task_id", state.task_id.trim());
-  }
-  if (state.reason.trim()) {
-    params.set("reason", state.reason.trim());
-  }
-  if (state.source_queue_name.trim()) {
-    params.set("source_queue_name", state.source_queue_name.trim());
-  }
-  if (state.state.trim()) {
-    params.set("state", state.state.trim());
-  }
-  if (state.cursor?.trim()) {
-    params.set("cursor", state.cursor.trim());
-  }
+  setTrimmed(params, state, ["queue_name", "task_id", "reason", "source_queue_name", "state", "cursor"]);
   return requestJson<DlqMessageListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/dlq/messages?${params.toString()}`,
   );
@@ -664,12 +563,7 @@ export async function fetchDlq(serviceId: string, state: DlqQueryState) {
 
 export async function fetchBrokerDlq(serviceId: string, state: Pick<DlqQueryState, "queue_name" | "task_id" | "limit">) {
   const params = new URLSearchParams({ limit: state.limit || "50" });
-  if (state.queue_name.trim()) {
-    params.set("queue_name", state.queue_name.trim());
-  }
-  if (state.task_id.trim()) {
-    params.set("task_id", state.task_id.trim());
-  }
+  setTrimmed(params, state, ["queue_name", "task_id"]);
   return requestJson<BrokerDlqMessageListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/broker/dlq/messages?${params.toString()}`,
   );

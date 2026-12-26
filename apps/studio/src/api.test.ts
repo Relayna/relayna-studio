@@ -531,6 +531,15 @@ describe("Studio API helpers", () => {
 
     const urls = fetchMock.mock.calls.map(([input]) => String(input));
     expect(urls).toContain("/studio/services/service%2Fid/events?limit=20");
+    expect(urls).toContain("/studio/services/service%2Fid/events?limit=7&from=2026-01-01&to=2026-01-02");
+    expect(urls).toContain("/studio/services/service%2Fid/metrics");
+    expect(urls).toContain("/studio/tasks/service%2Fid/task%2Fid/metrics");
+    expect(urls).toContain(
+      "/studio/tasks/service%2Fid/task%2Fid/logs?limit=7&query=timeout&level=error&source=worker&pod=pod-1&correlation_id=corr%2Fid&from=2026-01-01&to=2026-01-02",
+    );
+    expect(urls).toContain(
+      "/studio/services/service%2Fid/dlq/messages?limit=7&queue_name=dlq&task_id=task%2Fid&reason=timeout&source_queue_name=source&state=dead_lettered&cursor=next+token",
+    );
     expect(urls).toContain(
       "/studio/services/service%2Fid/metrics?from=2026-01-01&to=2026-01-02&step=15&pod=pod-1&split_by_pod=true&group=cpu_usage&group=memory_usage",
     );
