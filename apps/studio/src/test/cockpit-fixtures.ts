@@ -21,7 +21,9 @@ export function cockpitFixture(now = Date.now()): CockpitResponse {
       | "task_duration_p95",
   ) => ({
     metric,
-    unit: metric.includes("rate") ? "per_second" : "count",
+    unit: metric === "task_duration_p95"
+      ? "seconds"
+      : metric.includes("rate") ? "per_second" : "count",
     labels: {},
     points: [
       { timestamp: from, value: 1 },

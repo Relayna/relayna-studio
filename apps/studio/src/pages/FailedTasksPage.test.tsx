@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FailedTasksPage } from "./FailedTasksPage";
 
 const api = vi.hoisted(() => ({
-  fetchFailedTaskEmailSettings: vi.fn().mockResolvedValue(null),
+  fetchFailedTaskEmailSettings: vi.fn().mockResolvedValue({
+    configured: false, enabled: false, batch_wait_seconds: 172800, max_batch_wait_seconds: 604800, receivers: [],
+  }),
   fetchFailedTasks: vi.fn(),
   fetchFailedTaskDetail: vi.fn(),
   markFailedTaskInvestigated: vi.fn(),
@@ -43,6 +45,14 @@ const apply = () => fireEvent.click(screen.getByRole("button", { name: "Apply Fi
 afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
+});
+
+it("disables notification controls when email delivery is not configured", async () => {
+  api.fetchFailedTasks.mockResolvedValueOnce({ items: [] });
+  mount();
+  fireEvent.click(screen.getByText("Email notification settings"));
+  expect(await screen.findByText("Not configured")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: "Enabled" })).toBeDisabled();
 });
 
 describe("Failed task identity", () => {

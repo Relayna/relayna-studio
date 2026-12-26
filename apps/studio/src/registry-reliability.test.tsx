@@ -61,7 +61,9 @@ describe("Registry availability", () => {
       expect(screen.queryByText(/No retained task matches|No failed tasks matched/)).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Retry registry" }));
       await screen.findByText(/No retained task matches|No failed tasks matched/);
-      expect(fetcher.mock.calls.some(([path]) => String(path).includes("search?"))).toBe(false);
+      const paths = fetcher.mock.calls.map(([input]) => new URL(String(input), window.location.href).pathname);
+      expect(paths).not.toContain("/studio/tasks/search");
+      expect(paths).not.toContain("/studio/failed-tasks");
     },
   );
 
