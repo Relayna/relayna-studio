@@ -237,6 +237,7 @@ def test_full_login_rbac_and_local_logout(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     with TestClient(app) as admin_client, TestClient(app) as reader_client:
         assert admin_client.get("/studio/services").status_code == 401
+        assert admin_client.get("/studio/services/search/record").status_code == 401
         assert admin_client.get("/studio/recovery/plans?summary=true").status_code == 401
         assert admin_client.get("/studio/gateway/services").status_code == 200
         ingest = admin_client.post("/studio/ingest/events", json={"events": []})
@@ -284,6 +285,9 @@ def test_full_login_rbac_and_local_logout(monkeypatch: pytest.MonkeyPatch, tmp_p
         )
         assert activated.status_code == 200
         assert reader_client.get("/studio/services").status_code == 200
+        encoded_path = "/studio/services/payments%2Fhealth"
+        assert reader_client.delete(encoded_path, headers={"X-CSRF-Token": reader_csrf}).status_code == 403
+        assert admin_client.delete(encoded_path, headers={"X-CSRF-Token": admin_csrf}).status_code == 404
         # New incident writes use the same server-side admin and CSRF policy.
         for suffix in ("", "/split", "/merge"):
             assert (

@@ -556,6 +556,17 @@ Operational expectations:
 - `environment` should be meaningful to operators, not incidental
 - `auth_mode` should reflect how the backend is expected to reach the service
 
+When creating or updating a registration, Studio trims whitespace and accepts
+up to 255 characters for `name`, 128 for `environment`, and 64 for `auth_mode`.
+Longer values return HTTP 422.
+
+For registry reads, updates, deletion, and capability refresh, encode the
+service ID as a single URL segment. For example, use
+`/studio/services/team%2Forders` for `team/orders`. Proxies must preserve
+encoded slashes. To read a service named `search`, use
+`GET /studio/services/search/record` because `GET /studio/services/search`
+queries the search index.
+
 Studio backend egress guardrails:
 
 - `RELAYNA_STUDIO_CAPABILITY_REFRESH_ALLOWED_HOSTS` filters allowed host suffixes
@@ -1017,6 +1028,7 @@ The main operator surfaces are:
 - registry CRUD
   - `/studio/services`
   - `/studio/services/{service_id}`
+  - `GET /studio/services/{service_id}/record`
   - `/studio/services/{service_id}/refresh`
 - health
   - `/studio/services/{service_id}/health/refresh`
@@ -1133,8 +1145,9 @@ Field mapping:
 `studio_service_id` maps to the Studio registry `service_id`. `name` is a
 lowercase URL-safe Gateway service-name suggestion derived from `service_id`.
 When two Studio IDs normalize to the same Gateway-safe name, Studio appends a
-stable short fingerprint so each `name` and `default_route_pattern` remains
-unique in the export response.
+stable short fingerprint. If the generated name is already taken, Studio
+adds a numeric suffix to keep each `name` and `default_route_pattern` unique
+in the export response.
 
 Gateway remains responsible for virtual-key authorization, upstream credentials
 or secret references, enabled traffic state, timeout, max body bytes, fallback

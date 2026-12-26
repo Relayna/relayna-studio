@@ -1,8 +1,11 @@
 """Service registration and gateway export edge cases."""
 
+from urllib.parse import quote
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from relayna_studio.events import RedisStudioEventStore
 from relayna_studio.registry import (
     RedisServiceRegistryStore,
     ServiceRecord,
@@ -10,6 +13,7 @@ from relayna_studio.registry import (
     create_service_registry_router,
     gateway_service_exports_from_records,
 )
+from relayna_studio.search import RedisStudioSearchStore, StudioSearchService, create_studio_search_router
 from test_studio_registry import FakeCapabilityFetcher, FakeRedis, make_capability_document, make_record
 
 
@@ -20,6 +24,9 @@ def client():
         capability_fetcher=FakeCapabilityFetcher(make_capability_document()),
     )
     app = FastAPI()
+    redis = FakeRedis()
+    search = StudioSearchService(registry, RedisStudioEventStore(redis), RedisStudioSearchStore(redis))
+    app.include_router(create_studio_search_router(search_service=search))
     app.include_router(create_service_registry_router(service_registry=registry))
     with TestClient(app) as client:
         yield client
@@ -85,3 +92,24 @@ def test_selector_restrictions_apply_in_order_only_to_metrics(client):
     response = client.patch(PAYMENTS, json={"metrics_config": config | {"namespace": "prod"}})
     assert response.status_code == 422
     assert "high-cardinality selector label 'task_id'" in response.json()["detail"][0]["msg"]
+
+
+@pytest.mark.parametrize("service_id", ["service/id", "payments-api/health", "a/%2F/b", "search"])
+def test_registry_routes_preserve_one_encoded_service_id(client, service_id):
+    assert client.post(SERVICES, json=PAYLOAD | {"service_id": service_id}).status_code == 201
+    path = f"{SERVICES}/{quote(service_id, safe='')}"
+    detail = path + "/record" if service_id == "search" else path
+    assert client.get(detail).json()["service_id"] == service_id
+    assert client.patch(path, json={"name": "New"}).json()["name"] == "New"
+    assert client.post(path + "/refresh").json()["status"] == "healthy"
+    assert client.delete(path).status_code == 204
+    assert client.get(detail).status_code == 404
+    assert client.get(SERVICES + "/search").json()["items"] == []
+
+
+def test_registry_does_not_treat_route_separators_as_id_characters(client):
+    assert client.post(SERVICES, json=PAYLOAD).status_code == 201
+    assert client.post(PAYMENTS + "%2Frefresh").status_code == 405
+    assert client.get(PAYMENTS).json()["status"] == "registered"
+    assert client.patch(PAYMENTS + "/health", json={"name": "New"}).status_code == 404
+    assert client.delete(PAYMENTS + "/health").status_code == 404

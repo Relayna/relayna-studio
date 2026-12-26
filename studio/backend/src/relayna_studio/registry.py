@@ -9,12 +9,15 @@ from enum import StrEnum
 from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Response, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
+from starlette.routing import Match
+from starlette.types import Scope
 
 from relayna.api import CapabilityDocument, build_legacy_fallback_capability_document
 
@@ -875,13 +878,26 @@ class ServiceRegistryService:
         return saved
 
 
+class _RegistryRoute(APIRoute):
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        # ASGI decodes %2F before routing. Match the original segments so a
+        # service like "orders/health" stays distinct from the health endpoint.
+        raw_path = scope.get("raw_path")
+        if not raw_path or b"%2f" not in raw_path.lower():
+            return super().matches(scope)
+        match, child = super().matches({**scope, "path": raw_path.decode("utf-8", errors="replace")})
+        if match != Match.NONE and "service_id" in child["path_params"]:
+            child["path_params"]["service_id"] = unquote(child["path_params"]["service_id"])
+        return match, child
+
+
 def create_service_registry_router(
     *,
     service_registry: ServiceRegistryService,
     health_service: StudioHealthRefreshService | None = None,
     prefix: str = "/studio/services",
 ) -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(route_class=_RegistryRoute)
 
     async def attach_health(record: ServiceRecord) -> ServiceRecord:
         if health_service is None:
@@ -913,6 +929,7 @@ def create_service_registry_router(
         exports = gateway_service_exports_from_records(services)
         return GatewayServiceExportResponse(count=len(exports), services=exports)
 
+    @router.get(f"{prefix}" + "/{service_id}/record", response_model=ServiceRecord)
     @router.get(f"{prefix}" + "/{service_id}", response_model=ServiceRecord)
     async def get_service(service_id: str) -> ServiceRecord:
         try:
