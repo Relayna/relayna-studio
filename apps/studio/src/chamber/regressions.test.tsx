@@ -265,6 +265,31 @@ describe("assessment regressions", () => {
 });
 
 describe("connection and reusable target regressions", () => {
+  it.each(["Test draft connection", "Check saved connection"])("retires previous readiness after a rejected %s", async (action) => {
+    show(<ConnectionPanel base={base} isAdmin onChanged={vi.fn()} />);
+    await screen.findByLabelText("Integration token");
+    click("Check saved connection"); await screen.findByText("ready");
+    mocks.requestJson.mockRejectedValueOnce(new Error("Check interrupted"));
+    click(action);
+    await screen.findByText("Check interrupted");
+    expect(screen.queryByText("ready")).not.toBeInTheDocument();
+    expect(screen.getByText("Connection unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Chamber API URL")).toHaveValue(connection.url);
+    click(action); await screen.findByText("ready");
+  });
+  it("shows an empty catalog only after a successful read and hides cloning from readers", async () => {
+    const view = show(<TargetProfiles base={base} isAdmin={false} />);
+    expect(screen.queryByText(/No reusable targets/)).not.toBeInTheDocument();
+    await screen.findByText("Sandbox");
+    expect(screen.queryByText("Clone target settings")).not.toBeInTheDocument();
+    mocks.requestJson.mockResolvedValueOnce({});
+    view.rerender(<TargetProfiles base="/missing" isAdmin={false} />);
+    await screen.findByText("Reusable targets are unavailable.");
+    expect(screen.queryByText(/No reusable targets/)).not.toBeInTheDocument();
+    mocks.requestJson.mockResolvedValueOnce({ chambers: [] });
+    view.rerender(<TargetProfiles base="/empty" isAdmin={false} />);
+    await screen.findByText(/No reusable targets/);
+  });
   it("checks the saved connection without forwarding draft credentials, supports disable/fallback and recovers from errors", async () => {
     const onChanged = vi.fn(); show(<ConnectionPanel base={base} isAdmin onChanged={onChanged} />);
     await screen.findByLabelText("Integration token"); click("Check saved connection"); await screen.findByText("ready");
@@ -318,6 +343,7 @@ describe("connection and reusable target regressions", () => {
   it("reports failed target reads and remains available for a fresh configuration", async () => {
     mocks.requestJson.mockRejectedValue(new Error("Target catalog unavailable")); show(<TargetProfiles base={base} isAdmin />);
     await screen.findByText("Target catalog unavailable"); expect(screen.getByLabelText("Target name")).toBeEnabled();
+    expect(screen.queryByText(/No reusable targets/)).not.toBeInTheDocument();
   });
 });
 
