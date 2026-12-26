@@ -537,6 +537,13 @@ class StudioOutboundUrlPolicy:
         return hostname == pattern
 
 
+def _validate_service_url(service: ServiceRecord, policy: StudioOutboundUrlPolicy) -> None:
+    try:
+        policy.validate_url(service.base_url, label=f"Service '{service.service_id}' base_url")
+    except OutboundUrlPolicyError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
 class HttpCapabilityFetcher:
     def __init__(
         self,

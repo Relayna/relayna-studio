@@ -27,13 +27,14 @@ from relayna.observability import (
 )
 
 from ._diagnostic_observations import _record
+from .registry import OutboundUrlPolicyError as OutboundUrlPolicyError
 from .registry import (
-    OutboundUrlPolicyError,
     ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     ServiceStatus,
     StudioOutboundUrlPolicy,
+    _validate_service_url,
 )
 
 if TYPE_CHECKING:
@@ -77,8 +78,6 @@ def _timestamp_key(value: str | None) -> tuple[int, datetime]:
 
 
 def _decode_optional(value: str | bytes | None) -> str | None:
-    if value is None:
-        return None
     return value.decode() if isinstance(value, bytes) else value
 
 
@@ -129,6 +128,26 @@ class StudioControlPlaneEvent(BaseModel):
     correlation_id: str | None = None
     parent_task_id: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def _normalize_event(envelope: StudioEventEnvelope, dedupe_key: str, *, out_of_order: bool) -> StudioControlPlaneEvent:
+    event = envelope.event
+    return StudioControlPlaneEvent(
+        service_id=envelope.service_id,
+        ingest_method=envelope.ingest_method,
+        ingested_at=_utcnow().isoformat(),
+        dedupe_key=dedupe_key,
+        out_of_order=out_of_order,
+        task_id=event.task_id,
+        event_type=event.event_type,
+        source_kind=event.source_kind,
+        component=event.component,
+        timestamp=event.timestamp,
+        event_id=event.event_id,
+        correlation_id=event.correlation_id,
+        parent_task_id=event.parent_task_id,
+        payload=event.payload,
+    )
 
 
 class StudioEventListResponse(BaseModel):
@@ -279,26 +298,12 @@ class RedisStudioEventStore:
                     key=_timestamp_key,
                     default=None,
                 )
-            normalized = StudioControlPlaneEvent(
-                service_id=envelope.service_id,
-                ingest_method=envelope.ingest_method,
-                ingested_at=_utcnow().isoformat(),
-                dedupe_key=dedupe_key,
-                out_of_order=(
-                    latest is not None
-                    and event.timestamp is not None
-                    and _timestamp_key(event.timestamp) < _timestamp_key(latest)
-                ),
-                task_id=event.task_id,
-                event_type=event.event_type,
-                source_kind=event.source_kind,
-                component=event.component,
-                timestamp=event.timestamp,
-                event_id=event.event_id,
-                correlation_id=event.correlation_id,
-                parent_task_id=event.parent_task_id,
-                payload=event.payload,
+            out_of_order = (
+                latest is not None
+                and event.timestamp is not None
+                and _timestamp_key(event.timestamp) < _timestamp_key(latest)
             )
+            normalized = _normalize_event(envelope, dedupe_key, out_of_order=out_of_order)
             serialized = normalized.model_dump_json()
 
             def save(key: str, value: str) -> None:
@@ -384,9 +389,7 @@ class RedisStudioEventStore:
 
     async def get_pull_cursor(self, service_id: str) -> str | None:
         value = await cast(Awaitable[str | bytes | None], self.redis.get(self.pull_cursor_key(service_id)))
-        if value is None:
-            return None
-        return value.decode() if isinstance(value, bytes) else str(value)
+        return _decode_optional(value)
 
     async def set_pull_cursor(self, service_id: str, cursor: str) -> None:
         await self.redis.set(self.pull_cursor_key(service_id), cursor)
@@ -481,21 +484,8 @@ class StudioEventIngestService:
                 if self.search_indexer is not None:
                     await self.search_indexer.upsert_task_document(
                         service,
-                        StudioControlPlaneEvent(
-                            service_id=envelope.service_id,
-                            ingest_method=envelope.ingest_method,
-                            ingested_at=_utcnow().isoformat(),
-                            dedupe_key=_event_dedupe_key(envelope.service_id, envelope.event),
-                            out_of_order=False,
-                            task_id=envelope.event.task_id,
-                            event_type=envelope.event.event_type,
-                            source_kind=envelope.event.source_kind,
-                            component=envelope.event.component,
-                            timestamp=envelope.event.timestamp,
-                            event_id=envelope.event.event_id,
-                            correlation_id=envelope.event.correlation_id,
-                            parent_task_id=envelope.event.parent_task_id,
-                            payload=envelope.event.payload,
+                        _normalize_event(
+                            envelope, _event_dedupe_key(envelope.service_id, envelope.event), out_of_order=False
                         ),
                     )
                 response.inserted += 1
@@ -639,11 +629,7 @@ class StudioEventIngestService:
                 await redis.set(progress_key, pending.model_dump_json(), ex=86400)
 
     def _validate_service_base_url(self, service: ServiceRecord) -> None:
-        policy = self.outbound_policy or StudioOutboundUrlPolicy()
-        try:
-            policy.validate_url(service.base_url, label=f"Service '{service.service_id}' base_url")
-        except OutboundUrlPolicyError as exc:
-            raise RuntimeError(str(exc)) from exc
+        _validate_service_url(service, self.outbound_policy or StudioOutboundUrlPolicy())
 
 
 @dataclass(slots=True)
@@ -651,10 +637,7 @@ class StudioPullSyncWorker:
     ingest_service: StudioEventIngestService
     interval_seconds: float = 5.0
     coordinator: Any | None = None
-    _stopped: asyncio.Event = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self._stopped = asyncio.Event()
+    _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def stop(self) -> None:
         self._stopped.set()

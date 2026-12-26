@@ -14,16 +14,17 @@ from pydantic import BaseModel, Field, ValidationError
 
 from relayna.api import HEALTH_WORKERS_ROUTE_ID, CapabilityDocument, WorkerHeartbeatListResponse, WorkerHeartbeatSummary
 
-from .events import RedisStudioEventStore, StudioServiceActivitySnapshot
+from .events import RedisStudioEventStore, StudioServiceActivitySnapshot, _parse_timestamp
 from .registry import (
     CapabilityRefreshError,
-    OutboundUrlPolicyError,
     ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     ServiceStatus,
     StudioOutboundUrlPolicy,
+    _validate_service_url,
 )
+from .registry import OutboundUrlPolicyError as OutboundUrlPolicyError
 
 if TYPE_CHECKING:
     from .search import StudioSearchIndexer
@@ -34,20 +35,9 @@ def _utcnow() -> datetime:
 
 
 def _parse_datetime(value: datetime | str | None) -> datetime | None:
-    if value is None:
-        return None
     if isinstance(value, datetime):
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    normalized = value.strip()
-    if not normalized:
-        return None
-    if normalized.endswith("Z"):
-        normalized = f"{normalized[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return _parse_timestamp(value)
 
 
 def _latest_datetime(*values: datetime | None) -> datetime | None:
@@ -154,6 +144,10 @@ class RedisStudioHealthStore:
 
     async def get_health(self, service_id: str) -> StudioServiceHealthDocument | None:
         payload = await cast(Awaitable[str | bytes | None], self._redis.get(self._key(service_id)))
+        return self._decode_health(payload)
+
+    @staticmethod
+    def _decode_health(payload: str | bytes | None) -> StudioServiceHealthDocument | None:
         if payload is None:
             return None
         try:
@@ -169,16 +163,7 @@ class RedisStudioHealthStore:
         if not service_ids:
             return []
         payloads = await self._redis.mget([self._key(service_id) for service_id in service_ids])
-        documents: list[StudioServiceHealthDocument | None] = []
-        for payload in payloads:
-            if payload is None:
-                documents.append(None)
-                continue
-            try:
-                documents.append(StudioServiceHealthDocument.model_validate_json(payload))
-            except ValidationError:
-                documents.append(None)
-        return documents
+        return [self._decode_health(payload) for payload in payloads]
 
 
 @dataclass(slots=True)
@@ -262,9 +247,8 @@ class StudioHealthRefreshService:
         current = (
             previous.model_copy(deep=True)
             if previous is not None
-            else self._empty_document(service.service_id, service.status)
+            else StudioServiceHealthDocument(service_id=service.service_id, registry_status=service.status)
         )
-        current.registry_status = service.status
         current.last_checked_at = now
 
         capability_document = self._capability_document(service)
@@ -359,14 +343,7 @@ class StudioHealthRefreshService:
         return WorkerHeartbeatListResponse.model_validate(response.json())
 
     def _validate_service_base_url(self, service: ServiceRecord) -> None:
-        policy = self.outbound_policy or StudioOutboundUrlPolicy()
-        try:
-            policy.validate_url(service.base_url, label=f"Service '{service.service_id}' base_url")
-        except OutboundUrlPolicyError as exc:
-            raise RuntimeError(str(exc)) from exc
-
-    def _empty_document(self, service_id: str, registry_status: ServiceStatus) -> StudioServiceHealthDocument:
-        return StudioServiceHealthDocument(service_id=service_id, registry_status=registry_status)
+        _validate_service_url(service, self.outbound_policy or StudioOutboundUrlPolicy())
 
     def _materialize_document(
         self,
@@ -379,7 +356,7 @@ class StudioHealthRefreshService:
         current = (
             stored.model_copy(deep=True)
             if stored is not None
-            else self._empty_document(service.service_id, service.status)
+            else StudioServiceHealthDocument(service_id=service.service_id, registry_status=service.status)
         )
         current.service_id = service.service_id
         current.registry_status = service.status
@@ -405,13 +382,6 @@ class StudioHealthRefreshService:
     ) -> CapabilityHealthSummary:
         last_successful_at = status.last_successful_at or service.last_seen_at
         error_detail = status.error_detail
-        if last_successful_at is None and not service.capabilities:
-            return CapabilityHealthSummary(
-                state=CapabilityHealthState.ERROR if error_detail else CapabilityHealthState.MISSING,
-                checked_at=status.checked_at,
-                last_successful_at=None,
-                error_detail=error_detail,
-            )
         if last_successful_at is None:
             return CapabilityHealthSummary(
                 state=CapabilityHealthState.ERROR if error_detail else CapabilityHealthState.MISSING,
@@ -423,8 +393,6 @@ class StudioHealthRefreshService:
         if age > timedelta(seconds=self.capability_stale_after_seconds):
             state = CapabilityHealthState.STALE
         else:
-            state = CapabilityHealthState.FRESH
-        if error_detail and state != CapabilityHealthState.STALE:
             state = CapabilityHealthState.FRESH
         return CapabilityHealthSummary(
             state=state,
@@ -442,18 +410,13 @@ class StudioHealthRefreshService:
         latest_observation = _parse_datetime(snapshot.latest_observation_event_at)
         latest_ingested = _parse_datetime(snapshot.latest_ingested_at)
         latest_event = _latest_datetime(latest_status, latest_observation)
-        if latest_event is None:
-            return ObservationFreshnessSummary(
-                state=ObservationFreshnessState.MISSING,
-                latest_status_event_at=latest_status,
-                latest_observation_event_at=latest_observation,
-                latest_ingested_at=latest_ingested,
+        state = ObservationFreshnessState.MISSING
+        if latest_event is not None:
+            state = (
+                ObservationFreshnessState.STALE
+                if now - latest_event > timedelta(seconds=self.observation_stale_after_seconds)
+                else ObservationFreshnessState.FRESH
             )
-        state = (
-            ObservationFreshnessState.STALE
-            if now - latest_event > timedelta(seconds=self.observation_stale_after_seconds)
-            else ObservationFreshnessState.FRESH
-        )
         return ObservationFreshnessSummary(
             state=state,
             latest_status_event_at=latest_status,
@@ -468,17 +431,9 @@ class StudioHealthRefreshService:
         now: datetime,
     ) -> WorkerHealthSummary:
         capability_document = self._capability_document(service)
-        if capability_document is None:
-            return WorkerHealthSummary(
-                state=WorkerHealthState.UNKNOWN,
-                reported_at=status.reported_at,
-                latest_heartbeat_at=status.latest_heartbeat_at,
-                workers=status.workers,
-                detail=status.detail,
-            )
-        if not self._supports_worker_route(capability_document):
+        if capability_document is not None and not self._supports_worker_route(capability_document):
             return WorkerHealthSummary(state=WorkerHealthState.UNSUPPORTED)
-        if not status.workers:
+        if capability_document is None or not status.workers:
             return WorkerHealthSummary(
                 state=WorkerHealthState.UNKNOWN,
                 reported_at=status.reported_at,
@@ -550,10 +505,7 @@ class StudioHealthRefreshWorker:
     health_service: StudioHealthRefreshService
     interval_seconds: float = 60.0
     coordinator: Any | None = None
-    _stopped: asyncio.Event = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self._stopped = asyncio.Event()
+    _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def stop(self) -> None:
         self._stopped.set()
