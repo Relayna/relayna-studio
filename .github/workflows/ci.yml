@@ -126,6 +126,20 @@ jobs:
       - name: Sync Studio frontend dependencies
         run: make -C apps/studio sync
 
+      # The npm wrapper otherwise calls the unauthenticated GitHub API on every fresh runner.
+      - name: Install the verified EditorConfig checker for Linux
+        env:
+          CHECKER_VERSION: 4.1.0
+          CHECKER_SHA256: 2f83e123eaa339172d06548ed726a969d774965b4ddc76cad314959080c2337e
+        run: |
+          archive="$RUNNER_TEMP/editorconfig-checker.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            --output "$archive" \
+            "https://github.com/editorconfig-checker/editorconfig-checker/releases/download/v${CHECKER_VERSION}/editorconfig-checker-linux-amd64.tar.gz"
+          echo "$CHECKER_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" editorconfig-checker
+          ln -sf "$RUNNER_TEMP/editorconfig-checker" apps/studio/node_modules/.bin/editorconfig-checker
+
       - name: Run Studio frontend format check
         run: make -C apps/studio format-check
 
