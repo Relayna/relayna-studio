@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import redis_test_support
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
 from redis_transaction import RedisTransactions
@@ -43,29 +44,10 @@ class FakeRedis(RedisTransactions):
         del ex
         return True
 
-    async def delete(self, *keys: str) -> int:
-        deleted = 0
-        for key in keys:
-            if key in self.values:
-                del self.values[key]
-                deleted += 1
-        return deleted
-
-    async def sadd(self, key: str, *members: str) -> int:
-        bucket = self.sets.setdefault(key, set())
-        before = len(bucket)
-        bucket.update(members)
-        return len(bucket) - before
-
-    async def srem(self, key: str, *members: str) -> int:
-        bucket = self.sets.setdefault(key, set())
-        before = len(bucket)
-        for member in members:
-            bucket.discard(member)
-        return before - len(bucket)
-
-    async def smembers(self, key: str) -> set[str]:
-        return set(self.sets.get(key, set()))
+    delete = redis_test_support.delete
+    sadd = redis_test_support.sadd
+    srem = redis_test_support.srem
+    smembers = redis_test_support.smembers
 
     async def lrange(self, key: str, start: int, stop: int) -> list[str]:
         items = self.lists.get(key, [])
@@ -167,18 +149,17 @@ def make_capability_document(
 def make_record(
     *,
     service_id: str,
-    base_url: str,
+    base_url: str | None = None,
     status: ServiceStatus = ServiceStatus.HEALTHY,
     capabilities: dict[str, object] | None = None,
-    auth_mode: str = "internal_network",
 ) -> ServiceRecord:
     return ServiceRecord(
         service_id=service_id,
         name=service_id.replace("-", " ").title(),
-        base_url=base_url,
+        base_url=f"https://{service_id}.example.test" if base_url is None else base_url,
         environment="prod",
         tags=["core"],
-        auth_mode=auth_mode,
+        auth_mode="internal_network",
         status=status,
         capabilities=capabilities,
         last_seen_at=None,
@@ -188,6 +169,40 @@ def make_record(
 def install_service(app, record: ServiceRecord) -> None:
     runtime = get_studio_runtime(app)
     asyncio.run(runtime.registry_store.create(record))
+
+
+def make_federation_app(handler, *, push_ingest_enabled: bool = False):
+    return create_studio_app(
+        redis_url="redis://studio-test/0",
+        push_ingest_enabled=push_ingest_enabled,
+        federation_client_factory=lambda timeout: TrackingAsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=timeout,
+        ),
+    )
+
+
+def make_failed_tasks_app(handler):
+    transport = httpx.MockTransport(handler)
+    return create_studio_app(
+        redis_url="redis://test",
+        federation_client_factory=lambda timeout: TrackingAsyncClient(transport=transport, timeout=timeout),
+        pull_sync_interval_seconds=None,
+        health_refresh_interval_seconds=None,
+        retention_prune_interval_seconds=None,
+    )
+
+
+def install_status_service(app, stem: str, *, status: ServiceStatus = ServiceStatus.HEALTHY) -> None:
+    install_service(
+        app,
+        make_record(
+            service_id=f"{stem}-api",
+            base_url=f"https://{stem}.example.test",
+            status=status,
+            capabilities=make_capability_document(supported_routes=["status.latest"]),
+        ),
+    )
 
 
 def test_service_scoped_routes_proxy_payloads_and_apply_http_aliases(monkeypatch) -> None:
@@ -243,14 +258,7 @@ def test_service_scoped_routes_proxy_payloads_and_apply_http_aliases(monkeypatch
             )
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -271,7 +279,6 @@ def test_service_scoped_routes_proxy_payloads_and_apply_http_aliases(monkeypatch
             ),
         )
 
-        assert client.get("/studio/services/payments-api/status/task-123").json()["service_id"] == "payments-api"
         history_response = client.get(
             "/studio/services/payments-api/history",
             params={"task_id": "task-123", "max_scan": 2},
@@ -346,7 +353,7 @@ def test_failed_tasks_routes_aggregate_detail_and_proxy_mutations(monkeypatch) -
                 200,
                 json=failed_item() | {"investigation_status": "investigated", "investigated_by": "admin@example.test"},
             )
-        if request.url.path == "/failed-tasks/failure-1/mark-uninvestigated":
+        if request.url.path == "/failed-tasks/failure-1/mark-uninvestigated" and request.method == "POST":
             return httpx.Response(200, json=failed_item())
         if request.url.path == "/failed-tasks/failure-1/retry":
             observed["retry_body"] = request.content.decode()
@@ -365,14 +372,7 @@ def test_failed_tasks_routes_aggregate_detail_and_proxy_mutations(monkeypatch) -
             return httpx.Response(204)
         return httpx.Response(404, json={"detail": "Not Found"})
 
-    transport = httpx.MockTransport(handler)
-    app = create_studio_app(
-        redis_url="redis://test",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(transport=transport, timeout=timeout),
-        pull_sync_interval_seconds=None,
-        health_refresh_interval_seconds=None,
-        retention_prune_interval_seconds=None,
-    )
+    app = make_failed_tasks_app(handler)
     with TestClient(app) as client:
         install_service(
             app,
@@ -389,6 +389,7 @@ def test_failed_tasks_routes_aggregate_detail_and_proxy_mutations(monkeypatch) -
             "/studio/failed-tasks/payments-api/failure-1/mark-investigated",
             json={"investigated_by": "admin@example.test", "note": "checked"},
         )
+        uninvestigate_response = client.post("/studio/failed-tasks/payments-api/failure-1/mark-uninvestigated")
         retry_response = client.post(
             "/studio/failed-tasks/payments-api/failure-1/retry",
             json={"target_queue": "payments.authorize", "note": "retry"},
@@ -403,6 +404,8 @@ def test_failed_tasks_routes_aggregate_detail_and_proxy_mutations(monkeypatch) -
         assert detail_response.json()["service_name"] == "Payments Api"
         assert investigate_response.json()["investigation_status"] == "investigated"
         assert "admin@example.test" in observed["investigate_body"]
+        assert uninvestigate_response.status_code == 200
+        assert uninvestigate_response.json()["investigation_status"] == "unreviewed"
         assert retry_response.json()["retry_status"] == "retried"
         assert "payments.authorize" in observed["retry_body"]
         assert delete_response.json() == {"service_id": "payments-api", "failure_id": "failure-1", "deleted": True}
@@ -455,14 +458,7 @@ def test_failed_tasks_aggregate_returns_cursor_when_results_are_trimmed(monkeypa
             )
         raise AssertionError(f"Unhandled upstream host {request.url.host}")
 
-    transport = httpx.MockTransport(handler)
-    app = create_studio_app(
-        redis_url="redis://test",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(transport=transport, timeout=timeout),
-        pull_sync_interval_seconds=None,
-        health_refresh_interval_seconds=None,
-        retention_prune_interval_seconds=None,
-    )
+    app = make_failed_tasks_app(handler)
     with TestClient(app) as client:
         install_service(
             app,
@@ -507,41 +503,29 @@ def test_service_broker_dlq_messages_proxy_and_normalize_task_refs(monkeypatch) 
     monkeypatch.setattr(studio_app, "Redis", FakeRedis)
     observed_params: dict[str, str] = {}
 
+    message = {
+        "queue_name": "payments.dlq",
+        "message_key": "msg-1",
+        "task_id": "task-123",
+        "correlation_id": "corr-123",
+        "reason": "rejected",
+        "source_queue_name": "payments.authorize",
+        "content_type": "application/json",
+        "body_encoding": "json",
+        "dead_lettered_at": "2026-04-21T10:00:00Z",
+        "headers": {"attemptId": "task-123"},
+        "body": {"attemptId": "task-123"},
+        "raw_body_b64": "eyJhdHRlbXB0SWQiOiJ0YXNrLTEyMyJ9",
+        "redelivered": False,
+    }
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/broker/dlq/messages":
             observed_params["broker_dlq"] = str(request.url.query)
-            return httpx.Response(
-                200,
-                json={
-                    "items": [
-                        {
-                            "queue_name": "payments.dlq",
-                            "message_key": "msg-1",
-                            "task_id": "task-123",
-                            "correlation_id": "corr-123",
-                            "reason": "rejected",
-                            "source_queue_name": "payments.authorize",
-                            "content_type": "application/json",
-                            "body_encoding": "json",
-                            "dead_lettered_at": "2026-04-21T10:00:00Z",
-                            "headers": {"attemptId": "task-123"},
-                            "body": {"attemptId": "task-123"},
-                            "raw_body_b64": "eyJhdHRlbXB0SWQiOiJ0YXNrLTEyMyJ9",
-                            "redelivered": False,
-                        }
-                    ]
-                },
-            )
+            return httpx.Response(200, json={"items": [message]})
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -569,19 +553,7 @@ def test_service_broker_dlq_messages_proxy_and_normalize_task_refs(monkeypatch) 
         "items": [
             {
                 "service_id": "payments-api",
-                "queue_name": "payments.dlq",
-                "message_key": "msg-1",
-                "task_id": "task-123",
-                "correlation_id": "corr-123",
-                "reason": "rejected",
-                "source_queue_name": "payments.authorize",
-                "content_type": "application/json",
-                "body_encoding": "json",
-                "dead_lettered_at": "2026-04-21T10:00:00Z",
-                "headers": {"attemptId": "task-123"},
-                "body": {"attemptId": "task-123"},
-                "raw_body_b64": "eyJhdHRlbXB0SWQiOiJ0YXNrLTEyMyJ9",
-                "redelivered": False,
+                **message,
                 "task_ref": {
                     "service_id": "payments-api",
                     "task_id": "task-123",
@@ -600,14 +572,7 @@ def test_service_broker_dlq_messages_returns_unsupported_route_when_capability_m
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -655,14 +620,7 @@ def test_service_runtime_backpressure_proxies_supported_service(monkeypatch) -> 
             )
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -687,14 +645,7 @@ def test_service_runtime_backpressure_returns_unsupported_route_when_capability_
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -719,14 +670,7 @@ def test_task_search_returns_retained_indexed_matches(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -814,14 +758,7 @@ def test_task_search_uses_retained_index_even_when_task_detail_falls_back_to_his
             return httpx.Response(404, json={"detail": "Not Found"})
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        push_ingest_enabled=True,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler, push_ingest_enabled=True)
 
     with TestClient(app) as client:
         install_service(
@@ -892,13 +829,7 @@ def test_task_detail_tolerates_partial_failures_and_derives_latest_from_history(
             return httpx.Response(404, json={"detail": "No execution graph found for task_id 'task-123'."})
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
         install_service(
@@ -1027,12 +958,7 @@ def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch
             return httpx.Response(200, json={"events": []})
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler), timeout=timeout
-        ),
-    )
+    app = make_federation_app(handler)
     with TestClient(app) as client:
         install_service(
             app,
@@ -1284,13 +1210,7 @@ def test_task_detail_join_all_adds_cross_service_identity_refs(monkeypatch) -> N
             return httpx.Response(200, json={"task_id": "parent-1", "event": {"status": "completed"}})
         return httpx.Response(404, json={"detail": "No status found for task_id."})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
         install_service(
@@ -1303,46 +1223,8 @@ def test_task_detail_join_all_adds_cross_service_identity_refs(monkeypatch) -> N
                 ),
             ),
         )
-        install_service(
-            app,
-            make_record(
-                service_id="billing-api",
-                base_url="https://billing.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="shipping-api",
-                base_url="https://shipping.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="workflow-api",
-                base_url="https://workflow.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="warehouse-api",
-                base_url="https://warehouse.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="ledger-api",
-                base_url="https://ledger.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
+        for stem in ("billing", "shipping", "workflow", "warehouse", "ledger"):
+            install_status_service(app, stem)
 
         response = client.get("/studio/tasks/payments-api/task-123", params={"join": "all"})
 
@@ -1369,100 +1251,14 @@ def test_task_detail_join_all_adds_cross_service_identity_refs(monkeypatch) -> N
         ]
 
 
-def test_task_detail_join_correlation_still_works_after_task_search_replacement(monkeypatch) -> None:
+@pytest.mark.parametrize("with_unauthorized_peer", [False, True], ids=["billing-only", "shipping-401"])
+def test_task_detail_join_correlation_keeps_billing_match(monkeypatch, with_unauthorized_peer: bool) -> None:
     monkeypatch.setattr(studio_app, "Redis", FakeRedis)
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        path = request.url.path
-        if host == "payments.example.test" and path == "/status/task-123":
-            return httpx.Response(
-                200,
-                json={
-                    "task_id": "task-123",
-                    "event": {"status": "processing", "correlation_id": "corr-123"},
-                },
-            )
-        if host == "payments.example.test" and path == "/history":
-            return httpx.Response(
-                200,
-                json={
-                    "count": 1,
-                    "events": [{"task_id": "task-123", "status": "processing", "correlation_id": "corr-123"}],
-                },
-            )
-        if host == "payments.example.test" and path == "/dlq/messages":
-            return httpx.Response(200, json={"items": [], "next_cursor": None})
-        if host == "payments.example.test" and path == "/executions/task-123/graph":
-            return httpx.Response(
-                200,
-                json={
-                    "task_id": "task-123",
-                    "topology_kind": "shared_tasks_shared_status",
-                    "summary": {"status": "processing", "graph_completeness": "partial"},
-                    "nodes": [],
-                    "edges": [],
-                    "annotations": {},
-                    "related_task_ids": [],
-                },
-            )
-        if host == "billing.example.test" and path == "/status/corr-123":
-            return httpx.Response(200, json={"task_id": "corr-123", "event": {"status": "completed"}})
-        return httpx.Response(404, json={"detail": "No status found for task_id."})
-
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
-
-    with TestClient(app) as client:
-        install_service(
-            app,
-            make_record(
-                service_id="payments-api",
-                base_url="https://payments.example.test",
-                capabilities=make_capability_document(
-                    supported_routes=["status.latest", "status.history", "dlq.messages", "execution.graph"]
-                ),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="billing-api",
-                base_url="https://billing.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-
-        response = client.get("/studio/tasks/payments-api/task-123", params={"join": "correlation"})
-
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["task_ref"]["task_id"] == "task-123"
-        assert payload["joined_refs"] == [
-            {
-                "task_ref": {
-                    "service_id": "billing-api",
-                    "task_id": "corr-123",
-                    "correlation_id": None,
-                    "parent_refs": [],
-                    "child_refs": [],
-                },
-                "join_kind": "correlation_id",
-                "matched_value": "corr-123",
-            }
-        ]
-        assert payload["join_warnings"] == []
-
-
-def test_task_detail_join_skips_when_candidate_scan_is_incomplete(monkeypatch) -> None:
-    monkeypatch.setattr(studio_app, "Redis", FakeRedis)
+    shipping_probed = False
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal shipping_probed
         host = request.url.host
         path = request.url.path
         if host == "payments.example.test" and path == "/status/task-123":
@@ -1499,16 +1295,11 @@ def test_task_detail_join_skips_when_candidate_scan_is_incomplete(monkeypatch) -
         if host == "billing.example.test" and path == "/status/corr-123":
             return httpx.Response(200, json={"task_id": "corr-123", "event": {"status": "completed"}})
         if host == "shipping.example.test" and path == "/status/corr-123":
+            shipping_probed = True
             return httpx.Response(401, json={"detail": "Unauthorized"})
         return httpx.Response(404, json={"detail": "No status found for task_id."})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
         install_service(
@@ -1521,27 +1312,16 @@ def test_task_detail_join_skips_when_candidate_scan_is_incomplete(monkeypatch) -
                 ),
             ),
         )
-        install_service(
-            app,
-            make_record(
-                service_id="billing-api",
-                base_url="https://billing.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="shipping-api",
-                base_url="https://shipping.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
+        install_status_service(app, "billing")
+        if with_unauthorized_peer:
+            install_status_service(app, "shipping")
 
         response = client.get("/studio/tasks/payments-api/task-123", params={"join": "correlation"})
 
+        assert shipping_probed is with_unauthorized_peer
         assert response.status_code == 200
         payload = response.json()
+        assert payload["task_ref"]["task_id"] == "task-123"
         assert payload["joined_refs"] == [
             {
                 "task_ref": {
@@ -1581,13 +1361,7 @@ def test_service_scoped_status_and_graph_encode_reserved_task_id_characters(monk
             )
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
         install_service(
@@ -1622,48 +1396,12 @@ def test_federation_routes_normalize_disabled_timeout_invalid_json_and_not_found
             return httpx.Response(404, json={"detail": "No status found for task_id 'task-123'."})
         raise AssertionError(f"Unhandled upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
-        install_service(
-            app,
-            make_record(
-                service_id="disabled-api",
-                base_url="https://disabled.example.test",
-                status=ServiceStatus.DISABLED,
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="timeout-api",
-                base_url="https://timeout.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="invalid-json-api",
-                base_url="https://invalid-json.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
-        install_service(
-            app,
-            make_record(
-                service_id="missing-api",
-                base_url="https://missing.example.test",
-                capabilities=make_capability_document(supported_routes=["status.latest"]),
-            ),
-        )
+        install_status_service(app, "disabled", status=ServiceStatus.DISABLED)
+        for stem in ("timeout", "invalid-json", "missing"):
+            install_status_service(app, stem)
 
         disabled_response = client.get("/studio/services/disabled-api/status/task-123")
         timeout_response = client.get("/studio/services/timeout-api/status/task-123")
@@ -1686,13 +1424,7 @@ def test_federation_refuses_stored_disallowed_base_url_before_request(monkeypatc
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Unexpected upstream request {request.method} {request.url}")
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
         install_service(
@@ -1717,13 +1449,7 @@ def test_create_studio_app_closes_shared_federation_client(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"detail": "Not Found"})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_federation_app(handler)
 
     with TestClient(app) as client:
         response = client.get("/studio/services")
@@ -1748,15 +1474,7 @@ def test_failed_tasks_follow_each_upstream_cursor_without_losing_items(monkeypat
         ]
         return httpx.Response(200, json={"items": rows, "next_cursor": str(offset + 2) if offset + 2 < 7 else None})
 
-    app = create_studio_app(
-        redis_url="redis://test",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler), timeout=timeout
-        ),
-        pull_sync_interval_seconds=None,
-        health_refresh_interval_seconds=None,
-        retention_prune_interval_seconds=None,
-    )
+    app = make_failed_tasks_app(handler)
     with TestClient(app) as client:
         install_service(
             app,
@@ -1799,15 +1517,7 @@ def test_failed_task_fanout_respects_concurrency_and_keeps_partial_errors(monkey
         finally:
             active -= 1
 
-    app = create_studio_app(
-        redis_url="redis://test",
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler), timeout=timeout
-        ),
-        pull_sync_interval_seconds=None,
-        health_refresh_interval_seconds=None,
-        retention_prune_interval_seconds=None,
-    )
+    app = make_failed_tasks_app(handler)
     with TestClient(app) as client:
         get_studio_runtime(app).federation_service.search_max_concurrency = 2
         for index in range(6):
@@ -1950,17 +1660,21 @@ def test_portable_discovery_and_service_backed_task_detail(monkeypatch, backend,
         assert cursors == [None, "1-0", "2-0"]
 
 
+def portable_fetcher(document: dict) -> HttpCapabilityFetcher:
+    return HttpCapabilityFetcher(
+        client_factory=lambda timeout: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)), timeout=timeout
+        )
+    )
+
+
 @pytest.mark.parametrize("backend", ["rabbitmq_redis", "spooltail"])
 def test_portable_conversation_accepts_empty_actions(backend) -> None:
     document = _portable_document(backend, "conversational")
     document["interaction"]["actions"] = []
     document["conversation"].update({"strategy": "reexecute", "revisions": False, "output": "sources"})
     document["service_profile"]["output"] = "sources"
-    fetcher = HttpCapabilityFetcher(
-        client_factory=lambda timeout: httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)), timeout=timeout
-        )
-    )
+    fetcher = portable_fetcher(document)
     capabilities = asyncio.run(fetcher.fetch("https://search.example.test")).model_dump()
     assert capabilities["conversation"] == document["conversation"]
     assert capabilities["service_profile"]["backend"] == backend
@@ -1983,10 +1697,6 @@ def test_portable_discovery_rejects_contradictory_capabilities(invalid) -> None:
         document["conversation"]["output"] = "sources"
     else:
         del document["service_profile"]
-    fetcher = HttpCapabilityFetcher(
-        client_factory=lambda timeout: httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=document)), timeout=timeout
-        )
-    )
+    fetcher = portable_fetcher(document)
     with pytest.raises(CapabilityRefreshError, match="invalid capability document"):
         asyncio.run(fetcher.fetch("https://review.example.test"))

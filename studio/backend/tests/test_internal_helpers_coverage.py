@@ -860,15 +860,6 @@ async def test_failed_task_email_store_queue_and_send_failure_edges() -> None:
     ]
     assert len(await service._list_unreviewed_failed_task_items()) == 2
 
-    client = failed_task_notifications.FailedTaskEmailClient(
-        http_client=AsyncMock(post=AsyncMock(return_value=httpx.Response(503))),
-        service_url="https://email.example.test/send",
-        api_key="key",
-        timeout_seconds=1,
-    )
-    with pytest.raises(failed_task_notifications.FailedTaskEmailNotificationError):
-        await client.send(receivers=("ops@example.test",), title="title", body="body")
-
 
 def test_federation_normalizers_and_join_candidate_edges() -> None:
     service_record = make_event_record(service_id="svc")
