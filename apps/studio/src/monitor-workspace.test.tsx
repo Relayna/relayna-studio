@@ -215,10 +215,87 @@ it("skips log clocks while typing and updates inspected rows on refresh", async 
   vi.mocked(api.fetchServiceLogs).mockResolvedValueOnce(logs("Failure\nNew trace"));
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   const refreshed = await screen.findByRole("button", { name: "Failure", expanded: false });
+  expect(screen.queryByLabelText("Selected log details")).toBeNull();
   fireEvent.click(refreshed);
   expect(screen.getByLabelText("Selected log details")).toHaveTextContent("New trace");
   fireEvent.click(refreshed);
   expect(screen.queryByLabelText("Selected log details")).not.toBeInTheDocument();
+});
+
+it.each([401, 403])("clears a denied same-window refresh including its timestamp and inspector (%i)", async status => {
+  vi.mocked(api.fetchServiceLogs)
+    .mockResolvedValueOnce(logs("Failure\nFirst trace"))
+    .mockRejectedValueOnce(Object.assign(new Error("Access denied"), { status }));
+  mount("/?layout=logs&monitor_window=custom&monitor_from=2026-10-02T07:31:00Z");
+  fireEvent.click(await screen.findByRole("button", { name: "Failure" }));
+  expect(screen.getByText(/^Fetched /)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText(/Access denied/);
+  expect(screen.getByText(/Not fetched/)).toBeVisible();
+  expect(screen.queryByText("Failure")).toBeNull();
+  expect(screen.queryByLabelText("Selected log details")).toBeNull();
+});
+
+it("updates the open inspector from matching evidence and closes it when the row disappears", async () => {
+  const row = logs().items[0];
+  vi.mocked(api.fetchServiceLogs)
+    .mockResolvedValueOnce({ count: 1, items: [{ ...row, fields: { attempt: 1 } }] })
+    .mockResolvedValueOnce({ count: 1, items: [{ ...row, level: "WARN", fields: { attempt: 2 } }] })
+    .mockResolvedValueOnce({ count: 0, items: [] });
+  mount("/?layout=logs");
+  fireEvent.click(await screen.findByRole("button", { name: row.message }));
+  const inspector = screen.getByLabelText("Selected log details");
+  expect(inspector).toHaveTextContent('"attempt": 1');
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(inspector).toHaveTextContent('"attempt": 2'));
+  expect(inspector).toHaveTextContent("WARN details");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText(/No logs matched/);
+  expect(screen.queryByLabelText("Selected log details")).toBeNull();
+});
+
+it("keeps rolling evidence through a refresh and an outage but isolates explicit window changes", async () => {
+  const read = vi.mocked(api.fetchServiceLogs);
+  mount("/?layout=logs");
+  await screen.findByText("Service log");
+  vi.useFakeTimers();
+  let finish!: (value: ReturnType<typeof logs>) => void;
+  read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error("Loki offline"));
+  fireEvent.click(screen.getByRole("button", { name: "Auto-refresh" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(read.mock.calls[1][1]?.to).not.toBe(read.mock.calls[0][1]?.to);
+  expect(screen.getByText("Service log")).toBeVisible();
+  expect(screen.getByText(/^Fetched .*Refreshing/)).toBeVisible();
+  await act(async () => finish(logs("Fresh evidence")));
+  expect(screen.getByRole("button", { name: /Jump to latest/ })).toBeVisible();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(screen.getByText(/Loki offline/)).toBeVisible();
+  expect(screen.getByText("Fresh evidence")).toBeVisible();
+  expect(screen.getByText(/^Fetched /)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Monitor time window"), { target: { value: "1h" } });
+  expect(screen.queryByText("Fresh evidence")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+});
+
+it("hides task timeline evidence and focus controls at service scope", async () => {
+  mount("/?layout=investigation&monitor_task=order-7842");
+  await screen.findByRole("button", { name: /task failed/ });
+  fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "service" } });
+  await screen.findByText("Service log");
+  expect(screen.queryByRole("button", { name: /task failed/ })).toBeNull();
+  expect(screen.getByText("Select a task to see events.")).toBeVisible();
+});
+
+it("only reports an empty timeline after a successful empty read", async () => {
+  vi.mocked(api.fetchTaskEvents).mockRejectedValueOnce(new Error("Timeline unavailable"))
+    .mockResolvedValue({ count: 0, items: [] });
+  mount("/?layout=investigation&monitor_task=order-7842");
+  await screen.findByText("Timeline unavailable");
+  expect(screen.queryByText(/No retained events/)).toBeNull();
+  await screen.findByText("Payment timed out");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText(/No retained events/)).toBeVisible();
 });
 
 it("clears rows and selection when a submitted log search is denied", async () => {
@@ -441,6 +518,69 @@ it("handles corrupt preferences and terminal/active/rolling window boundaries", 
   expect(validCustomWindow("", "2026-10-02T08:00:00Z")).toBe(true);
 });
 
+const withMetrics: Partial<ServiceRecord> = {
+  metrics_config: {
+    provider: "prometheus",
+    base_url: "https://prom.test",
+    namespace: "prod",
+    service_selector_labels: {},
+    namespace_label: "namespace",
+    pod_label: "pod",
+    container_label: "container",
+    step_seconds: 30,
+    task_window_padding_seconds: 120,
+  },
+};
+
+it("displays zoned run bounds as local times and applies edits with sub-minute precision", async () => {
+  const from = "2026-10-02T09:31:08.123+02:00";
+  const to = "2026-10-02T07:32:44.456Z";
+  mount("/?" + new URLSearchParams({ monitor_window: "custom", monitor_from: from, monitor_to: to }));
+  await screen.findByText("Service log");
+  const start = screen.getByLabelText<HTMLInputElement>("Monitor from");
+  const end = screen.getByLabelText<HTMLInputElement>("Monitor to");
+  expect(new Date(start.value).getTime()).toBe(Date.parse(from));
+  expect(new Date(end.value).getTime()).toBe(Date.parse(to));
+  expect(start.validity.valid && end.validity.valid).toBe(true);
+  expect(api.fetchServiceLogs).toHaveBeenCalledWith("orders", expect.objectContaining({
+    from: new Date(from).toISOString(), to,
+  }));
+  const edited = end.value.replace("44.456", "54.789");
+  fireEvent.change(end, { target: { value: edited } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply range" }));
+  await waitFor(() => expect(api.fetchServiceLogs).toHaveBeenLastCalledWith("orders", expect.objectContaining({
+    from: new Date(from).toISOString(), to: "2026-10-02T07:32:54.789Z",
+  })));
+});
+
+it("leaves invalid custom range errors behind when switching to a rolling window", async () => {
+  mount("/?monitor_window=custom");
+  fireEvent.click(screen.getByRole("button", { name: "Apply range" }));
+  expect(screen.getByText(/Enter a valid range/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Monitor time window"), { target: { value: "1h" } });
+  await screen.findByText("Service log");
+  expect(screen.queryByText(/Enter a valid range/)).toBeNull();
+});
+
+it.each(["from", "to"])("plots reported metric bounds for a custom window with only %s", async bound => {
+  const from = "2026-10-02T07:31:00Z";
+  const to = "2026-10-02T07:33:00Z";
+  vi.mocked(api.fetchTaskMetrics).mockResolvedValue({
+    service_id: "orders", from, to, step_seconds: 30, approximate: true, warnings: [],
+    series: [{ metric: "cpu_usage", unit: "cores", labels: {}, points: [{ timestamp: event.timestamp!, value: 1 }] }],
+  });
+  mount(`/?layout=investigation&monitor_task=order-7842&monitor_window=custom&monitor_${bound}=${bound === "from" ? from : to}`, withMetrics);
+  expect(await screen.findByRole("img", { name: "Pod CPU in cores" })).toBeVisible();
+  expect(screen.getByText(/No memory samples/)).toBeVisible();
+});
+
+it("does not claim zero samples before a valid metrics read", async () => {
+  mount("/?layout=investigation&monitor_task=order-7842&monitor_window=custom", withMetrics);
+  await screen.findByRole("button", { name: /task failed/ });
+  expect(api.fetchTaskMetrics).not.toHaveBeenCalled();
+  expect(screen.queryByText(/No CPU samples/)).toBeNull();
+});
+
 it("renders CPU and memory in the selected event window, expands log details and handles clipboard feedback", async () => {
   vi.mocked(api.fetchTaskMetrics).mockResolvedValue({
     service_id: "orders",
@@ -478,19 +618,7 @@ it("renders CPU and memory in the selected event window, expands log details and
     configurable: true,
     value: { writeText: clipboard },
   });
-  mount("/?layout=investigation&monitor_task=order-7842", {
-    metrics_config: {
-      provider: "prometheus",
-      base_url: "https://prom.test",
-      namespace: "prod",
-      service_selector_labels: {},
-      namespace_label: "namespace",
-      pod_label: "pod",
-      container_label: "container",
-      step_seconds: 30,
-      task_window_padding_seconds: 120,
-    },
-  });
+  mount("/?layout=investigation&monitor_task=order-7842", withMetrics);
   fireEvent.click(await screen.findByRole("button", { name: /task failed/ }));
   expect(
     await screen.findByRole("img", {

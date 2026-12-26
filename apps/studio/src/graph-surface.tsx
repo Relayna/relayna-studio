@@ -13,12 +13,8 @@ import type { ExecutionGraph } from "./types";
 import { frameStyle } from "./ui";
 
 const kindPalette: Record<string, { background: string; border: string; color: string }> = {
-  task: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
   aggregation_child: { background: "var(--rn-color-info-surface)", border: "var(--rn-color-info)", color: "var(--rn-color-info)" },
-  task_attempt: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
   workflow_message: { background: "var(--rn-color-info-surface)", border: "var(--rn-color-info)", color: "var(--rn-color-info)" },
-  stage_attempt: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
-  status_event: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
   retry: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
   dlq_record: { background: "var(--rn-color-error-surface)", border: "var(--rn-color-error)", color: "var(--rn-color-error)" },
 };
@@ -80,21 +76,17 @@ function buildFlowNodes(graph: ExecutionGraph): Node[] {
         border: "var(--rn-color-neutral)",
         color: "var(--rn-color-neutral)",
       };
-      const labelLines = [node.label || node.id, node.kind];
-      if (node.timestamp) {
-        labelLines.push(new Date(node.timestamp).toLocaleString());
-      }
       positionedNodes.push({
         id: node.id,
         position: { x: level * 310, y: row * 168 },
         data: {
           label: (
             <div className="studio-flow-node-label">
-              <strong>{labelLines[0]}</strong>
+              <strong>{node.label || node.id}</strong>
               <span style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1.1, opacity: 0.76 }}>
-                {labelLines[1]}
+                {node.kind}
               </span>
-              {labelLines[2] ? <span style={{ fontSize: 11, opacity: 0.72 }}>{labelLines[2]}</span> : null}
+              {node.timestamp ? <span style={{ fontSize: 11, opacity: 0.72 }}>{new Date(node.timestamp).toLocaleString()}</span> : null}
             </div>
           ),
         },

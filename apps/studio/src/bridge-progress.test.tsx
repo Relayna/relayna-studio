@@ -36,6 +36,43 @@ it("orders and deduplicates retained and live deltas and publishes only final te
   expect(screen.getByText("Final result")).toBeVisible();
 });
 
+it("uses fresh terminal evidence for a retry without replaying the previous stream", () => {
+  const first = "2026-10-02T07:32:00Z";
+  const next = "2026-10-02T07:33:00Z";
+  const failed = { ...failure("timeout"), timestamp: first };
+  const completed = { ...done, timestamp: next };
+  const retained = [
+    { ...chunk(1, "old"), timestamp: "2026-10-02T07:31:55Z" }, failed,
+    { ...chunk(1, "new"), timestamp: "2026-10-02T07:32:59Z" },
+  ];
+  const { rerender } = render(activity(retained, completed));
+  expect(screen.getByText("Final")).toBeVisible();
+  expect(screen.queryByText(/timeout|Incomplete replay/)).toBeNull();
+  rerender(activity([...retained, completed], failed));
+  expect(screen.getByText("Final")).toBeVisible();
+  rerender(activity([failed], completed));
+  expect(screen.getByText("Final")).toBeVisible();
+  for (const timestamp of [undefined, first, "2026-10-02T07:31:00Z"]) {
+    rerender(activity([failed], { ...done, timestamp }));
+    expect(screen.getByText("timeout")).toBeVisible();
+    expect(screen.queryByText("Final")).toBeNull();
+  }
+});
+
+it("never offers a draft after a terminal status, even without publishable final text", () => {
+  const events = [chunk(1, "private draft")];
+  const { rerender } = render(activity(events));
+  expect(screen.getByText("private draft")).toBeVisible();
+  for (const terminal of [
+    { status: "cancelled" }, { status: "failed" }, { status: "completed" },
+    ...[" ", "Bearer private", "x".repeat(131073)].map(text => ({ ...done, result: { text } })),
+  ]) {
+    rerender(activity(events, terminal));
+    expect(screen.getByText("Bridge activity")).toBeVisible();
+    expect(screen.queryByText(/Partial output|private|Final result/)).toBeNull();
+  }
+});
+
 it("withholds gaps, secrets, gated drafts and conflicting or excessive fragments", () => {
   const { rerender } = render(activity([chunk(2, "private")]));
   expect(screen.getByText(/Incomplete replay/)).toBeVisible();
