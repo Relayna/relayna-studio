@@ -78,7 +78,7 @@ def _normalize_optional_string(value: Any) -> str | None:
 def _parse_iso_timestamp(value: str) -> datetime:
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ValueError("timestamp must be an ISO timestamp") from exc
 
 
@@ -247,13 +247,15 @@ class PrometheusMetricsProvider:
         approximate: bool = False,
         warnings: list[str] | None = None,
     ) -> StudioMetricsResponse:
-        now = datetime.now(UTC)
-        start = _parse_iso_timestamp(query.from_time) if query.from_time else now - timedelta(hours=1)
-        end = _parse_iso_timestamp(query.to_time) if query.to_time else now
+        end = _parse_iso_timestamp(query.to_time) if query.to_time else datetime.now(UTC)
+        try:
+            start = _parse_iso_timestamp(query.from_time) if query.from_time else end - timedelta(hours=1)
+        except OverflowError as exc:
+            raise StudioMetricsConfigError("The requested metrics window is outside the supported range.") from exc
+        if start > end:
+            raise StudioMetricsConfigError("from must be earlier than or equal to to")
         # Bound each series to 1,200 points even for a large selected time window.
-        step_seconds = max(
-            query.step_seconds or config.step_seconds, math.ceil((end - start).total_seconds() / 1199), 1
-        )
+        step_seconds = max(query.step_seconds or config.step_seconds, math.ceil((end - start).total_seconds() / 1199))
         groups = list(dict.fromkeys(query.groups or list(_DEFAULT_GROUPS)))
         semaphore = asyncio.Semaphore(4)
 
@@ -313,49 +315,15 @@ class PrometheusMetricsProvider:
         service: ServiceRecord,
         config: PrometheusMetricsConfig,
     ) -> StudioServicePodListResponse:
-        if config.profile_id and self._profile_store is None:
-            raise StudioMetricsProviderError("Observability profile resolution is unavailable.")
-        if self._profile_store:
-            try:
-                config, headers = await self._profile_store.resolve(config, service.environment)
-            except (HTTPException, OutboundUrlPolicyError) as exc:
-                raise StudioMetricsProviderError("Prometheus connection profile is unavailable.") from exc
-        else:
-            headers = {"Accept": "application/json"}
-        promql = self._build_pod_list_query(config)
-        params = {"query": promql}
-        url = f"{config.base_url.rstrip('/')}{self._instant_query_path}"
-        try:
-            self._outbound_policy.validate_url(config.base_url, label="Prometheus metrics_config.base_url")
-            response = await self._http_client.get(url, params=params, headers=headers, follow_redirects=False)
-        except OutboundUrlPolicyError as exc:
-            raise StudioMetricsProviderError(str(exc)) from exc
-        except httpx.HTTPError as exc:
-            raise StudioMetricsProviderError(
-                f"Prometheus pod query failed for service '{service.service_id}'."
-            ) from exc
-
-        if response.status_code != 200:
-            if config.profile_id:
-                error_type = (
-                    StudioMetricsConfigError
-                    if _is_query_rejection(response.status_code)
-                    else StudioMetricsProviderError
-                )
-                raise error_type(f"Prometheus request returned HTTP {response.status_code}.")
-            raise self._unexpected_status_error(
-                response=response,
-                service=service,
-                operation="pod query",
-                endpoint=self._instant_query_path,
-                params=params,
-            )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise StudioMetricsProviderError(
-                f"Prometheus pod query for service '{service.service_id}' returned invalid JSON."
-            ) from exc
+        config, headers = await self._resolve_connection(service, config)
+        payload = await self._request(
+            service=service,
+            config=config,
+            headers=headers,
+            operation="pod query",
+            endpoint=self._instant_query_path,
+            params={"query": self._build_pod_list_query(config)},
+        )
         return self._normalize_pod_response(service=service, config=config, payload=payload)
 
     async def _query_group(
@@ -369,15 +337,7 @@ class PrometheusMetricsProvider:
         end: datetime,
         step_seconds: int,
     ) -> list[StudioMetricSeries]:
-        if config.profile_id and self._profile_store is None:
-            raise StudioMetricsProviderError("Observability profile resolution is unavailable.")
-        if self._profile_store:
-            try:
-                config, headers = await self._profile_store.resolve(config, service.environment)
-            except (HTTPException, OutboundUrlPolicyError) as exc:
-                raise StudioMetricsProviderError("Prometheus connection profile is unavailable.") from exc
-        else:
-            headers = {"Accept": "application/json"}
+        config, headers = await self._resolve_connection(service, config)
         promql = self._build_query(service=service, config=config, query=query, group=group)
         params = {
             "query": promql,
@@ -385,14 +345,48 @@ class PrometheusMetricsProvider:
             "end": str(end.timestamp()),
             "step": str(step_seconds),
         }
-        url = f"{config.base_url.rstrip('/')}{self._query_path}"
+        payload = await self._request(
+            service=service,
+            config=config,
+            headers=headers,
+            operation="query",
+            endpoint=self._query_path,
+            params=params,
+        )
+        return self._normalize_response(group=group, payload=payload)
+
+    async def _resolve_connection(
+        self, service: ServiceRecord, config: PrometheusMetricsConfig
+    ) -> tuple[PrometheusMetricsConfig, dict[str, str]]:
+        if config.profile_id and self._profile_store is None:
+            raise StudioMetricsProviderError("Observability profile resolution is unavailable.")
+        if self._profile_store:
+            try:
+                return await self._profile_store.resolve(config, service.environment)
+            except (HTTPException, OutboundUrlPolicyError) as exc:
+                raise StudioMetricsProviderError("Prometheus connection profile is unavailable.") from exc
+        return config, {"Accept": "application/json"}
+
+    async def _request(
+        self,
+        *,
+        service: ServiceRecord,
+        config: PrometheusMetricsConfig,
+        headers: Mapping[str, str],
+        operation: str,
+        endpoint: str,
+        params: Mapping[str, str],
+    ) -> Mapping[str, Any]:
+        url = f"{config.base_url.rstrip('/')}{endpoint}"
         try:
             self._outbound_policy.validate_url(config.base_url, label="Prometheus metrics_config.base_url")
             response = await self._http_client.get(url, params=params, headers=headers, follow_redirects=False)
         except OutboundUrlPolicyError as exc:
             raise StudioMetricsProviderError(str(exc)) from exc
         except httpx.HTTPError as exc:
-            raise StudioMetricsProviderError(f"Prometheus query failed for service '{service.service_id}'.") from exc
+            raise StudioMetricsProviderError(
+                f"Prometheus {operation} failed for service '{service.service_id}'."
+            ) from exc
 
         if response.status_code != 200:
             if config.profile_id:
@@ -405,17 +399,19 @@ class PrometheusMetricsProvider:
             raise self._unexpected_status_error(
                 response=response,
                 service=service,
-                operation="query",
-                endpoint=self._query_path,
+                operation=operation,
+                endpoint=endpoint,
                 params=params,
             )
         try:
             payload = response.json()
         except ValueError as exc:
             raise StudioMetricsProviderError(
-                f"Prometheus query for service '{service.service_id}' returned invalid JSON."
+                f"Prometheus {operation} for service '{service.service_id}' returned invalid JSON."
             ) from exc
-        return self._normalize_response(group=group, payload=payload)
+        if not isinstance(payload, Mapping):
+            raise StudioMetricsProviderError(f"Prometheus {operation} returned an invalid payload.")
+        return payload
 
     def _build_query(
         self,
@@ -509,7 +505,7 @@ class PrometheusMetricsProvider:
         if group == StudioMetricGroup.READINESS:
             return self._owned_pod_sum(
                 config,
-                f'kube_pod_container_status_ready{{{container_selector},condition="true"}}',
+                f"kube_pod_container_status_ready{{{container_selector}}}",
                 query=query,
             )
         if group == StudioMetricGroup.NETWORK_RECEIVE:
@@ -782,7 +778,7 @@ class PrometheusMetricsProvider:
             try:
                 timestamp = datetime.fromtimestamp(float(raw_timestamp), tz=UTC)
                 value = float(raw_value)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError, OSError) as exc:
                 raise StudioMetricsProviderError("Prometheus query returned an invalid sample value.") from exc
             points.append(StudioMetricPoint(timestamp=_iso(timestamp), value=value))
         return StudioMetricSeries(metric=group, unit=_metric_unit(group), labels=labels, points=points)
