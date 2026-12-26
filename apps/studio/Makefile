@@ -44,7 +44,7 @@ preview: ## Preview the production frontend bundle locally
 
 .PHONY: docker-build
 docker-build: ## Build the Studio frontend Docker image
-	docker build -f Dockerfile -t $(IMAGE_NAME) ../..
+	docker build --build-arg RAYON_NUM_THREADS -f Dockerfile -t $(IMAGE_NAME) ../..
 
 .PHONY: clean
 clean: ## Remove Studio frontend build artefacts

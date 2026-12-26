@@ -11,6 +11,9 @@ htmlcov
 coverage.xml
 node_modules
 apps/studio/node_modules
+apps/studio/coverage
+apps/studio/dist
+apps/studio/*.tsbuildinfo
 dist
 build
 studio/backend/.venv

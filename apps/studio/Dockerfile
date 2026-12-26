@@ -6,6 +6,7 @@ COPY apps/studio/package.json apps/studio/package-lock.json apps/studio/.npmrc .
 RUN npm ci
 
 COPY apps/studio/ ./
+ARG RAYON_NUM_THREADS
 RUN npm run build
 
 FROM nginx:1.29-alpine
