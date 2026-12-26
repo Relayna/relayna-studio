@@ -1272,7 +1272,7 @@ async def test_search_service_filter_expiry_and_fallback_edges() -> None:
 
     registry_service = AsyncMock()
     event_store = AsyncMock()
-    store = AsyncMock()
+    store = AsyncMock(spec=search.StudioSearchStore)
     store.task_index_is_empty.return_value = False
     service = search.StudioSearchService(registry_service=registry_service, event_store=event_store, store=store)
     await service.initialize()

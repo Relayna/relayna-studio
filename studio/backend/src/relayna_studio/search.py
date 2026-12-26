@@ -575,6 +575,20 @@ class StudioSearchService(StudioSearchIndexer):
             page = [StudioServiceSearchItem(**document.model_dump()) for document in documents]
             return StudioServiceSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
 
+        text_candidates = getattr(self.store, "_service_text_candidates", None)
+        # Keep the combined SQL query bounded. Longer queries use the per-token path.
+        if 0 < len(query_terms) <= 8 and not query.cursor and callable(text_candidates):
+            limit = max(1, query.limit)
+            candidates = await text_candidates(filters, query_terms, limit=limit)
+            if candidates is not None:
+                result = _service_search_response(candidates, query_terms, query)
+                # A substring or URL hit may fail Python's same-field prefix
+                # check. A full window then cannot prove the next cursor.
+                if len(candidates) <= limit or result.next_cursor:
+                    return result
+            candidates = await text_candidates(filters, query_terms, limit=None)
+            return _service_search_response(candidates, query_terms, query)
+
         filter_sets = [
             await self.store.list_service_document_ids_for_filter(field, value) for field, value in filters.items()
         ]
@@ -587,18 +601,7 @@ class StudioSearchService(StudioSearchIndexer):
             candidate_ids &= await self.store.list_service_document_ids_for_token(term)
 
         documents_by_id = await self.store.get_service_documents(sorted(candidate_ids))
-        items: list[StudioServiceSearchItem] = []
-        for service_id in candidate_ids:
-            document = documents_by_id.get(service_id)
-            if document is None:
-                continue
-            matched_fields = _matched_service_fields(document, query_terms) if query_terms else []
-            if query_terms and not matched_fields:
-                continue
-            items.append(StudioServiceSearchItem(**document.model_dump(), matched_fields=matched_fields))
-        items.sort(key=lambda item: (item.name.lower(), item.service_id))
-        page, next_cursor = _paginate_service_documents(items, limit=query.limit, cursor=query.cursor)
-        return StudioServiceSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
+        return _service_search_response((documents_by_id.get(key) for key in candidate_ids), query_terms, query)
 
     async def _load_task_documents(self, document_ids: Iterable[str]) -> list[StudioTaskSearchDocument]:
         items: list[StudioTaskSearchDocument] = []
@@ -919,6 +922,22 @@ def _paginate_task_documents(
             }
         )
     return page, next_cursor
+
+
+def _service_search_response(
+    documents: Iterable[StudioServiceSearchDocument | None], query_terms: list[str], query: StudioServiceSearchQuery
+) -> StudioServiceSearchResponse:
+    items: list[StudioServiceSearchItem] = []
+    for document in documents:
+        if document is None:
+            continue
+        matched_fields = _matched_service_fields(document, query_terms) if query_terms else []
+        if query_terms and not matched_fields:
+            continue
+        items.append(StudioServiceSearchItem(**document.model_dump(), matched_fields=matched_fields))
+    items.sort(key=lambda item: (item.name.lower(), item.service_id))
+    page, next_cursor = _paginate_service_documents(items, limit=query.limit, cursor=query.cursor)
+    return StudioServiceSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
 
 
 def _paginate_service_documents(

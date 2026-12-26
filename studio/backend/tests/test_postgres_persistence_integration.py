@@ -627,6 +627,7 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
     async def compare(query: StudioServiceSearchQuery):
         with monkeypatch.context() as legacy:
             legacy.setattr(store, "_search_service_page", None, raising=False)
+            legacy.setattr(store, "_service_text_candidates", None, raising=False)
             expected = await service.search_services(query)
         actual = await service.search_services(query)
         assert actual == expected
@@ -651,14 +652,23 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
     assert first.count == 2 and first.next_cursor
     for field in ("environment", "status", "health", "tag"):
         assert (await service.search_services(filters.model_copy(update={field: "missing"}))).count == 0
-    text_page = await service.search_services(StudioServiceSearchQuery(query="pay", tag=" "))
+    text_page = await compare(StudioServiceSearchQuery(query="pay", tag=" "))
     assert text_page.count == 8
     for item in text_page.items:
         assert item.matched_fields == (["name", "tags"] if item.service_id == "f" else ["tags"])
-    tag_page = await service.search_services(StudioServiceSearchQuery(query="CRI pay"))
+    tag_page = await compare(StudioServiceSearchQuery(query="CRI%_pay"))
     assert tag_page.count == 8
     assert all(item.matched_fields == ["tags"] for item in tag_page.items)
     assert (await service.search_services(StudioServiceSearchQuery(query="ritical"))).count == 0
+
+    # A non-ASCII candidate can precede the SQL window after Python lowercasing.
+    text_query = filters.model_copy(update={"query": "pay"})
+    text_first = await compare(text_query)
+    assert text_first.next_cursor
+    await compare(text_query.model_copy(update={"cursor": text_first.next_cursor}))
+    await compare(StudioServiceSearchQuery(query="pay " * 9, limit=1))
+    assert (await compare(StudioServiceSearchQuery(query="pay prod"))).count == 0
+    assert (await compare(StudioServiceSearchQuery(query="example"))).count == 0
 
     for cursor in (
         _encode_cursor({"name": "stale", "service_id": first.items[-1].service_id}),
@@ -667,8 +677,10 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
         _encode_cursor({"name": "k", "service_id": "\x00"}),
     ):
         assert await service.search_services(filters.model_copy(update={"cursor": cursor})) == first
+        await compare(text_query.model_copy(update={"cursor": cursor}))
     await store.delete_service_document(first.items[-1].service_id)
     await compare(filters.model_copy(update={"cursor": first.next_cursor}))
+    await compare(text_query.model_copy(update={"cursor": text_first.next_cursor}))
     with pytest.raises(ValueError, match="Invalid cursor"):
         await service.search_services(StudioServiceSearchQuery(cursor="!"))
 
@@ -708,6 +720,38 @@ async def test_postgres_service_search_bounds_rows_and_queries(database: StudioD
         assert second.count == 25 and second.next_cursor
         assert rows == [1, 26, 25]
         assert {item.service_id for item in first.items}.isdisjoint(item.service_id for item in second.items)
+
+        rows.clear()
+        matches = await service.search_services(StudioServiceSearchQuery(query="PRO%", environment="prod", limit=25))
+        assert matches.next_cursor == first.next_cursor
+        assert [item.service_id for item in matches.items] == [item.service_id for item in first.items]
+        assert all(item.matched_fields == ["name", "environment"] for item in matches.items)
+        assert rows == [26]
+        rows.clear()
+        selective = await service.search_services(StudioServiceSearchQuery(query="project 1001", limit=25))
+        assert [item.service_id for item in selective.items] == ["svc-1001"]
+        assert rows == [1]
+
+        # URL hits qualify as candidates but cannot populate matched_fields.
+        rows.clear()
+        url_only = await service.search_services(StudioServiceSearchQuery(query="example", limit=25))
+        assert url_only.count == 0 and url_only.next_cursor is None
+        assert rows == [26, 1001]
+
+        # A substring in the first window must not hide a later match or lose the cursor.
+        async with database.transaction() as session:
+            await session.execute(
+                update(service_projections)
+                .where(service_projections.c.service_id == first.items[0].service_id)
+                .values(name="A reprojected service")
+            )
+        rows.clear()
+        refilled = await service.search_services(StudioServiceSearchQuery(query="project", limit=25))
+        assert rows == [26, 1001]
+        assert refilled.next_cursor
+        assert [item.service_id for item in refilled.items] == [
+            item.service_id for item in [*first.items[1:], second.items[0]]
+        ]
     finally:
         sqlalchemy_event.remove(database.engine.sync_engine, "after_cursor_execute", count_rows)
 
