@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { LoadTestingPage } from "./LoadTestingPage";
@@ -84,6 +84,39 @@ describe("service load testing", () => {
     show();
     expect(await screen.findByText("Ask an administrator to configure this service.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Review load test" })).not.toBeInTheDocument();
+  });
+
+  it.each(["Start", "Cancel"])("ignores an earlier poll after %s and reads the updated run", async (action) => {
+    const { requestJson } = await vi.importActual<typeof import("../api")>("../api");
+    const original = mocks.requestJson.getMockImplementation()!;
+    const before = action === "Start" ? planned : { ...planned, state: "running" };
+    const after = { ...planned, state: "running", cancel_requested: action === "Cancel" };
+    let finish!: (value: Response) => void;
+    const fetcher = vi.spyOn(window, "fetch")
+      .mockResolvedValueOnce(Response.json(before))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json({ ...after, output: "Fresh run snapshot" }));
+    const hidden = vi.spyOn(document, "hidden", "get");
+    try {
+      mocks.requestJson.mockImplementation((path, init) => {
+        if (path.endsWith("/plan-1")) return requestJson(path, init);
+        if (path.endsWith("/" + action.toLowerCase())) return Promise.resolve(after);
+        return original(path, init);
+      });
+      show("/services/svc/load-tests?run=plan-1");
+      const button = await screen.findByRole("button", { name: action + " load test" });
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event("visibilitychange"));
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      fireEvent.click(button);
+      await screen.findByRole("button", { name: "Open run monitor" });
+      await act(async () => finish(Response.json(before)));
+      expect(await screen.findByText("Fresh run snapshot")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Cancel load test" })).toHaveProperty("disabled", after.cancel_requested);
+    } finally {
+      hidden.mockRestore();
+      fetcher.mockRestore();
+    }
   });
 
   it("retains the same plan after a start failure so retry is safe", async () => {
