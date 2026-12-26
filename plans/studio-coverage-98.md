@@ -150,13 +150,11 @@ Docker-backed Studio smoke environment.
 
 ## Concrete Steps
 
-Run from `/Users/jobz/Works/relayna` unless noted:
+Run from the repository root.
 
-    cd studio/backend
-    uv run --with pytest-cov pytest --cov=relayna_studio --cov-report=term-missing --cov-report=json:coverage.json tests
+    (cd studio/backend && uv run --with pytest-cov pytest --cov=relayna_studio --cov-report=term-missing --cov-report=json:coverage.json tests)
 
-    cd apps/studio
-    npm run test -- --coverage --coverage.reporter=text --coverage.reporter=json
+    (cd apps/studio && npm run test -- --coverage --coverage.reporter=text --coverage.reporter=json)
 
     bash .codex/skills/code-change-verification/scripts/run.sh
     make -C apps/studio test

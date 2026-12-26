@@ -16,7 +16,6 @@
   --md-typeset-a-color: var(--rn-color-link);
   --md-code-fg-color: var(--rn-color-text);
   --md-code-bg-color: var(--rn-color-surface-subtle);
-  --relayna-surface: var(--rn-color-surface);
   --relayna-border: var(--rn-color-border);
   --relayna-shadow: var(--rn-shadow-rest);
 }
@@ -36,11 +35,6 @@ body {
 [data-rn-theme="dark"] .relayna-brand-dark,
 [data-rn-theme="dark"] .md-logo img.relayna-brand-dark {
   display: block;
-}
-
-.relayna-brand-banner img {
-  width: 100%;
-  height: auto;
 }
 
 .md-typeset table,
@@ -73,11 +67,6 @@ body {
   backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--relayna-border);
   box-shadow: none;
-}
-
-.md-tabs {
-  background: transparent;
-  border-bottom: 1px solid var(--relayna-border);
 }
 
 .md-main {
