@@ -25,7 +25,7 @@ from relayna_studio._observability_profiles import (
     _url,
 )
 from relayna_studio._provider_availability import _provider_key
-from relayna_studio.database import PostgresServiceRegistryStore, StudioDatabase, audit_log, operator_settings
+from relayna_studio.database import PostgresServiceRegistryStore, StudioDatabase, audit_log, operator_settings, services
 from relayna_studio.logs import LokiLogProvider, StudioLogProviderError, StudioLogQuery, StudioLogQueryService
 from relayna_studio.metrics import (
     PrometheusMetricsProvider,
@@ -307,6 +307,55 @@ async def profile_database():
     await reset_database(database)
     yield database
     await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_list_profiles_sorts_and_counts_each_non_deleted_service_once(profile_database, monkeypatch):
+    monkeypatch.setenv("RELAYNA_STUDIO_SETTINGS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    store = _ProfileStore(profile_database, POLICY)
+    traces = await store.save(payload(provider="tempo"))
+    unused = await store.save(payload(name="Zulu"))
+    logs = await store.save(payload(name="alpha", auth_mode="bearer", token="synthetic-private"))
+    metrics = await store.save(payload(provider="prometheus", environment="dev"))
+
+    # Insert raw config JSON to include damaged references that registry writes would reject.
+    def service(service_id, **changes):
+        return {
+            "service_id": service_id,
+            "name": service_id,
+            "base_url": f"http://{service_id}.internal",
+            "environment": "prod",
+            "auth_mode": "internal_network",
+            "status": "healthy",
+            "deleted_at": None,
+            "log_config": None,
+            "metrics_config": None,
+            "trace_config": None,
+            **changes,
+        }
+
+    log_ref = {"profile_id": logs["id"]}
+    async with profile_database.transaction() as session:
+        await session.execute(
+            services.insert(),
+            [
+                service("zulu", log_config=log_ref, metrics_config=log_ref, trace_config={"profile_id": traces["id"]}),
+                service("alpha", status="disabled", log_config=log_ref),
+                service("deleted", deleted_at=datetime.now(UTC), log_config=log_ref),
+                service("mixed", log_config={"profile_id": []}, metrics_config={"profile_id": metrics["id"]}),
+                service(
+                    "missing", log_config={}, metrics_config={"profile_id": "unknown"}, trace_config={"profile_id": {}}
+                ),
+            ],
+        )
+
+    monkeypatch.delenv("RELAYNA_STUDIO_SETTINGS_ENCRYPTION_KEY")
+    assert await store.list_profiles() == [
+        metrics | {"used_by": ["mixed"]},
+        logs | {"used_by": ["alpha", "zulu"]},
+        unused,
+        traces | {"used_by": ["zulu"]},
+    ]
 
 
 @pytest.mark.asyncio
