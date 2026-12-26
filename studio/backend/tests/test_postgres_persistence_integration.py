@@ -57,6 +57,7 @@ from relayna_studio.database import (
     notification_deliveries,
     operator_settings,
     outbox,
+    service_projections,
     services,
     task_projections,
 )
@@ -90,7 +91,9 @@ from relayna_studio.search import (
     StudioRetentionWorker,
     StudioSearchService,
     StudioServiceSearchDocument,
+    StudioServiceSearchQuery,
     StudioTaskSearchDocument,
+    _encode_cursor,
 )
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy import event as sqlalchemy_event
@@ -421,6 +424,114 @@ async def test_event_ordering_and_long_task_identifiers_preserve_redis_contract(
     async with database.sessions() as session:
         parent_task_id = await session.scalar(select(events.c.parent_task_id).where(events.c.event_id == "long"))
     assert parent_task_id == long_parent_id
+
+
+@pytest.mark.asyncio
+async def test_postgres_service_pages_match_legacy_search(database: StudioDatabase, monkeypatch) -> None:
+    registry = PostgresServiceRegistryStore(database)
+    store = PostgresStudioSearchStore(database)
+    service = StudioSearchService(cast(Any, None), cast(Any, None), store)
+    # Include a lowercase expansion, a context-sensitive sigma and ties across
+    # the ASCII/Unicode boundary. Service IDs break ties without case folding.
+    for service_id, name in [
+        ("z", "K"),
+        ("A", "K"),
+        ("é", "k"),
+        ("b", "İ"),
+        ("c", "i\u0307"),
+        ("d", "ΟΣ"),
+        ("e", "Ος"),
+        ("f", "Payments"),
+    ]:
+        record = service_record(service_id, base_url=f"https://example.test/{service_id}").model_copy(
+            update={"name": name}
+        )
+        await registry.create(record)
+    async with database.transaction() as session:
+        await session.execute(
+            update(service_projections).where(service_projections.c.service_id != "A").values(health_status="up")
+        )
+
+    async def compare(query: StudioServiceSearchQuery):
+        with monkeypatch.context() as legacy:
+            legacy.setattr(store, "_search_service_page", None, raising=False)
+            expected = await service.search_services(query)
+        actual = await service.search_services(query)
+        assert actual == expected
+        return actual
+
+    for limit in (3, 8):
+        cursor = None
+        seen = []
+        while True:
+            page = await compare(StudioServiceSearchQuery(limit=limit, cursor=cursor))
+            seen.extend(item.service_id for item in page.items)
+            cursor = page.next_cursor
+            if not cursor:
+                break
+        assert len(set(seen)) == len(seen) == 8
+
+    assert (await compare(StudioServiceSearchQuery(limit=0))).count == 1
+    filters = StudioServiceSearchQuery(
+        query=" !!! ", environment=" production ", status=" registered ", health=" up ", tag=" critical ", limit=2
+    )
+    first = await compare(filters)
+    assert first.count == 2 and first.next_cursor
+    for field in ("environment", "status", "health", "tag"):
+        assert (await service.search_services(filters.model_copy(update={field: "missing"}))).count == 0
+    text_page = await service.search_services(StudioServiceSearchQuery(query="pay", tag=" "))
+    assert text_page.items[0].matched_fields == ["name", "tags"]
+
+    for cursor in (
+        _encode_cursor({"name": "stale", "service_id": first.items[-1].service_id}),
+        _encode_cursor({"name": "k", "service_id": "A"}),
+        _encode_cursor({"name": "k", "service_id": "z", "extra": "key"}),
+        _encode_cursor({"name": "k", "service_id": "\x00"}),
+    ):
+        assert await service.search_services(filters.model_copy(update={"cursor": cursor})) == first
+    await store.delete_service_document(first.items[-1].service_id)
+    await compare(filters.model_copy(update={"cursor": first.next_cursor}))
+    with pytest.raises(ValueError, match="Invalid cursor"):
+        await service.search_services(StudioServiceSearchQuery(cursor="!"))
+
+
+@pytest.mark.asyncio
+async def test_postgres_service_search_bounds_rows_and_queries(database: StudioDatabase) -> None:
+    async with database.transaction() as session:
+        await session.execute(
+            text("""
+                INSERT INTO studio_services(service_id, name, environment, base_url, status, auth_mode)
+                SELECT 'svc-' || n, 'Project ' || n, 'prod', 'https://example.test/' || n, 'registered', 'none'
+                FROM generate_series(1, 1001) n
+            """)
+        )
+        await session.execute(
+            text("""
+                INSERT INTO studio_service_search_projections
+                    (service_id, name, environment, base_url, status, auth_mode, tags)
+                SELECT service_id, name, environment, base_url, status, auth_mode, tags FROM studio_services
+            """)
+        )
+    service = StudioSearchService(cast(Any, None), cast(Any, None), PostgresStudioSearchStore(database))
+    rows: list[int] = []
+
+    def count_rows(_conn, cursor, *_args):
+        rows.append(cursor.rowcount)
+
+    sqlalchemy_event.listen(database.engine.sync_engine, "after_cursor_execute", count_rows)
+    try:
+        first = await service.search_services(StudioServiceSearchQuery(limit=25))
+        assert first.count == 25 and first.next_cursor
+        assert rows == [26, 25]
+        rows.clear()
+        second = await service.search_services(
+            StudioServiceSearchQuery(limit=25, environment="prod", cursor=first.next_cursor)
+        )
+        assert second.count == 25 and second.next_cursor
+        assert rows == [1, 26, 25]
+        assert {item.service_id for item in first.items}.isdisjoint(item.service_id for item in second.items)
+    finally:
+        sqlalchemy_event.remove(database.engine.sync_engine, "after_cursor_execute", count_rows)
 
 
 @pytest.mark.asyncio

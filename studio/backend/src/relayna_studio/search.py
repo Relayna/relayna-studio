@@ -560,24 +560,27 @@ class StudioSearchService(StudioSearchIndexer):
         return StudioTaskSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
 
     async def search_services(self, query: StudioServiceSearchQuery) -> StudioServiceSearchResponse:
-        filter_sets: list[set[str]] = []
-        for field_name, value in (
-            ("environment", query.environment),
-            ("status", query.status),
-            ("health", query.health),
-            ("tag", query.tag),
-        ):
-            normalized = _normalize_optional_string(value)
-            if normalized is None:
-                continue
-            filter_sets.append(await self.store.list_service_document_ids_for_filter(field_name, normalized))
+        filters = {
+            field: value
+            for field in ("environment", "status", "health", "tag")
+            if (value := _normalize_optional_string(getattr(query, field))) is not None
+        }
+        query_terms = _tokenize(query.query)
+        database_search = getattr(self.store, "_search_service_page", None)
+        if not query_terms and callable(database_search):
+            documents, next_cursor = await database_search(filters, limit=query.limit, cursor=query.cursor)
+            page = [StudioServiceSearchItem(**document.model_dump()) for document in documents]
+            return StudioServiceSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
+
+        filter_sets = [
+            await self.store.list_service_document_ids_for_filter(field, value) for field, value in filters.items()
+        ]
         if filter_sets:
             candidate_ids = set.intersection(*filter_sets)
         else:
             candidate_ids = await self.store.list_service_document_ids()
 
         matched_fields_by_service: dict[str, list[str]] = {}
-        query_terms = _tokenize(query.query)
         if query_terms:
             for term in query_terms:
                 token_matches = await self.store.list_service_document_ids_for_token(term)
