@@ -5,7 +5,7 @@ import { TargetProfiles } from "../chamber/TargetProfiles";
 import { JsonView } from "../chamber/common";
 import { RunMonitor } from "../chamber/RunMonitor";
 import { LoadProfileManager } from "./LoadProfileManager";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { fetchServiceLogs, fetchServiceMetrics, requestJson } from "../api";
 import { useStudioAuth } from "../auth-context";
@@ -36,7 +36,6 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
   const [confirmedFaults, setConfirmedFaults] = useState(false);
   const [visible, setVisible] = useState(!document.hidden);
   useEffect(() => { const update = () => setVisible(!document.hidden); document.addEventListener("visibilitychange", update); return () => document.removeEventListener("visibilitychange", update); }, []);
-  useEffect(() => { setRun(null); setConfirmedTarget(false); setConfirmedFaults(false); }, [selected]);
   const base = `/studio/services/${encodeURIComponent(serviceId)}/load-tests`;
   const [profileRevision, setProfileRevision] = useState(0);
   const [importErrors, setImportErrors] = useState<string[]>([]);
@@ -49,10 +48,18 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
   const [iterations, setIterations] = useState(1);
   const [duration, setDuration] = useState(30);
   const [history, setHistory] = useState<LoadRun[]>([]);
-  const [run, setRun] = useState<LoadRun | null>(null);
+  const [snapshot, setRun] = useState<LoadRun | null>(null);
+  const run = snapshot?.id === selected ? snapshot : null;
+  const selectionRevision = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+
+  useLayoutEffect(() => {
+    // Invalidate outstanding actions even if navigation later returns to the same run.
+    selectionRevision.current++;
+    setRun(null); setBusy(false); setError(""); setConfirmedTarget(false); setConfirmedFaults(false);
+  }, [selected]);
 
   useEffect(() => {
     let alive = true;
@@ -105,26 +112,31 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
   async function createPlan(event: FormEvent) {
     event.preventDefault();
     if (!profile || busy) return;
+    const started = selectionRevision.current;
     setBusy(true); setError("");
     try {
       const result = await requestJson<LoadRun>(`${base}/plans`, body({ profile_id: profile.id, schema_revision: profile.schema_revision, inputs, vus, iterations, duration_seconds: duration }));
+      if (started !== selectionRevision.current) return;
       setHistory((old) => [result, ...old.filter((item) => item.id !== result.id)].slice(0, 20)); selectRun(result.id);
-    } catch (failure) { setError(message(failure)); }
-    finally { setBusy(false); }
+    } catch (failure) { if (started === selectionRevision.current) setError(message(failure)); }
+    finally { if (started === selectionRevision.current) setBusy(false); }
   }
   async function act(action: "start" | "cancel") {
     if (!run || busy) return;
+    const started = selectionRevision.current;
     setBusy(true); setError("");
     try {
       const result = await requestJson<LoadRun>(`${base}/${encodeURIComponent(run.id)}/${action}`, action === "start" && run.kind === "assessment" ? body({ confirmed_target: confirmedTarget, confirmed_faults: confirmedFaults }) : { method: "POST" });
+      if (started !== selectionRevision.current) return;
       setRun(result); setRevision((old) => old + 1);
-    } catch (failure) { setError(message(failure)); }
-    finally { setBusy(false); }
+    } catch (failure) { if (started === selectionRevision.current) setError(message(failure)); }
+    finally { if (started === selectionRevision.current) setBusy(false); }
   }
 
   const reviewedLoad = run?.load_summary?.load as { model?: string; durationSeconds?: number; maxInFlight?: number; ratePerSecond?: number } | undefined;
   if (loading && !service) return <p role="status">Loading service…</p>;
   if (!service) return <NoticeBanner tone="error">{servicesError || "This service is not in the Studio registry."}</NoticeBanner>;
+  const taskServiceId = run?.environment === service.environment ? serviceId : undefined;
   return <div className="load-workspace">
     <header className="load-heading"><div><Link to={`/services/${encodeURIComponent(serviceId)}`}>← {service.name}</Link>
       <h1>Load testing</h1><p>Test service capacity and follow every run in Studio.</p></div>
@@ -136,7 +148,7 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
     <div className={`load-layout${tab === "monitor" ? " load-layout--monitor" : ""}`}><div className="load-main">
       {tab === "connection" && <ConnectionPanel base={base} isAdmin={isAdmin} onChanged={() => setProfileRevision((old) => old + 1)} />}
       {tab === "profiles" && <><SectionCard title="Approved operations" subtitle="Import one reviewed operation with safe request fields and limits. Preview expires after 30 minutes; its service, environment and schema must still match when saved.">{isAdmin ? <LoadProfileManager base={base} onSaved={() => setProfileRevision((old) => old + 1)} /> : <p>An administrator manages approved operation profiles.</p>}<p>Multi-journey suites and experiments remain available in Full assessment configuration. They are not narrowed into an approved single operation.</p></SectionCard><TargetProfiles base={base} isAdmin={isAdmin} /></>}
-      {tab === "results" && <RunResults base={base} serviceId={serviceId} run={run} isAdmin={isAdmin} onPlan={acceptPlan} onRefresh={() => setRevision((old) => old + 1)} />}
+      {tab === "results" && <RunResults base={base} serviceId={taskServiceId} run={run} isAdmin={isAdmin} onPlan={acceptPlan} onRefresh={() => setRevision((old) => old + 1)} />}
       {tab === "monitor" && (run && run.state !== "planned" ? <><SectionCard title="Run monitoring" subtitle={`${run.profile_name} · ${run.environment}`}><p>Execution: {run.state} · Assessment: {run.result?.status || "Awaiting evidence"}</p><pre className="load-output" tabIndex={0}>{run.output || "Waiting for runner output…"}</pre><div className="studio-action-row"><button style={secondaryButtonStyle} onClick={() => setRevision((old) => old + 1)}>Refresh run</button>{!terminalLoadStates.has(run.state) && <button style={secondaryButtonStyle} disabled={!isAdmin || busy || run.cancel_requested} onClick={() => void act("cancel")}>Cancel load test</button>}</div>{run.evidence_error && <NoticeBanner tone="info">{run.evidence_error}</NoticeBanner>}</SectionCard>{run.environment === service.environment ? <RunMonitor service={service} run={run} base={base} active={visible} /> : <NoticeBanner tone="info">This run belongs to a previous service environment. Runner output and cancellation remain available; current service telemetry is hidden.</NoticeBanner>}</> : <SectionCard title="Run monitoring"><p>Select a started run to inspect its task explorer, logs and investigation layout.</p></SectionCard>)}
       {tab === "configure" && <>
       {!selected && <div className="chamber-subnav" aria-label="Configuration mode"><button aria-current={!builder ? "page" : undefined} onClick={() => setBuilder(false)}>Approved operation</button><button aria-current={builder ? "page" : undefined} onClick={() => setBuilder(true)}>Full assessment</button></div>}
@@ -178,9 +190,9 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
         </SectionCard>
         {run.state !== "planned" && <>
           <SectionCard title="Execution output" subtitle="Retained runner output; updates while the test is active."><pre className="load-output" tabIndex={0}>{run.output || "Waiting for runner output…"}</pre></SectionCard>
-          <SectionCard title="Test tasks" subtitle="Exact task IDs reported by Chamber link directly to task logs, events and metrics.">
+          <SectionCard title="Test tasks" subtitle={taskServiceId ? "Exact task IDs reported by Chamber link directly to task logs, events and metrics." : "Task links are unavailable for a previous environment."}>
             {run.tasks_truncated && <p>{run.task_count} tasks reported. This preview is bounded; Results → Tasks provides complete pagination and failed-first filtering.</p>}
-            {run.tasks?.length ? <div className="load-task-list">{run.tasks.map((task) => <Link key={task.task_id} to={`/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(task.task_id)}`}><strong>{task.task_id}</strong><span>{task.terminal_status || "Pending"}</span></Link>)}</div> : <p>Task evidence has not arrived. Service logs below remain available during execution.</p>}
+            {run.tasks?.length ? <div className="load-task-list">{run.tasks.map((task) => taskServiceId ? <Link key={task.task_id} to={`/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(task.task_id)}`}><strong>{task.task_id}</strong><span>{task.terminal_status || "Pending"}</span></Link> : <div key={task.task_id}><strong>{task.task_id}</strong> {task.terminal_status || "Pending"}</div>)}</div> : <p>Task evidence has not arrived. Service logs below remain available during execution.</p>}
           </SectionCard>
           {run.environment === service.environment ? <RunTelemetry key={run.id} service={service} run={run} active={visible} /> : <NoticeBanner tone="info">This run targets {run.environment}; the service is now registered in {service.environment}. Runner output and cancellation remain available. Current service telemetry is hidden because it may describe another environment.</NoticeBanner>}
         </>}

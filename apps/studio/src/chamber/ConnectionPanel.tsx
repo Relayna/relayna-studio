@@ -5,7 +5,8 @@ import { errorMessage, JsonView, post, type Document } from "./common";
 
 export function ConnectionPanel({ base, isAdmin, onChanged }: { base: string; isAdmin: boolean; onChanged: () => void }) {
   const [connection, setConnection] = useState<Document | null>(null);
-  const [mode, setMode] = useState("deployment");
+  const [mode, setMode] = useState("");
+  const [revision, setRevision] = useState(0);
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
@@ -14,16 +15,25 @@ export function ConnectionPanel({ base, isAdmin, onChanged }: { base: string; is
   const [notice, setNotice] = useState("");
   useEffect(() => {
     let alive = true;
-    void requestJson<Document>(`${base}/chamber/connection`).then((value) => { if (alive) { setConnection(value); setMode(value.source || "deployment"); setUrl(value.url || ""); } }, (e) => { if (alive) setError(errorMessage(e)); });
+    setError("");
+    void requestJson<Document>(`${base}/chamber/connection`).then((value) => {
+      if (!alive) return;
+      if (!["ui", "deployment", "disabled"].includes(value.source)) {
+        setError("The saved connection source is unavailable.");
+        return;
+      }
+      setConnection(value); setMode(value.source); setUrl(value.url || "");
+    }, (e) => { if (alive) setError(errorMessage(e)); });
     return () => { alive = false; };
-  }, [base]);
+  }, [base, revision]);
   const payload = () => ({ mode, ...(mode === "ui" ? { url, ...(token ? { token } : {}) } : {}) });
   async function perform(action: "save" | "test" | "test-saved") {
+    if (!connection || !isAdmin || busy) return;
     setBusy(true); setError(""); setNotice("");
     try {
       if (action === "save") {
         const value = await requestJson<Document>(`${base}/chamber/connection`, { ...post(payload()), method: "PUT" });
-        setConnection(value); setProbe(null); setToken(""); setNotice("Connection saved. Test it before planning traffic."); onChanged();
+        setConnection(value); setMode(value.source); setUrl(value.url || ""); setProbe(null); setToken(""); setNotice("Connection saved. Test it before planning traffic."); onChanged();
       } else {
         const value = await requestJson<Document>(`${base}/chamber/connection/test`, action === "test" ? post(payload()) : { method: "POST" });
         setProbe(value); if (action === "test-saved") setConnection(value);
@@ -34,13 +44,14 @@ export function ConnectionPanel({ base, isAdmin, onChanged }: { base: string; is
   const status = probe || connection;
   return <SectionCard title="Ampule Chamber connection" subtitle="Studio connects to Chamber on your behalf. Operators stay in Studio to configure, monitor and investigate assessments.">
     {error && <NoticeBanner tone="error">{error}</NoticeBanner>}
+    {!connection && error && <button type="button" style={secondaryButtonStyle} onClick={() => setRevision((old) => old + 1)}>Retry loading connection</button>}
     {notice && <p role="status">{notice}</p>}
-    <div className="chamber-connection-status" role="status"><span className={`chamber-badge ${status?.status === "ready" ? "is-ready" : ""}`}>{status?.status?.replace(/_/g, " ") || "Loading connection…"}</span><p>{status?.message || "API availability has not been checked."}</p>
-      <dl className="chamber-facts"><div><dt>Saved source</dt><dd>{connection?.source || "—"}</dd></div><div><dt>Credential</dt><dd>{connection?.token_configured ? "Configured · hidden" : "Not configured"}</dd></div><div><dt>Last checked</dt><dd>{status?.checked_at ? formatTimestamp(status.checked_at) : "Not checked"}</dd></div><div><dt>Last successful check</dt><dd>{status?.last_success_at ? formatTimestamp(status.last_success_at) : "None"}</dd></div></dl>
+    <div className="chamber-connection-status" role="status"><span className={`chamber-badge ${status?.status === "ready" ? "is-ready" : ""}`}>{status?.status?.replace(/_/g, " ") || (!connection && error ? "Connection unavailable" : "Loading connection…")}</span><p>{status?.message || "API availability has not been checked."}</p>
+      <dl className="chamber-facts"><div><dt>Saved source</dt><dd>{connection?.source || "—"}</dd></div><div><dt>Credential</dt><dd>{!connection ? "—" : connection.token_configured ? "Configured · hidden" : "Not configured"}</dd></div><div><dt>Last checked</dt><dd>{status?.checked_at ? formatTimestamp(status.checked_at) : "Not checked"}</dd></div><div><dt>Last successful check</dt><dd>{status?.last_success_at ? formatTimestamp(status.last_success_at) : "None"}</dd></div></dl>
     </div>
     <p className="load-muted">This verifies the authenticated API. Kubernetes access, target readiness and telemetry are checked when you plan and execute an assessment.</p>
-    {isAdmin ? <form onSubmit={(e) => { e.preventDefault(); void perform("save"); }}><fieldset className="load-form-fields" disabled={busy}>
-      <label>Connection source<select style={inputStyle} value={mode} onChange={(e) => { setMode(e.target.value); setProbe(null); }}><option value="deployment">Deployment configuration</option><option value="ui">Administrator settings</option><option value="disabled">Disable new assessments</option></select></label>
+    {isAdmin ? <form onSubmit={(e) => { e.preventDefault(); void perform("save"); }}><fieldset className="load-form-fields" disabled={busy || !connection}>
+      <label>Connection source<select style={inputStyle} value={mode} onChange={(e) => { setMode(e.target.value); setProbe(null); }}>{!connection && <option value="">Unknown</option>}<option value="deployment">Deployment configuration</option><option value="ui">Administrator settings</option><option value="disabled">Disable new assessments</option></select></label>
       {mode === "ui" && <>
         {!connection?.ui_settings_available && <NoticeBanner tone="info">Saving a credential requires PostgreSQL and a settings encryption key in the Studio backend Secret. Deployment configuration remains available.</NoticeBanner>}
         <label>Chamber API URL<input style={inputStyle} required type="url" placeholder="http://ampule-chamber.chamber.svc.cluster.local:8080" value={url} onChange={(e) => { setUrl(e.target.value); setProbe(null); }} /></label>
