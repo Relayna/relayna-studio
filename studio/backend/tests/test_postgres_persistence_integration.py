@@ -5,6 +5,7 @@ import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
@@ -649,15 +650,7 @@ async def test_search_health_members_settings_notifications_and_coordination(
         admin_object_ids=("admin-1",),
     )
     auth = HybridStudioAuthStore(database, redis, prefix="studio:auth")
-    empty_config = StudioEntraConfig(
-        application_id="app",
-        tenant_id="tenant",
-        issuer="http://127.0.0.1/tenant/v2.0",
-        discovery_url="http://127.0.0.1/.well-known/openid-configuration",
-        redirect_uri="http://127.0.0.1/callback",
-        private_key_path="/tmp/key",
-        certificate_path="/tmp/cert",
-    )
+    empty_config = replace(config, admin_emails=(), admin_object_ids=())
     with pytest.raises(RuntimeError, match="no active administrator"):
         await auth.initialize(empty_config)
     await auth.initialize(config)
@@ -693,17 +686,7 @@ async def test_search_health_members_settings_notifications_and_coordination(
         await auth.update_member("missing", StudioUserUpdate(), actor_user_id=admin.user_id)
     second_admin = await auth.upsert_login(
         {"oid": "admin-2", "tid": "tenant", "email": "second@example.test", "name": "Second"},
-        StudioEntraConfig(
-            application_id="app",
-            tenant_id="tenant",
-            issuer="http://127.0.0.1/tenant/v2.0",
-            discovery_url="http://127.0.0.1/.well-known/openid-configuration",
-            redirect_uri="http://127.0.0.1/callback",
-            private_key_path="/tmp/key",
-            certificate_path="/tmp/cert",
-            admin_emails=("second@example.test",),
-            admin_object_ids=("admin-2",),
-        ),
+        replace(config, admin_emails=("second@example.test",), admin_object_ids=("admin-2",)),
     )
     await auth.update_member(
         second_admin.user_id,
@@ -996,15 +979,7 @@ async def test_redis_backfill_rejects_invalid_and_retains_deleted_service_histor
     assert allowed["counts"]["invalid"] >= 7
 
     await redis.flushdb()
-    orphan_event = event_envelope().model_dump(mode="json")
-    orphan_event = {
-        "service_id": "missing-service",
-        "ingest_method": "push",
-        "ingested_at": "2026-08-19T12:00:00Z",
-        "dedupe_key": "missing:status:event-1",
-        "out_of_order": False,
-        **orphan_event["event"],
-    }
+    orphan_event = valid_event | {"dedupe_key": "missing:status:event-1"}
     await redis.set("studio:events:event:orphan", json.dumps(orphan_event))
     await redis.set("studio:health:missing-service", health_document().model_dump_json())
     task = StudioTaskSearchDocument(
@@ -1078,6 +1053,7 @@ async def test_all_periodic_workers_run_under_database_coordination(database: St
     notification_service.notify_new_failed_tasks.assert_awaited()
 
 
+@pytest.mark.usefixtures("database")
 def test_real_app_lifecycle_probes_audit_and_restart_persistence() -> None:
     app = create_studio_app(
         redis_url=REDIS_URL,
@@ -1164,8 +1140,6 @@ def test_lifespan_cancels_stuck_background_tasks(monkeypatch: pytest.MonkeyPatch
         runtime.failed_task_email_task = asyncio.create_task(stuck())
         runtime.outbox_relay_task = asyncio.create_task(stuck())
 
-    original_wait_for = studio_app_module.asyncio.wait_for
-
     async def immediate_timeout(*_args: Any, **_kwargs: Any) -> None:
         raise TimeoutError
 
@@ -1173,7 +1147,6 @@ def test_lifespan_cancels_stuck_background_tasks(monkeypatch: pytest.MonkeyPatch
         assert client.portal is not None
         client.portal.call(install_stuck_tasks)
         monkeypatch.setattr(studio_app_module.asyncio, "wait_for", immediate_timeout)
-    monkeypatch.setattr(studio_app_module.asyncio, "wait_for", original_wait_for)
 
 
 @pytest.mark.asyncio
@@ -1260,11 +1233,17 @@ async def test_database_configuration_and_schema_failures() -> None:
         await database.check_ready()
         await database.check_schema()
         async with database.engine.begin() as connection:
+            revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
             await connection.execute(text("UPDATE alembic_version SET version_num = 'wrong'"))
-        with pytest.raises(RuntimeError, match="expected 0003_recovery"):
-            await database.check_schema()
+        try:
+            with pytest.raises(RuntimeError, match="expected 0003_recovery"):
+                await database.check_schema()
+        finally:
+            async with database.engine.begin() as connection:
+                await connection.execute(
+                    text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision}
+                )
         async with database.engine.begin() as connection:
-            await connection.execute(text("UPDATE alembic_version SET version_num = '0003_recovery'"))
             await connection.execute(text("ALTER TABLE alembic_version RENAME TO alembic_version_hidden"))
         try:
             with pytest.raises(RuntimeError, match="schema is missing"):
@@ -1306,14 +1285,10 @@ async def test_database_task_search_keyset_survives_deleted_boundary(database: S
 
 
 @pytest.mark.asyncio
-async def test_load_test_actions_audit_actor_and_outcome(
-    database: StudioDatabase, redis: Redis, monkeypatch, tmp_path
-) -> None:
+async def test_load_test_actions_audit_actor_and_outcome(database: StudioDatabase, redis: Redis, monkeypatch) -> None:
     from pathlib import Path
-    from types import SimpleNamespace
 
     import httpx
-    from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
     from relayna_studio.load_testing import _create_load_testing_router
 
     profiles = Path(__file__).resolve().parents[3] / "docs/examples/studio-chamber-profiles.json"
@@ -1398,8 +1373,6 @@ async def test_imported_profiles_are_durable_scoped_and_idempotent(database):
 
 @pytest.mark.asyncio
 async def test_profile_mutations_audit_without_request_values(database):
-    from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
-
     app = FastAPI()
     path = "/studio/services/payments-api/load-tests/profile-import"
 
@@ -1460,8 +1433,6 @@ async def test_service_deletion_revokes_profiles_before_id_reuse(database):
 
 @pytest.mark.asyncio
 async def test_chamber_mutations_audit_actor_and_outcome_without_credentials(database):
-    from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
-
     app = FastAPI()
     path = "/studio/services/payments-api/load-tests/chamber/connection"
 
@@ -1672,10 +1643,7 @@ async def test_incident_read_snapshot_remains_consistent_during_split(database: 
 
 @pytest.mark.asyncio
 async def test_doctor_reads_retained_events_and_bounded_outbox_age(database: StudioDatabase, redis: Redis) -> None:
-    from types import SimpleNamespace
-
     from relayna_studio._doctor import _Doctor
-    from relayna_studio.database import PostgresStudioEventStore, outbox
 
     store = PostgresStudioEventStore(database, redis, history_maxlen=3)
     registry = PostgresServiceRegistryStore(database)
@@ -1984,6 +1952,17 @@ async def test_contention_coordinator_holds_lock_without_open_transaction(databa
         )
 
 
+async def _assert_no_advisory_locks(database: StudioDatabase) -> None:
+    async with database.sessions() as session:
+        count = await session.scalar(
+            text("""
+            SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+            WHERE a.datname = current_database() AND l.locktype = 'advisory'
+        """)
+        )
+    assert count == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_mode", ["exception", "cancel", "unlock_failure"])
 async def test_contention_coordinator_releases_session_lock_on_every_exit(database: StudioDatabase, exit_mode):
@@ -2018,14 +1997,7 @@ async def test_contention_coordinator_releases_session_lock_on_every_exit(databa
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-    async with database.sessions() as session:
-        count = await session.scalar(
-            text("""
-            SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-            WHERE a.datname = current_database() AND l.locktype = 'advisory'
-        """)
-        )
-    assert count == 0
+    await _assert_no_advisory_locks(database)
     assert database.engine.pool.checkedout() == 0
 
 
@@ -2042,16 +2014,7 @@ async def test_contention_coordinator_discards_uncertain_lock_acquisition(databa
                 pytest.fail("Worker must not run when lock acquisition fails")
     finally:
         sqlalchemy_event.remove(database.engine.sync_engine, "after_cursor_execute", fail_after_acquire)
-    async with database.sessions() as session:
-        assert (
-            await session.scalar(
-                text("""
-                SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-                WHERE a.datname = current_database() AND l.locktype = 'advisory'
-            """)
-            )
-            == 0
-        )
+    await _assert_no_advisory_locks(database)
 
 
 @pytest.mark.asyncio
