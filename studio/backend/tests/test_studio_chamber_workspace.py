@@ -20,6 +20,8 @@ from relayna_studio._chamber_connection import _origin, _redact, _validation_det
 from relayna_studio.auth import StudioMemberStatus, StudioRole
 from relayna_studio.load_testing import _Chamber, _create_load_testing_router
 from relayna_studio.registry import StudioOutboundUrlPolicy
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartParser
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "/studio/services/svc/load-tests"
@@ -394,6 +396,7 @@ def test_complete_tasks_and_evidence_filters_use_canonical_api(workspace):
         ("POST", "/runs/run-1/tags", {"tags": []}),
         ("POST", "/runs/run-1/rerun", {}),
         ("POST", "/jobs/job-1/cleanup-verified", {"confirmed": True}),
+        ("POST", "/uploads", {}),
     ],
 )
 def test_mutations_are_admin_only(workspace, method, path, payload):
@@ -435,6 +438,50 @@ def test_upload_rejects_invalid_chamber_responses(workspace, body):
     assert response.status_code == 502
     assert "invalid response" in response.json()["detail"]
     assert "private" not in response.text
+
+
+def test_spooled_upload_reads_only_measured_bytes_plus_one(workspace, monkeypatch):
+    client, _, _, _, calls, *_ = workspace
+    monkeypatch.setattr(MultiPartParser, "spool_max_size", 1)
+    read = UploadFile.read
+    reads = []
+
+    async def record_read(file, size=-1):
+        reads.append(size)
+        return await read(file, size)
+
+    monkeypatch.setattr(UploadFile, "read", record_read)
+    data = b"\x00\xffbinary\r\n"
+    response = client.post(
+        API + "/uploads",
+        data={"field": "evidence_1"},
+        files={"file": ("sample.bin", data, "application/x-test", {"Content-Length": "1"})},
+    )
+    assert response.status_code == 200
+    assert reads == [len(data) + 1]
+    body = calls[0].content
+    assert b'name="field"\r\n\r\nevidence_1\r\n' in body
+    assert b'name="file"; filename="sample.bin"\r\nContent-Type: application/x-test\r\n\r\n' + data + b"\r\n--" in body
+
+
+@pytest.mark.parametrize("size", [None, -1, 0, 2, 5, 6, 10])
+def test_upload_limit_checks_actual_bytes_when_size_is_missing_or_wrong(workspace, monkeypatch, size):
+    client, _, _, _, calls, *_ = workspace
+    monkeypatch.setattr("relayna_studio._chamber_api._MAX_UPLOAD_BYTES", 5)
+    parse = MultiPartParser.parse
+
+    async def parse_with_size(parser):
+        form = await parse(parser)
+        form["file"].size = size
+        return form
+
+    monkeypatch.setattr(MultiPartParser, "parse", parse_with_size)
+    assert client.post(API + "/uploads", files={"file": ("f", b"abcde")}).status_code == 200
+    assert b"\r\n\r\nabcde\r\n--" in calls[0].content
+    response = client.post(API + "/uploads", files={"file": ("f", b"abcdef")})
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Studio uploads are limited to 128 MiB per file."
+    assert len(calls) == 1
 
 
 def test_upload_download_recovery_and_rerun_are_native_and_bounded(workspace):
