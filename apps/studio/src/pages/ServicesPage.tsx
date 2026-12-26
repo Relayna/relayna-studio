@@ -210,6 +210,7 @@ export function ServicesPage() {
   return (
     <div className="studio-stack-lg studio-inventory">
       {servicesState.error ? <NoticeBanner tone="error"><span role="alert">{servicesState.error}</span></NoticeBanner> : null}
+      {servicesState.mutationError ? <NoticeBanner tone="error"><span role="alert">{servicesState.mutationError}</span></NoticeBanner> : null}
       {servicesState.notice ? <NoticeBanner>{servicesState.notice}</NoticeBanner> : null}
 
       <SectionCard

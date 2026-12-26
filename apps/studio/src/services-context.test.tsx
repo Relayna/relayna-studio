@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
@@ -46,6 +46,9 @@ function Harness() {
     <div>
       <span data-testid="loading">{String(context.loading)}</span>
       <span data-testid="count">{context.services.length}</span>
+      <span data-testid="name">{context.services[0]?.name}</span>
+      <span data-testid="updated">{context.updatedAt}</span>
+      <span data-testid="mutation-error">{context.mutationError}</span>
       <span data-testid="map-count">{context.servicesById.size}</span>
       <span data-testid="error">{context.error || ""}</span>
       <span data-testid="notice">{context.notice || ""}</span>
@@ -115,6 +118,61 @@ describe("StudioServicesProvider", () => {
     expect(screen.getByTestId("error")).toHaveTextContent("");
   });
 
+  it("keeps rejected edits separate from the registry snapshot and only clears load errors on a successful read", async () => {
+    renderHarness();
+    await screen.findByText("Payments");
+    vi.mocked(api.updateService).mockRejectedValueOnce(new Error("Edit denied"));
+    fireEvent.click(screen.getByText("update"));
+    await screen.findByText("Edit denied");
+    expect(screen.getByTestId("error")).toBeEmptyDOMElement();
+    const timestamp = screen.getByTestId("updated").textContent;
+    vi.mocked(api.listServices).mockResolvedValueOnce({ services: null } as never);
+    fireEvent.click(screen.getByText("reload"));
+    await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("Invalid service list"));
+    fireEvent.click(screen.getByText("clear"));
+    expect(screen.getByTestId("mutation-error")).toBeEmptyDOMElement();
+    expect(screen.getByTestId("error")).toHaveTextContent("Invalid service list");
+    expect(screen.getByTestId("updated").textContent).toBe(timestamp);
+    expect(screen.getByTestId("name")).toHaveTextContent("Payments");
+    vi.mocked(api.listServices).mockResolvedValueOnce({ count: 0, services: [] });
+    fireEvent.click(screen.getByText("reload"));
+    await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("0"));
+    expect(screen.getByTestId("error")).toBeEmptyDOMElement();
+  });
+
+  it("supersedes a foreground read after a successful update", async () => {
+    renderHarness();
+    await screen.findByText("Payments");
+    let release!: () => void;
+    vi.mocked(api.listServices)
+      .mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({ count: 1, services: [service()] }); }))
+      .mockResolvedValueOnce({ count: 1, services: [service({ name: "Updated" })] });
+    fireEvent.click(screen.getByText("reload"));
+    fireEvent.click(screen.getByText("update"));
+    await screen.findByText("Updated");
+    await act(async () => release());
+    expect(screen.getByTestId("name")).toHaveTextContent("Updated");
+    expect(screen.getByTestId("loading")).toHaveTextContent("false");
+  });
+
+  it("allows polls and ordinary reloads to share a failed health read without inheriting its rejection", async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => { renderHarness(); });
+      let fail!: (error: Error) => void;
+      vi.mocked(api.listServices).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+      await act(async () => { fireEvent.click(screen.getByText("health")); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      fireEvent.click(screen.getByText("reload"));
+      expect(api.listServices).toHaveBeenCalledTimes(2);
+      await act(async () => fail(new Error("Registry offline")));
+      expect(screen.getByTestId("error")).toHaveTextContent("Registry offline");
+      expect(screen.getByTestId("notice")).toBeEmptyDOMElement();
+      expect(screen.getByTestId("mutation-error")).toBeEmptyDOMElement();
+      expect(screen.getByTestId("loading")).toHaveTextContent("false");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("uses fallback messages for non-error loading and mutation failures", async () => {
     vi.mocked(api.listServices).mockRejectedValueOnce("load-failed");
     renderHarness();
@@ -131,7 +189,7 @@ describe("StudioServicesProvider", () => {
     for (const [button, mock, message] of cases) {
       mock.mockRejectedValueOnce("mutation-failed");
       fireEvent.click(screen.getByRole("button", { name: button }));
-      await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent(message));
+      await waitFor(() => expect(screen.getByTestId("mutation-error")).toHaveTextContent(message));
     }
   });
 
@@ -142,6 +200,6 @@ describe("StudioServicesProvider", () => {
     renderHarness();
     await waitFor(() => expect(screen.getByTestId("loading")).toHaveTextContent("false"));
     fireEvent.click(screen.getByRole("button", { name: "health" }));
-    await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("was not found after health refresh"));
+    await waitFor(() => expect(screen.getByTestId("mutation-error")).toHaveTextContent("was not found after health refresh"));
   });
 });
