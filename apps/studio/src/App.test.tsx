@@ -2260,6 +2260,37 @@ describe("App", () => {
     });
   });
 
+  it.each(["service", "task"])("preserves scoped live %s arrivals across a delayed snapshot", async (scope) => {
+    const task = scope === "task";
+    const path = task ? "/tasks/payments-api/task-123" : "/services/payments-api";
+    window.history.replaceState({}, "", path);
+    render(<App />);
+    await screen.findByText(task ? /status · task.running/ : "No Studio-ingested events for this service yet.", {}, { timeout: 5000 });
+    const stream = MockEventSource.instances.find(item => item.url === `/studio${path}/events/stream`)!;
+    const arrival = {
+      service_id: "payments-api", task_id: "task-123", dedupe_key: "arrival", source_kind: "status",
+      event_type: "task.arrived", ingested_at: new Date().toISOString(), payload: { status: "live-arrival" },
+    };
+    act(() => stream.emit("event", { ...arrival, dedupe_key: "before", payload: { status: "before-read" } }));
+    await screen.findByText("before-read");
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    if (task) fireEvent.click(screen.getByRole("button", { name: "Reload Timeline" }));
+    else fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "15m" } });
+    act(() => {
+      stream.emit("event", arrival);
+      stream.emit("event", { ...arrival, dedupe_key: "foreign", service_id: "other", payload: { status: "wrong-service" } });
+      stream.emit("event", { ...arrival, dedupe_key: "other", task_id: "other", ingested_at: "2000-01-01T00:00:00Z", payload: { status: "out-of-scope" } });
+    });
+    await screen.findByText("live-arrival");
+    const duplicate = { ...arrival, dedupe_key: "both", payload: { status: "snapshot-and-live" } };
+    act(() => stream.emit("event", duplicate));
+    await act(async () => finish(jsonResponse({ count: 1, items: [duplicate] })));
+    expect(screen.getByText("live-arrival")).toBeInTheDocument();
+    expect(screen.getAllByText("snapshot-and-live")).toHaveLength(1);
+    expect(screen.queryByText(/before-read|wrong-service|out-of-scope/)).not.toBeInTheDocument();
+  });
+
   it("applies quick service activity windows immediately", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
 

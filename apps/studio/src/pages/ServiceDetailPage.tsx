@@ -1,8 +1,9 @@
-import { startTransition, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
+import { useLiveEvents } from "../live-events";
 import { Link } from "../scoped-link";
 
-import { fetchServiceEvents, fetchServiceLogs, fetchServiceMetrics, requestJson } from "../api";
+import { fetchServiceLogs, fetchServiceMetrics, requestJson } from "../api";
 import { ConversationCapability } from "../conversation-capability";
 import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
@@ -23,7 +24,6 @@ import {
   formatLogLevel,
   formatTimestamp,
   inputStyle,
-  mergeControlPlaneEvent,
   mutedTextStyle,
   parseLimit,
   secondaryButtonStyle,
@@ -31,8 +31,6 @@ import {
 import type {
   ServiceEventSourceKind,
   ServiceRecord,
-  StudioControlPlaneEvent,
-  StudioEventListResponse,
   StudioLogListResponse,
   StudioMetricGroup,
   StudioMetricSeries,
@@ -598,10 +596,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   }, [location.hash, serviceId]);
   const [connectionResult, setConnectionResult] = useState<string | null>(null);
   const [testingConnections, setTestingConnections] = useState(false);
-  const [streamState, setStreamState] = useState("Connecting to live updates…");
-  const [serviceEvents, setServiceEvents] = useState<StudioEventListResponse | null>(null);
-  const [serviceEventsLoading, setServiceEventsLoading] = useState(false);
-  const [serviceEventsError, setServiceEventsError] = useState<string | null>(null);
+  const {
+    events: serviceEvents, loading: serviceEventsLoading, error: serviceEventsError, streamState, reload: loadServiceEvents,
+  } = useLiveEvents(serviceId);
   const [serviceEventTaskFilter, setServiceEventTaskFilter] = useState("");
   const [serviceEventSourceFilter, setServiceEventSourceFilter] = useState<"" | ServiceEventSourceKind>("");
   const [serviceEventTypeFilter, setServiceEventTypeFilter] = useState("");
@@ -664,7 +661,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     setServiceEventWindowMode("auto");
     setServiceEventManualFrom("");
     setServiceEventManualTo("");
-    void loadServiceEvents(serviceId, emptyWindow);
+    void loadServiceEvents(emptyWindow);
   }, [serviceId]);
 
   const activeServiceEventWindow = resolveWindow(serviceEventWindowMode, serviceEventManualFrom, serviceEventManualTo);
@@ -728,51 +725,6 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     void loadServiceMetrics({ targetService: service, window: resolveWindow("1h", "", "") });
     void loadPodMetrics({ targetService: service, window: resolveWindow("1h", "", ""), pods: [] });
   }, [serviceMetricsConfigKey]);
-
-  useEffect(() => {
-    if (typeof EventSource === "undefined" || !serviceId) {
-      return;
-    }
-    const source = new EventSource(`/studio/services/${encodeURIComponent(serviceId)}/events/stream`);
-    source.addEventListener("open", () => setStreamState("Live updates connected"));
-    source.addEventListener("error", () => setStreamState("Live updates disconnected. Reconnecting; displayed data may be stale."));
-    source.addEventListener("event", (message) => {
-      try {
-        const parsed = JSON.parse((message as MessageEvent<string>).data) as StudioControlPlaneEvent;
-        startTransition(() => {
-          setServiceEvents((current) => {
-            const items = mergeControlPlaneEvent(current?.items || [], parsed);
-            return { count: items.length, items, next_cursor: current?.next_cursor || null };
-          });
-        });
-      } catch {
-        return;
-      }
-    });
-    return () => source.close();
-  }, [serviceId]);
-
-  async function loadServiceEvents(targetServiceId: string, window = activeServiceEventWindow) {
-    setServiceEventsLoading(true);
-    setServiceEventsError(null);
-    const version = (requestVersions.current["loadServiceEvents"] || 0) + 1;
-    requestVersions.current["loadServiceEvents"] = version;
-    try {
-      const payload = await fetchServiceEvents(targetServiceId, {
-        limit: 20,
-        from: window.from,
-        to: window.to,
-      });
-      if (requestVersions.current["loadServiceEvents"] !== version) return;
-      setServiceEvents(payload);
-    } catch (fetchError) {
-      if (requestVersions.current["loadServiceEvents"] !== version) return;
-      setServiceEventsError(fetchError instanceof Error ? fetchError.message : "Unable to load service activity.");
-    } finally {
-      if (requestVersions.current["loadServiceEvents"] !== version) return;
-      setServiceEventsLoading(false);
-    }
-  }
 
   async function loadServiceLogs({
     targetService = service,
@@ -1174,7 +1126,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
             if (!mode) return;
             const window = resolveWindow(mode, "", "");
             setServiceEventWindowMode(mode); setServiceLogWindowMode(mode); setServiceMetricWindowMode(mode); setPodMetricWindowMode(mode);
-            void loadServiceEvents(serviceId, window);
+            void loadServiceEvents(window);
             if (service.log_config) void loadServiceLogs({ targetService: service, window });
             if (service.metrics_config) { void loadServiceMetrics({ targetService: service, window }); void loadPodMetrics({ targetService: service, window, mode }); }
           }}><option value="">Choose a shared window</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option></select></label>
@@ -1616,7 +1568,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
           title="Recent Activity"
           subtitle="Service-scoped Studio-ingested events with live SSE updates."
           action={
-            <button type="button" onClick={() => void loadServiceEvents(service.service_id)} style={secondaryButtonStyle}>
+            <button type="button" onClick={() => void loadServiceEvents(activeServiceEventWindow)} style={secondaryButtonStyle}>
               <StudioIcon name="refresh" />
               Reload Activity
             </button>
@@ -1662,7 +1614,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
                     setServiceEventManualTo(nextManualTo);
                   }
                   setServiceEventWindowMode(nextMode);
-                  void loadServiceEvents(service.service_id, resolveWindow(nextMode, nextManualFrom, nextManualTo));
+                  void loadServiceEvents(resolveWindow(nextMode, nextManualFrom, nextManualTo));
                 }}
                 style={inputStyle}
               >
@@ -1686,7 +1638,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
                 onChange={(event) => {
                   const nextFrom = event.target.value;
                   setServiceEventManualFrom(nextFrom);
-                  void loadServiceEvents(service.service_id, resolveWindow("manual", nextFrom, serviceEventManualTo));
+                  void loadServiceEvents(resolveWindow("manual", nextFrom, serviceEventManualTo));
                 }}
                 disabled={serviceEventWindowMode !== "manual"}
                 style={inputStyle}
@@ -1705,7 +1657,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
                 onChange={(event) => {
                   const nextTo = event.target.value;
                   setServiceEventManualTo(nextTo);
-                  void loadServiceEvents(service.service_id, resolveWindow("manual", serviceEventManualFrom, nextTo));
+                  void loadServiceEvents(resolveWindow("manual", serviceEventManualFrom, nextTo));
                 }}
                 disabled={serviceEventWindowMode !== "manual"}
                 style={inputStyle}

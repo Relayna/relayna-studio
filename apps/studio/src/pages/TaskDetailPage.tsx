@@ -1,5 +1,6 @@
-import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
+import { useLiveEvents } from "../live-events";
 import { Link } from "../scoped-link";
 import { bridgeProgress, BridgeProgress } from "../bridge-progress";
 import { usePortableUpdates } from "../portable-updates";
@@ -9,7 +10,7 @@ import { serviceProfile } from "../conversation-capability";
 import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
-import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
+import { fetchTaskDetail, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
 import {
   InlineCodeBox,
   LogSourceBadge,
@@ -28,7 +29,6 @@ import {
   formatTaskPointerList,
   formatTimestamp,
   inputStyle,
-  mergeControlPlaneEvent,
   mutedTextStyle,
   parseLimit,
   secondaryButtonStyle,
@@ -607,9 +607,6 @@ export function TaskDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [taskTimeline, setTaskTimeline] = useState<StudioEventListResponse | null>(null);
-  const [taskTimelineLoading, setTaskTimelineLoading] = useState(false);
-  const [taskTimelineError, setTaskTimelineError] = useState<string | null>(null);
   const [taskLogs, setTaskLogs] = useState<StudioLogListResponse | null>(null);
   const [taskLogsLoading, setTaskLogsLoading] = useState(false);
   const [taskLogsError, setTaskLogsError] = useState<string | null>(null);
@@ -634,7 +631,6 @@ export function TaskDetailPage() {
   const [taskMetricManualTo, setTaskMetricManualTo] = useState("");
   const [mermaidCopyState, setMermaidCopyState] = useState<"idle" | "copied" | "selected" | "failed">("idle");
   const [showGraph, setShowGraph] = useState(false);
-  const [streamState, setStreamState] = useState("Connecting to live updates…");
   const flags = taskDetail?.service.capabilities?.feature_flags;
   const profile = serviceProfile(taskDetail?.service);
   const portableHistory = Array.isArray(flags) && flags.includes("relayna.task_history.v1");
@@ -644,7 +640,9 @@ export function TaskDetailPage() {
   );
   const bridge = portableHistory && profile && taskDetail ? bridgeProgress(taskDetail) : null;
   const usesTaskHistory = portableHistory || (Array.isArray(flags) && flags.includes("spooltail.task_history.v1"));
-  const useLiveTimeline = !!taskDetail && !usesTaskHistory;
+  const {
+    events: taskTimeline, loading: taskTimelineLoading, error: taskTimelineError, streamState, reload: loadTaskTimeline,
+  } = useLiveEvents(taskDetail && !usesTaskHistory ? serviceId : "", taskId);
   const showExecutionPath = usesTaskHistory && !taskDetail?.execution_graph;
   const requestVersions = useRef<Record<string, number>>({});
   useEffect(() => () => { for (const key of Object.keys(requestVersions.current)) requestVersions.current[key]++; }, [serviceId, taskId]);
@@ -668,7 +666,6 @@ export function TaskDetailPage() {
     setTaskMetricManualTo("");
     setShowGraph(false);
     if (!taskDetail || taskDetail.service_id !== serviceId || taskDetail.task_id !== taskId) {
-      setTaskTimeline(null);
       setTaskLogs(null);
       setTaskLogsError(null);
       setTaskMetrics(null);
@@ -679,9 +676,8 @@ export function TaskDetailPage() {
       setSelectedTraceSpan(null);
       return;
     }
-    setTaskTimeline(null);
     if (!usesTaskHistory) {
-      void loadTaskTimeline(serviceId, taskId);
+      void loadTaskTimeline();
     } else if (showExecutionPath) {
       void loadTaskTracePath(serviceId, taskId);
     }
@@ -756,30 +752,6 @@ export function TaskDetailPage() {
     };
   }
 
-  useEffect(() => {
-    if (typeof EventSource === "undefined" || !serviceId || !taskId || !useLiveTimeline) {
-      return;
-    }
-    setStreamState("Connecting to live updates…");
-    const source = new EventSource(`/studio/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(taskId)}/events/stream`);
-    source.addEventListener("open", () => setStreamState("Live updates connected"));
-    source.addEventListener("error", () => setStreamState("Live updates disconnected. Reconnecting; displayed data may be stale."));
-    source.addEventListener("event", (message) => {
-      try {
-        const parsed = JSON.parse((message as MessageEvent<string>).data) as StudioControlPlaneEvent;
-        startTransition(() => {
-          setTaskTimeline((current) => {
-            const items = mergeControlPlaneEvent(current?.items || [], parsed);
-            return { count: items.length, items, next_cursor: current?.next_cursor || null };
-          });
-        });
-      } catch {
-        return;
-      }
-    });
-    return () => source.close();
-  }, [serviceId, taskId, useLiveTimeline]);
-
   async function loadTaskDetail(includeJoins = false) {
     setLoading(true);
     setError(null);
@@ -796,24 +768,6 @@ export function TaskDetailPage() {
     } finally {
       if (requestVersions.current["loadTaskDetail"] !== version) return;
       setLoading(false);
-    }
-  }
-
-  async function loadTaskTimeline(targetServiceId: string, targetTaskId: string) {
-    setTaskTimelineLoading(true);
-    setTaskTimelineError(null);
-    const version = (requestVersions.current["loadTaskTimeline"] || 0) + 1;
-    requestVersions.current["loadTaskTimeline"] = version;
-    try {
-      const payload = await fetchTaskEvents(targetServiceId, targetTaskId);
-      if (requestVersions.current["loadTaskTimeline"] !== version) return;
-      setTaskTimeline(payload);
-    } catch (fetchError) {
-      if (requestVersions.current["loadTaskTimeline"] !== version) return;
-      setTaskTimelineError(fetchError instanceof Error ? fetchError.message : "Unable to load task timeline.");
-    } finally {
-      if (requestVersions.current["loadTaskTimeline"] !== version) return;
-      setTaskTimelineLoading(false);
     }
   }
 
@@ -1146,7 +1100,7 @@ export function TaskDetailPage() {
                   action={
                     <button
                       type="button"
-                      onClick={() => void (usesTaskHistory ? loadTaskDetail() : loadTaskTimeline(taskDetail.service_id, taskDetail.task_id))}
+                      onClick={() => void (usesTaskHistory ? loadTaskDetail() : loadTaskTimeline())}
                       style={secondaryButtonStyle}
                     >
                       <StudioIcon name="refresh" />
