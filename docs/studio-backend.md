@@ -1023,9 +1023,16 @@ The main operator surfaces are:
   - `/studio/tasks/{service_id}/{task_id}/metrics`
 - search
   - `/studio/services/search`
-  - `/studio/tasks/search`
+  - `/studio/tasks/search` requires a nonblank filter or a time range. Use ISO
+    8601 for `from` and `to`. Times without offsets are UTC. An invalid bound
+    returns HTTP 422. Pass the opaque `next_cursor` as `cursor` with the same
+    filters to resume after the last result, even if that task expires.
 - federated detail
   - `/studio/tasks/{service_id}/{task_id}`
+  - Follow the returned `detail_path`. When an ID contains a slash or is a dot
+    segment, Studio uses `/studio/tasks/detail?service_id=...&task_id=...` to
+    avoid routing the request to a task subresource. The same service access
+    checks apply. Upstream services must support the requested identifier.
 - federated workflow and DLQ reads
   - `/studio/services/{service_id}/workflow/topology`
   - `/studio/services/{service_id}/dlq/messages`

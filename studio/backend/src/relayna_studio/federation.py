@@ -533,6 +533,8 @@ class StudioFederationService:
         join: JoinMode = JoinMode.NONE,
     ) -> StudioTaskDetailResponse:
         normalized_task_id = task_id.strip()
+        if not normalized_task_id:
+            raise StudioFederationError(status_code=422, detail="A task ID is required.", code="invalid_task_id")
         service = await self._get_proxyable_service(service_id)
         bundle = await self._build_task_detail_bundle(service, normalized_task_id)
         document = self._capability_document(service)
