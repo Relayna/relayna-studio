@@ -1,5 +1,6 @@
 import "./failed-tasks.css";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { supportsRecovery } from "../recovery-service";
 import { scopedResults } from "../scoped-results";
 import { useStudioServices } from "../services-context";
 import type { FormEvent } from "react";
@@ -25,6 +26,7 @@ import {
   formatTimestamp,
   inputStyle,
   mutedTextStyle,
+  parseLimit,
   primaryButtonStyle,
   secondaryButtonStyle,
 } from "../ui";
@@ -111,9 +113,12 @@ function FailedTaskList({ environment }: { environment: string }) {
   useEffect(() => {
     if (environment && services.loading) return;
     void load(appliedQuery.current);
-    void loadEmailSettings();
     return () => { listVersion.current++; detailVersion.current++; };
   }, [environment, environment ? services.loading : false]);
+
+  useEffect(() => {
+    if (isAdmin) void loadEmailSettings();
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!selected) return;
@@ -173,11 +178,12 @@ function FailedTaskList({ environment }: { environment: string }) {
     setLoading(true);
     setError(null);
     try {
+      const limit = parseLimit(nextQuery.limit, 50);
       const ids = services.services.filter((service) => service.status !== "disabled" && service.environment === environment && (!nextQuery.service_id || service.service_id === nextQuery.service_id)).map((service) => service.service_id);
-      const payload = environment ? await scopedResults(ids, nextQuery.cursor, Number(nextQuery.limit) || 50, (serviceId, cursor) => {
+      const payload = environment ? await scopedResults(ids, nextQuery.cursor, limit, (serviceId, cursor) => {
         if (version !== listVersion.current) return Promise.resolve({ items: [] });
         return fetchFailedTasks({ ...nextQuery, service_id: serviceId, cursor, limit: "50" });
-      }, (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks(nextQuery);
+      }, (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks({ ...nextQuery, limit: String(limit) });
       if (version !== listVersion.current) return;
       const visible = payload.items.filter((item) => !environment || services.servicesById.get(item.service_id)?.environment === environment);
       setReadErrors((payload.errors || []).map((item) => `${item.service_id || "Service"}: ${item.detail}`));
@@ -218,6 +224,10 @@ function FailedTaskList({ environment }: { environment: string }) {
     event.preventDefault();
     if (mutationLock.current) return;
     await load(query);
+  }
+
+  function canRecover(item: FailedTaskSummary) {
+    return supportsRecovery(services.servicesById.get(item.service_id), environment);
   }
 
   const recoveryFlags = selected && services.servicesById.get(selected.service_id)?.capabilities?.feature_flags;
@@ -285,7 +295,6 @@ function FailedTaskList({ environment }: { environment: string }) {
     if (!window.confirm(`Retry ${selected.failure_id} on ${selected.service_name || selected.service_id} (${services.servicesById.get(selected.service_id)?.environment || "unknown environment"})? Target queue: ${retryTargetQueue || selected.queue_name}. ${parsedOverride === undefined ? "Use retained payload." : "Replace payload with the JSON override."}`)) {
       return;
     }
-    setError(null);
     try {
       await retryFailedTask(selected.service_id, selected.failure_id, {
         target_queue: retryTargetQueue || selected.queue_name,
@@ -348,9 +357,8 @@ function FailedTaskList({ environment }: { environment: string }) {
     }
   }
 
-  function submitEmailBatchWait(event: FormEvent<HTMLFormElement>) {
+  function submitEmailBatchWait(event: FormEvent<HTMLFormElement>, max: number) {
     event.preventDefault();
-    const max = emailSettings?.max_batch_wait_seconds ?? 604800;
     const parsed = Number.parseInt(emailBatchWaitSeconds || "0", 10);
     const nextValue = Math.max(0, Math.min(max, Number.isFinite(parsed) ? parsed : 0));
     setEmailBatchWaitSeconds(String(nextValue));
@@ -393,7 +401,7 @@ function FailedTaskList({ environment }: { environment: string }) {
         {readErrors.length ? <NoticeBanner tone="error"><strong>{unavailable ? "Failed tasks unavailable" : "Partial results"}</strong><ul>{readErrors.map((message) => <li key={message}>{message}</li>)}</ul><button type="button" style={secondaryButtonStyle} disabled={loading || pending} onClick={() => void load(appliedQuery.current)}>Retry service reads</button></NoticeBanner> : null}
         {!loading && !items.length && !unavailable ? <p style={mutedTextStyle}>{nextCursor ? "No matches on this page in the selected scope. Continue to the next page." : "No failed tasks matched the current filters."}</p> : null}
         {isAdmin && checkedFailures.length > 0 ? <button type="button" style={secondaryButtonStyle} disabled={pending} onClick={() => void reviewSelected()}>Mark selected investigated ({checkedFailures.length}/20)</button> : null}
-        {isAdmin && recoveryItems.length > 0 ? <div className="studio-action-row"><button type="button" style={primaryButtonStyle} disabled={pending} onClick={() => navigate(`/recovery${environment ? `?environment=${encodeURIComponent(environment)}` : ""}`, { state: { recovery: { service_id: recoveryItems[0]?.service_id, failure_ids: recoveryItems.map((item) => item.failure_id) } } })}>Prepare recovery ({recoveryItems.length}/200)</button><button type="button" style={secondaryButtonStyle} onClick={() => setRecoveryItems([])}>Clear recovery selection</button><span className="studio-inline-meta">Recovery selection pins one service and environment.</span></div> : null}
+        {isAdmin && recoveryItems.length > 0 ? <div className="studio-action-row"><button type="button" style={primaryButtonStyle} disabled={pending || !recoveryItems.every(canRecover)} onClick={() => navigate(`/recovery${environment ? `?environment=${encodeURIComponent(environment)}` : ""}`, { state: { recovery: { service_id: recoveryItems[0]?.service_id, failure_ids: recoveryItems.map((item) => item.failure_id) } } })}>Prepare recovery ({recoveryItems.length}/200)</button><button type="button" style={secondaryButtonStyle} onClick={() => setRecoveryItems([])}>Clear recovery selection</button><span className="studio-inline-meta">Recovery selection pins one service and environment.</span></div> : null}
       </SectionCard>
 
       <div className={selected || detailLoading ? "failure-workspace failure-workspace--open" : "failure-workspace"}>
@@ -427,7 +435,20 @@ function FailedTaskList({ environment }: { environment: string }) {
                 </button>
               </div>
               {isAdmin ? <div className="studio-action-row">
-                <label className="studio-inline-meta"><input type="checkbox" aria-label={`Recover ${item.failure_id}`} checked={recoveryItems.some((entry) => entry.failure_id === item.failure_id && entry.service_id === item.service_id)} disabled={pending || recoveryItems.length >= 200 && !recoveryItems.some((entry) => entry.failure_id === item.failure_id) || Boolean(recoveryItems.length && recoveryItems[0]?.service_id !== item.service_id)} onChange={(event) => setRecoveryItems((current) => event.target.checked ? [...current, item] : current.filter((entry) => entry.failure_id !== item.failure_id))} /> Include in recovery plan</label>
+                <label className="studio-inline-meta">
+                  <input
+                    type="checkbox"
+                    aria-label={`Recover ${item.failure_id}`}
+                    checked={recoveryItems.some((entry) => sameFailure(entry, item))}
+                    disabled={pending || !canRecover(item) ||
+                      (recoveryItems.length >= 200 && !recoveryItems.some((entry) => sameFailure(entry, item))) ||
+                      Boolean(recoveryItems.length && recoveryItems[0].service_id !== item.service_id)}
+                    onChange={(event) => {
+                      const checked = event.target.checked;
+                      setRecoveryItems((current) => checked ? [...current, item] : current.filter((entry) => !sameFailure(entry, item)));
+                    }}
+                  /> Include in recovery plan
+                </label>
                 <label className="studio-inline-meta">
                   <input
                     type="checkbox"
@@ -478,7 +499,7 @@ function FailedTaskList({ environment }: { environment: string }) {
               }
             >
               <div className="studio-action-row">
-                <button type="button" style={secondaryButtonStyle} onClick={() => void copySelected(selected.body)}>
+                <button type="button" style={secondaryButtonStyle} disabled={selected.body == null} onClick={() => void copySelected(selected.body)}>
                   <StudioIcon name="copy" />
                   Copy Payload
                 </button>
@@ -520,7 +541,12 @@ function FailedTaskList({ environment }: { environment: string }) {
                 </p>
               ) : null}
               <div className="studio-detail-grid">
-                <section><h3>Payload</h3><InlineCodeBox label="Payload" value={JSON.stringify(selected.input_preview ?? selected.body ?? null, null, 2)} minHeight={160} /></section>
+                <section>
+                  <h3>{selected.input_preview != null ? "Payload preview" : "Payload"}</h3>
+                  {selected.input_preview != null || selected.body != null ? (
+                    <InlineCodeBox label={selected.input_preview != null ? "Payload preview" : "Payload"} value={JSON.stringify(selected.input_preview ?? selected.body, null, 2)} minHeight={160} />
+                  ) : <p>Payload unavailable.</p>}
+                </section>
                 <section><h3>Error and traceback</h3><InlineCodeBox label="Error and traceback" value={selected.traceback || selected.error_message || ""} minHeight={160} /></section>
                 <section><h3>Captured logs</h3><InlineCodeBox label="Captured logs" value={JSON.stringify(selected.last_logs || [], null, 2)} minHeight={160} /></section>
                 <section><h3>Metadata</h3><InlineCodeBox label="Metadata" value={JSON.stringify(selected.metadata || {}, null, 2)} minHeight={160} /></section>
@@ -548,7 +574,7 @@ function FailedTaskList({ environment }: { environment: string }) {
               </span>
               <span className="studio-inline-meta">Wait: {formatBatchWait(emailSettings.batch_wait_seconds)}</span>
             </div>
-            <form onSubmit={submitEmailBatchWait} className="studio-form-grid studio-form-grid--triple">
+            <form onSubmit={(event) => submitEmailBatchWait(event, emailSettings.max_batch_wait_seconds)} className="studio-form-grid studio-form-grid--triple">
               <input
                 type="range"
                 min={0}

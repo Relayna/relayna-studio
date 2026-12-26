@@ -33,6 +33,10 @@ describe("Reliability goals", () => {
     mount(); fireEvent.click(await screen.findByRole("button", { name: "Export rules & routing" }));
     expect(await screen.findByText("Deployment snippets (JSON / YAML compatible)")).toBeInTheDocument();
     expect(screen.getByText(/Saving a goal does not deploy rules/)).toBeInTheDocument();
+    vi.mocked(api.exportReliabilityGoal).mockRejectedValueOnce(new Error("Prometheus unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "Export rules & routing" }));
+    await screen.findByText(/Prometheus unavailable/);
+    expect(screen.queryByText(/Deployment snippets/)).not.toBeInTheDocument();
   });
   it("hides mutations for read-only users", async () => {
     state.isAdmin = false; mount(); await screen.findByText("Orders on time");
@@ -87,7 +91,10 @@ it("reports storage and delivery setup gaps and supports refresh after a load er
   mount(); expect(await screen.findByText("Error: Database unavailable")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Refresh delivery status" }));
   expect(await screen.findByText(/PostgreSQL required/)).toBeInTheDocument();
-  expect(screen.getByText("No goals in this scope")).toBeInTheDocument();
+  expect(screen.queryByText("No goals in this scope")).not.toBeInTheDocument();
+  vi.mocked(api.fetchReliabilityGoals).mockResolvedValueOnce({ ...data, items: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh delivery status" }));
+  expect(await screen.findByText("No goals in this scope")).toBeInTheDocument();
 });
 it("lets an operator configure objective boundaries and sees creation errors", async () => {
   vi.mocked(api.createReliabilityGoal).mockRejectedValue(new Error("Invalid recipients"));

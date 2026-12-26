@@ -39,6 +39,7 @@ beforeEach(() => {
     services: [cockpitService],
     loading: false,
     error: null,
+    updatedAt: new Date().toISOString(),
   } as ReturnType<typeof useStudioServices>);
   fetcher.mockResolvedValue(cockpitFixture());
 });
@@ -241,6 +242,7 @@ describe("queue and worker cockpit", () => {
     expect(
       await screen.findByText("No services in this scope"),
     ).toBeInTheDocument();
+    expect(screen.getByText("Scoped services").nextSibling).toHaveTextContent("0");
     await act(async () => {
       resolve(cockpitFixture());
     });
@@ -257,6 +259,8 @@ describe("queue and worker cockpit", () => {
       screen.getByText(/Registry unavailable: registry failed/),
     ).toBeInTheDocument();
     expect(screen.queryByText("No services in this scope")).not.toBeInTheDocument();
+    expect(screen.getByText("Scoped services").nextSibling).toHaveTextContent("Unknown");
+    expect(screen.getByText("Snapshots read").nextSibling).toHaveTextContent("0");
     expect(fetcher).not.toHaveBeenCalled();
   });
   it("automatically refreshes visible pages", async () => {
@@ -342,11 +346,12 @@ describe("queue and worker cockpit", () => {
     });
   });
   it("breaks trend paths for null samples and missing intervals", async () => {
-    const data = cockpitFixture();
     const now = Date.now();
+    const data = cockpitFixture(now);
     data.metrics!.series[0].points = [
       { timestamp: new Date(now - 150_000).toISOString(), value: 1 },
       { timestamp: new Date(now - 120_000).toISOString(), value: 2 },
+      { timestamp: "invalid", value: 999 },
       { timestamp: new Date(now - 90_000).toISOString(), value: null },
       { timestamp: new Date(now - 60_000).toISOString(), value: 1 },
       { timestamp: new Date(now).toISOString(), value: 2 },
@@ -356,6 +361,7 @@ describe("queue and worker cockpit", () => {
     const chart = await screen.findByRole("img", {
       name: /Retry trend per second/,
     });
+    expect(chart.querySelectorAll("circle")).toHaveLength(4);
     const path = chart.querySelector("path")!.getAttribute("d")!;
     expect((path.match(/M/g) || []).length).toBe(3);
     expect((path.match(/L/g) || []).length).toBe(1);
@@ -384,6 +390,30 @@ describe("queue and worker cockpit", () => {
     expect(
       await screen.findByText("Lease heartbeat stale"),
     ).toBeInTheDocument();
+  });
+  it.each([false, true])("uses explicit expiry for an unzoned lease (expired=%s)", async (expired) => {
+    const data = cockpitFixture();
+    const lease = data.workers[0].active_leases[0];
+    lease.expires_at = "2000-01-01T00:00:00";
+    lease.expired = expired;
+    fetcher.mockResolvedValue(data);
+    mount();
+    await screen.findByText(expired ? "Expired lease" : "Lease heartbeat stale");
+  });
+  it.each(["fresh", "partial"] as const)("ages %s pressure reports independently of observations", async (state) => {
+    vi.useFakeTimers();
+    const data = cockpitFixture();
+    data.sources.pressure.state = state;
+    data.sources.pressure.reported_at = new Date(Date.now() - 80_000).toISOString();
+    fetcher.mockResolvedValueOnce(data).mockImplementation(() => new Promise(() => {}));
+    mount();
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText("Drain estimate: Not draining")).toBeInTheDocument();
+    expect(screen.getByText("warning · fresh")).toBeInTheDocument();
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByText("Drain estimate: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("warning · stale")).toBeInTheDocument();
+    expect(screen.getByText(/Stale queue evidence/)).toBeInTheDocument();
   });
   it("expires worker source evidence independently while a refresh is pending", async () => {
     vi.useFakeTimers();

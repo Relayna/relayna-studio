@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { controlRecoveryPlan, createRecoveryPlan, fetchRecoveryPlan, fetchRecoveryPlans, previewRecovery } from "../api";
 import { useStudioAuth } from "../auth-context";
+import { supportsRecovery } from "../recovery-service";
 import { useStudioServices } from "../services-context";
 import type { RecoveryItem, RecoveryPlan, RecoveryPlanSummary, RecoveryPreview, RecoverySelection } from "../types";
 import { InlineCodeBox, NoticeBanner, SectionCard, formatTimestamp, inputStyle, primaryButtonStyle, secondaryButtonStyle } from "../ui";
@@ -40,7 +41,7 @@ export function RecoveryCenterPage() {
   const environment = params.get("environment") || "";
   const handoff = (location.state as { recovery?: Handoff } | null)?.recovery;
   const [serviceId, setServiceId] = useState(handoff?.service_id || "");
-  const [failureIds, setFailureIds] = useState(handoff?.failure_ids.join("\n") || "");
+  const [failureIds, setFailureIds] = useState<string[] | string>(handoff?.failure_ids ?? "");
   const [overrides, setOverrides] = useState("");
   const [interval, setIntervalSeconds] = useState("2");
   const [note, setNote] = useState("");
@@ -64,7 +65,14 @@ export function RecoveryCenterPage() {
   scope.current = `${planId || ""}:${environment}`;
 
   useEffect(() => { setPreview(null); setSelection(null); }, [serviceId, failureIds, overrides, interval, note, environment]);
-  useEffect(() => { setOffset(0); }, [environment]);
+  useEffect(() => {
+    setOffset(0);
+    setServiceId(handoff?.service_id || "");
+    setFailureIds(handoff?.failure_ids ?? "");
+    setOverrides("");
+    setIntervalSeconds("2");
+    setNote("");
+  }, [environment, handoff]);
   useEffect(() => {
     let active = true;
     const currentScope = `${planId || ""}:${environment}`;
@@ -112,16 +120,16 @@ export function RecoveryCenterPage() {
   }
 
   async function inspect() {
-    const service = services.servicesById.get(serviceId);
-    if (!service || environment && service.environment !== environment) throw new Error("Choose a service in the current environment.");
-    const ids = failureIds.split(/[\n,]/).map((id) => id.trim()).filter(Boolean);
+    if (!canPreview) return;
+    // The handoff contains opaque IDs. Separators apply only to manually entered text.
+    const ids = Array.isArray(failureIds) ? failureIds : failureIds.split(/[\n,]/).map((id) => id.trim()).filter(Boolean);
     if (!ids.length || ids.length > 200 || new Set(ids).size !== ids.length) throw new Error("Select 1–200 distinct failure IDs in batch order.");
     let custom: Record<string, { target_queue?: string; override_payload?: unknown }> = {};
     try { custom = overrides.trim() ? JSON.parse(overrides) : {}; }
     catch { throw new Error("Overrides must be a JSON object keyed by failure ID."); }
     if (!custom || typeof custom !== "object" || Array.isArray(custom) || Object.keys(custom).some((id) => !ids.includes(id))) throw new Error("Overrides must refer only to selected failure IDs.");
     if (!Number.isInteger(Number(interval)) || Number(interval) < 1 || Number(interval) > 60) throw new Error("Dispatch interval must be 1–60 seconds.");
-    const selected: RecoverySelection = { service_id: serviceId, environment: service.environment,
+    const selected: RecoverySelection = { service_id: serviceId, environment: scopedService.environment,
       items: ids.map((id) => ({ ...custom[id], failure_id: id })), interval_seconds: Number(interval), note };
     setPreview(null); setSelection(null);
     const currentScope = scope.current;
@@ -134,13 +142,19 @@ export function RecoveryCenterPage() {
     if (!plan) return;
     const id = plan.plan_id;
     const currentScope = scope.current;
-    const count = Number(batchCount);
+    const count = action === "batch" ? Number(batchCount) : 5;
     if (action === "batch" && (!Number.isInteger(count) || count < 1 || count > 200)) throw new Error("Batch size must be 1–200.");
-    const updated = await controlRecoveryPlan(id, action, action === "batch" || action === "stop" ? confirmationVersion : plan.version, count || 5);
+    const updated = await controlRecoveryPlan(id, action, action === "batch" || action === "stop" ? confirmationVersion : plan.version, count);
     if (scope.current === currentScope) { setPlan(updated); setConfirmation(null); }
   }
 
   const scopedService = services.servicesById.get(serviceId);
+  const canPreview = supportsRecovery(scopedService, environment);
+  const canSave = preview?.eligible && canPreview && scopedService.service_id === preview.service_id &&
+    scopedService.environment === preview.environment && scopedService.base_url === preview.base_url;
+  const planService = plan ? services.servicesById.get(plan.service_id) : undefined;
+  const canDispatch = plan && supportsRecovery(planService, plan.environment) &&
+    planService.base_url === plan.base_url;
   const pendingItems = plan?.items.filter((item) => item.dispatch_state === "pending") || [];
   const batch = pendingItems.slice(0, Number(batchCount) || 0);
   const outOfScope = Boolean(plan && environment && plan.environment !== environment);
@@ -155,19 +169,20 @@ export function RecoveryCenterPage() {
     {loading ? <p role="status">Loading recovery plans…</p> : null}
     {!planId && isAdmin ? <SectionCard title="Prepare a recovery plan" subtitle="One service and environment. Failure IDs and overrides are pinned when saved.">
       <fieldset disabled={pending} className="recovery-fields">
-        <label>Service<select aria-label="Recovery service" style={inputStyle} value={serviceId} onChange={(e) => setServiceId(e.target.value)}><option value="">Choose service</option>{services.services.filter((s) => !environment || s.environment === environment).map((s) => <option key={s.service_id} value={s.service_id}>{s.name} · {s.environment}</option>)}</select></label>
-        <p>Pinned environment: <strong>{scopedService?.environment || "Choose service"}</strong></p>
-        <label>Failure IDs in batch order<textarea style={inputStyle} value={failureIds} rows={5} onChange={(e) => setFailureIds(e.target.value)} placeholder="One failure ID per line" /></label>
+        <label>Service<select aria-label="Recovery service" style={inputStyle} value={serviceId} onChange={(e) => setServiceId(e.target.value)}><option value="">Choose service</option>{services.services.filter((s) => supportsRecovery(s, environment)).map((s) => <option key={s.service_id} value={s.service_id}>{s.name} · {s.environment}</option>)}</select></label>
+        <p>Pinned environment: <strong>{canPreview ? scopedService.environment : "Choose service"}</strong></p>
+        <label>Failure IDs in batch order<textarea style={inputStyle} value={Array.isArray(failureIds) ? failureIds.join("\n") : failureIds} rows={5} onChange={(e) => setFailureIds(e.target.value)} placeholder="One failure ID per line" /></label>
         <p className="studio-inline-meta">Put representative failures first. Each batch takes the next pending IDs in this exact order.</p>
         <label>Overrides by failure ID (optional JSON)<textarea style={inputStyle} rows={4} value={overrides} onChange={(e) => setOverrides(e.target.value)} placeholder={'{"failure-1":{"target_queue":"approved.stage","override_payload":{"task_id":"replacement-id"}}}'} /></label>
         <label>Seconds between dispatches<input type="number" min={1} max={60} style={inputStyle} value={interval} onChange={(e) => setIntervalSeconds(e.target.value)} /></label>
         <label>Operator note<input maxLength={1000} style={inputStyle} value={note} onChange={(e) => setNote(e.target.value)} /></label>
-        <button style={primaryButtonStyle} disabled={pending} onClick={() => void mutate(inspect)}>Preview cohort</button>
+        {!canPreview ? <p role="status">Choose an enabled service in this environment with failed-task detail and retry support.</p> : null}
+        <button style={primaryButtonStyle} disabled={pending || !canPreview} onClick={() => void mutate(inspect)}>Preview cohort</button>
       </fieldset>
       {preview ? <div className="studio-stack-sm">
         <p><strong>{preview.service_name} · {preview.environment}</strong> · {preview.items.length} pinned failures · one dispatch every {preview.interval_seconds}s</p>
         <p>{preview.base_url}</p><CohortItems service={preview.service_id} items={preview.items} />
-        <button style={primaryButtonStyle} disabled={pending || !preview.eligible} onClick={() => void mutate(async () => {
+        <button style={primaryButtonStyle} disabled={pending || !canSave} onClick={() => void mutate(async () => {
           if (!selection) return;
           const currentScope = scope.current;
           const saved = await createRecoveryPlan(selection, preview.preview_digest, requestId.current);
@@ -197,13 +212,14 @@ export function RecoveryCenterPage() {
         <p>Cohort recovery time: {plan.report.cohort_recovery_seconds == null ? "Not verified for the complete cohort" : `${plan.report.cohort_recovery_seconds.toFixed(1)} seconds`}</p>
         <p>Dispatch finished {formatTimestamp(plan.dispatch_finished_at)}. Evidence continues to be reconciled after dispatch finishes or stops.</p>
         {isAdmin && !outOfScope ? <fieldset disabled={pending} className="recovery-fields">
-          {plan.state === "ready" || plan.state === "paused" ? <div className="studio-action-row"><label>Next batch size<input style={inputStyle} type="number" min={1} max={Math.min(200, pendingItems.length) || 1} value={batchCount} onChange={(e) => { setBatchCount(e.target.value); setConfirmation(null); }} /></label><button style={primaryButtonStyle} disabled={!pendingItems.length} onClick={() => { setConfirmationVersion(plan.version); setConfirmation("batch"); }}>Review next batch</button><button style={secondaryButtonStyle} disabled={!pendingItems.length} onClick={() => { setBatchCount(String(pendingItems.length)); setConfirmationVersion(plan.version); setConfirmation("batch"); }}>Review remaining {pendingItems.length}</button></div> : null}
+          {!canDispatch && !["stopped", "completed"].includes(plan.state) ? <p role="status">New dispatch requires the pinned service and endpoint with failed-task detail and retry support.</p> : null}
+          {canDispatch && (plan.state === "ready" || plan.state === "paused") ? <div className="studio-action-row"><label>Next batch size<input style={inputStyle} type="number" min={1} max={Math.min(200, pendingItems.length) || 1} value={batchCount} onChange={(e) => { setBatchCount(e.target.value); setConfirmation(null); }} /></label><button style={primaryButtonStyle} disabled={!pendingItems.length} onClick={() => { setConfirmationVersion(plan.version); setConfirmation("batch"); }}>Review next batch</button><button style={secondaryButtonStyle} disabled={!pendingItems.length} onClick={() => { setBatchCount(String(pendingItems.length)); setConfirmationVersion(plan.version); setConfirmation("batch"); }}>Review remaining {pendingItems.length}</button></div> : null}
           <div className="studio-action-row">
             {plan.state === "running" ? <button style={secondaryButtonStyle} onClick={() => void mutate(() => control("pause"))}>Pause new dispatch</button> : null}
-            {plan.state === "paused" ? <button style={secondaryButtonStyle} disabled={plan.items.filter((i) => i.dispatch_state !== "pending").length >= plan.allowance} onClick={() => void mutate(() => control("resume"))}>Resume authorized batch</button> : null}
+            {canDispatch && plan.state === "paused" ? <button style={secondaryButtonStyle} disabled={plan.items.filter((i) => i.dispatch_state !== "pending").length >= plan.allowance} onClick={() => void mutate(() => control("resume"))}>Resume authorized batch</button> : null}
             {!["stopped", "completed"].includes(plan.state) ? <button style={secondaryButtonStyle} onClick={() => { setConfirmationVersion(plan.version); setConfirmation("stop"); }}>Stop new dispatch</button> : null}
           </div>
-          {confirmation ? <div className="studio-subcard recovery-item" role="group" aria-label="Confirm recovery action">
+          {confirmation && (confirmation === "stop" || canDispatch) ? <div className="studio-subcard recovery-item" role="group" aria-label="Confirm recovery action">
             {confirmation === "batch" ? <><strong>Authorize {batch.length} retries on {plan.service_name} ({plan.environment})?</strong><p>Inspect prior observed outcomes before releasing more. {plan.report.unknown_acceptance} requests have unknown acceptance.</p><p>Next failure IDs: {batch.map((i) => i.failure_id).join(", ")}</p><p>Target queues: {Array.from(new Set(batch.map((i) => i.target_queue))).join(", ")} · Payload overrides: {batch.filter((i) => i.override_payload != null).length}</p><button style={primaryButtonStyle} disabled={!batch.length} onClick={() => void mutate(() => control("batch"))}>Authorize batch</button></> : <><strong>Stop this plan’s new dispatch?</strong><p>Already claimed or accepted work continues. This cannot be undone for this plan.</p><button style={primaryButtonStyle} onClick={() => void mutate(() => control("stop"))}>Confirm stop</button></>}
             <button style={secondaryButtonStyle} onClick={() => setConfirmation(null)}>Cancel</button>
           </div> : null}

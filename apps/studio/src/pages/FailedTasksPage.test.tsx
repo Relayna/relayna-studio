@@ -12,16 +12,18 @@ const api = vi.hoisted(() => ({
   retryFailedTask: vi.fn(),
 }));
 vi.mock("../api", () => api);
+const auth = { isAdmin: true, user: { email: "admin@example.test" } };
 vi.mock("../auth-context", () => ({
-  useStudioAuth: () => ({ isAdmin: true, user: { email: "admin@example.test" } }),
+  useStudioAuth: () => auth,
 }));
+const payments = {
+  service_id: "payments", environment: "prod", status: "healthy", auth_mode: "internal_network",
+  capabilities: { supported_routes: ["failed_tasks.detail", "failed_tasks.investigate", "failed_tasks.retry", "failed_tasks.delete"] },
+};
 vi.mock("../services-context", () => ({
   useStudioServices: () => ({
-    services: [],
-    servicesById: new Map([["payments", {
-      environment: "prod",
-      capabilities: { supported_routes: ["failed_tasks.investigate", "failed_tasks.retry", "failed_tasks.delete"] },
-    }]]),
+    services: [payments],
+    servicesById: new Map([["payments", payments]]),
   }),
 }));
 
@@ -32,15 +34,17 @@ function failure(id: string) {
   };
 }
 
-function mount() {
+function mount(path = "/failed-tasks") {
   vi.spyOn(window, "confirm").mockReturnValue(true);
-  render(<MemoryRouter><FailedTasksPage /></MemoryRouter>);
+  return render(<MemoryRouter initialEntries={[path]}><FailedTasksPage /></MemoryRouter>);
 }
 
 const view = () => screen.findAllByRole("button", { name: /^View/ });
 const apply = () => fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
 
 afterEach(() => {
+  auth.isAdmin = true;
+  payments.status = "healthy";
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -78,6 +82,54 @@ describe("Failed task identity", () => {
       expect(second).toHaveFocus();
       expect(second).toHaveAttribute("aria-pressed", "false");
     }
+  });
+
+  it("blocks recovery when a service is missing or becomes disabled after selection", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A"), { ...failure("B"), service_id: "unknown" }] });
+    mount();
+    fireEvent.click(await screen.findByLabelText("Recover A"));
+    expect(screen.getByRole("button", { name: /Prepare recovery/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear recovery selection" }));
+    expect(screen.getByLabelText("Recover B")).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("Recover A"));
+    payments.status = "disabled";
+    fireEvent.change(screen.getByPlaceholderText("Task id"), { target: { value: "test" } });
+    expect(screen.getByLabelText("Recover A")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Prepare recovery/ })).toBeDisabled();
+  });
+
+  it("skips email settings for readonly users and distinguishes previews from complete payloads", async () => {
+    auth.isAdmin = false;
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] });
+    api.fetchFailedTaskDetail.mockResolvedValueOnce({ ...failure("A"), input_preview: { truncated: true } });
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByRole("heading", { name: "Payload preview" });
+    expect(screen.getByRole("button", { name: "Copy Payload" })).toBeDisabled();
+    expect(screen.queryByLabelText("Recover A")).not.toBeInTheDocument();
+    expect(api.fetchFailedTaskEmailSettings).not.toHaveBeenCalled();
+  });
+
+  it("caps global reads at the server limit", async () => {
+    api.fetchFailedTasks.mockResolvedValue({ items: [failure("A")] });
+    mount();
+    await view();
+    fireEvent.change(screen.getByLabelText("Page size"), { target: { value: "9999" } });
+    apply();
+    await view();
+    expect(api.fetchFailedTasks).toHaveBeenLastCalledWith(expect.objectContaining({ limit: "200" }));
+  });
+
+  it("advances scoped pagination by one row for a negative page size", async () => {
+    api.fetchFailedTasks.mockResolvedValue({ items: [failure("A"), failure("B")] });
+    mount("/failed-tasks?environment=prod");
+    await view();
+    fireEvent.change(screen.getByLabelText("Page size"), { target: { value: "-1" } });
+    apply();
+    await screen.findByLabelText("Select A");
+    expect(screen.queryByLabelText("Select B")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load Next Page" }));
+    await screen.findByLabelText("Select B");
   });
 
   it("counts collapsed criteria and only offers bulk actions for a selection", async () => {
