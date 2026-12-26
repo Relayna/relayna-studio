@@ -237,7 +237,9 @@ class _StudioLifespan:
             registry_store = (
                 PostgresServiceRegistryStore(database)
                 if database is not None
-                else RedisServiceRegistryStore(redis, prefix=self._registry_prefix)
+                else RedisServiceRegistryStore(
+                    redis, prefix=self._registry_prefix, health_prefix=self._health_store_prefix
+                )
             )
             search_store = (
                 PostgresStudioSearchStore(database)
@@ -289,7 +291,9 @@ class _StudioLifespan:
             health_store = (
                 PostgresStudioHealthStore(database)
                 if database is not None
-                else RedisStudioHealthStore(redis, prefix=self._health_store_prefix)
+                else RedisStudioHealthStore(
+                    redis, prefix=self._health_store_prefix, registry_prefix=self._registry_prefix
+                )
             )
             search_service = StudioSearchService(
                 registry_service=registry_service,

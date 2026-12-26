@@ -7,6 +7,7 @@ import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
+from redis_transaction import RedisTransactions
 from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
 from relayna_studio.events import RedisStudioEventStore, StudioEventEnvelope, StudioEventStream, StudioPullSyncWorker
 
@@ -101,7 +102,7 @@ class FakePipeline:
         return results
 
 
-class FakeRedis:
+class FakeRedis(RedisTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:

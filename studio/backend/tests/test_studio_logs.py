@@ -8,6 +8,7 @@ import relayna_studio.app as studio_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from redis_transaction import RedisTransactions
 from relayna_studio import (
     CreateServiceRequest,
     LokiLogConfig,
@@ -26,7 +27,7 @@ from relayna_studio import (
 )
 
 
-class FakeRedis:
+class FakeRedis(RedisTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:

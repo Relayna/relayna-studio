@@ -8,6 +8,7 @@ import pytest
 import relayna_studio.app as studio_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from redis_transaction import RedisTransactions
 from relayna_studio import (
     CreateServiceRequest,
     HttpCapabilityFetcher,
@@ -25,7 +26,7 @@ from relayna_studio import (
 from relayna.api import AliasConfigSummary, CapabilityDocument, CapabilityServiceMetadata
 
 
-class FakeRedis:
+class FakeRedis(RedisTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:
@@ -710,3 +711,24 @@ async def test_registry_list_hydrates_records_with_one_batch_read() -> None:
     assert redis.get_calls == 0
     assert len(redis.mget_calls) == 1
     assert len(redis.mget_calls[0]) == 2
+
+
+@pytest.mark.asyncio
+async def test_legacy_redis_records_without_revisions_still_check_the_fetched_binding() -> None:
+    from relayna_studio.registry import _ServiceChangedError
+
+    redis = FakeRedis()
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(store=store, capability_fetcher=FakeCapabilityFetcher(make_capability_document()))
+    original = make_record()
+    key = store._record_key(original.service_id)
+    await redis.set(key, original.model_dump_json())
+    source, capabilities = await registry.fetch_capability_document(original.service_id)
+
+    # A previous Studio version can still write unversioned records during rollout.
+    replacement = make_record(base_url="https://replacement.test")
+    await redis.set(key, replacement.model_dump_json())
+    with pytest.raises(_ServiceChangedError):
+        await registry.store_capability_document(source, capabilities, mark_healthy=True)
+    assert await store.get(original.service_id) == replacement
+    assert (await registry.refresh_service(original.service_id)).status == ServiceStatus.HEALTHY

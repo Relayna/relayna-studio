@@ -8,6 +8,7 @@ import pytest
 import relayna_studio.app as studio_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from redis_transaction import RedisTransactions
 from relayna_studio import (
     CapabilityRefreshError,
     RedisServiceRegistryStore,
@@ -77,7 +78,7 @@ class FakePipeline:
         return results
 
 
-class FakeRedis:
+class FakeRedis(RedisTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:
@@ -775,7 +776,7 @@ async def test_health_build_batches_stored_health_and_activity_reads() -> None:
     fallback_records = await fallback_health.build_service_records(services)
     assert [record.service_id for record in fallback_records] == ["billing-api", "payments-api"]
 
-    disabled = make_record(service_id="disabled-api", status=ServiceStatus.DISABLED)
+    disabled = await registry_store.create(make_record(service_id="disabled-api", status=ServiceStatus.DISABLED))
 
     class DisabledRegistry:
         async def list_services(self) -> list[ServiceRecord]:

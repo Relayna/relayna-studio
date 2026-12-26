@@ -16,13 +16,14 @@ from relayna.api import HEALTH_WORKERS_ROUTE_ID, CapabilityDocument, WorkerHeart
 
 from .events import RedisStudioEventStore, StudioServiceActivitySnapshot
 from .registry import (
-    CapabilityRefreshError,
     OutboundUrlPolicyError,
+    RedisServiceRegistryStore,
     ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     ServiceStatus,
     StudioOutboundUrlPolicy,
+    _ServiceChangedError,
 )
 
 if TYPE_CHECKING:
@@ -136,7 +137,7 @@ class StudioServiceHealthStore(Protocol):
     async def get_health(self, service_id: str) -> StudioServiceHealthDocument | None: ...
 
     async def set_health(
-        self, service_id: str, document: StudioServiceHealthDocument
+        self, service_id: str, document: StudioServiceHealthDocument, *, expected: ServiceRecord | None = None
     ) -> StudioServiceHealthDocument: ...
 
 
@@ -145,7 +146,8 @@ class StudioServiceActivityReader(Protocol):
 
 
 class RedisStudioHealthStore:
-    def __init__(self, redis: Any, *, prefix: str = "studio:health") -> None:
+    def __init__(self, redis: Any, *, prefix: str = "studio:health", registry_prefix: str = "studio:services") -> None:
+        self._registry = RedisServiceRegistryStore(redis, prefix=registry_prefix)
         self._redis = redis
         self._prefix = prefix
 
@@ -161,8 +163,25 @@ class RedisStudioHealthStore:
         except ValidationError:
             return None
 
-    async def set_health(self, service_id: str, document: StudioServiceHealthDocument) -> StudioServiceHealthDocument:
-        await self._redis.set(self._key(service_id), document.model_dump_json())
+    async def set_health(
+        self, service_id: str, document: StudioServiceHealthDocument, *, expected: ServiceRecord | None = None
+    ) -> StudioServiceHealthDocument:
+        if expected is None:
+            await self._redis.set(self._key(service_id), document.model_dump_json())
+            return document
+
+        key = self._registry._record_key(service_id)
+
+        async def write(pipe: Any) -> None:
+            raw = await pipe.get(key)
+            if raw is None:
+                raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+            existing = self._registry._decode_record(raw)
+            expected._check_revision(existing._revision, existing._binding)
+            pipe.multi()
+            pipe.set(self._key(service_id), document.model_dump_json())
+
+        await self._redis.transaction(write, key)
         return document
 
     async def _get_health_many(self, service_ids: list[str]) -> list[StudioServiceHealthDocument | None]:
@@ -194,12 +213,8 @@ class StudioHealthRefreshService:
     worker_heartbeat_stale_after_seconds: int = 90
 
     async def get_health(self, service_id: str) -> StudioServiceHealthDocument:
-        service, stored, snapshot = await asyncio.gather(
-            self.registry_service.get_service(service_id),
-            self.health_store.get_health(service_id),
-            self.activity_reader.get_service_activity_snapshot(service_id),
-        )
-        return self._materialize_document(service, snapshot, stored)
+        service = await self.registry_service.get_service(service_id)
+        return await self._build_health_document(service)
 
     async def build_service_record(self, service: ServiceRecord) -> ServiceRecord:
         health = await self._build_health_document(service)
@@ -253,9 +268,9 @@ class StudioHealthRefreshService:
         return self._materialize_document(service, snapshot, stored)
 
     async def refresh_health(
-        self, service_id: str, *, use_cached_capabilities: bool = False
+        self, service_id: str, *, refreshed: ServiceRecord | None = None
     ) -> StudioServiceHealthDocument:
-        service = await self.registry_service.get_service(service_id)
+        service = refreshed or await self.registry_service.get_service(service_id)
         snapshot = await self.activity_reader.get_service_activity_snapshot(service.service_id)
         previous = await self.health_store.get_health(service.service_id)
         now = _utcnow()
@@ -270,24 +285,21 @@ class StudioHealthRefreshService:
         capability_document = self._capability_document(service)
         if service.status == ServiceStatus.DISABLED:
             document = self._materialize_document(service, snapshot, current, now=now)
-            await self.health_store.set_health(service.service_id, document)
+            await self.health_store.set_health(service.service_id, document, expected=service)
             if self.search_indexer is not None:
                 await self.search_indexer.upsert_service_document(service, health_status=document.overall_status.value)
             return document
 
-        if use_cached_capabilities:
+        if refreshed is not None:
             current.http_status = HttpStatusSummary(state=StudioHttpReachability.REACHABLE, checked_at=now)
             current.capability_status.checked_at = now
-            if service.last_seen_at is not None:
-                current.capability_status.last_successful_at = service.last_seen_at
-            if current.capability_status.last_successful_at is None:
-                current.capability_status.last_successful_at = now
+            current.capability_status.last_successful_at = service.last_seen_at
             current.capability_status.error_detail = None
         else:
             try:
-                _, fetched = await self.registry_service.fetch_capability_document(service.service_id)
+                fetched = await self.registry_service._fetch_for_record(service)
                 service = await self.registry_service.store_capability_document(
-                    service.service_id,
+                    service,
                     fetched,
                     mark_healthy=False,
                 )
@@ -296,7 +308,9 @@ class StudioHealthRefreshService:
                 current.capability_status.checked_at = now
                 current.capability_status.last_successful_at = now
                 current.capability_status.error_detail = None
-            except (CapabilityRefreshError, ServiceNotFoundError, Exception) as exc:
+            except (_ServiceChangedError, ServiceNotFoundError):
+                raise
+            except Exception as exc:
                 current.http_status = HttpStatusSummary(
                     state=StudioHttpReachability.UNREACHABLE,
                     checked_at=now,
@@ -322,7 +336,7 @@ class StudioHealthRefreshService:
             current.worker_health = WorkerHealthSummary(state=WorkerHealthState.UNSUPPORTED)
 
         document = self._materialize_document(service, snapshot, current, now=now)
-        await self.health_store.set_health(service.service_id, document)
+        await self.health_store.set_health(service.service_id, document, expected=service)
         if self.search_indexer is not None:
             await self.search_indexer.upsert_service_document(service, health_status=document.overall_status.value)
         return document
@@ -346,7 +360,7 @@ class StudioHealthRefreshService:
         try:
             if service.status == ServiceStatus.DISABLED:
                 document = await self._build_health_document(service)
-                await self.health_store.set_health(service.service_id, document)
+                await self.health_store.set_health(service.service_id, document, expected=service)
                 return
             await self.refresh_health(service.service_id)
         except Exception:
@@ -593,6 +607,8 @@ def create_studio_health_router(
     async def refresh_service_health(service_id: str) -> StudioServiceHealthDocument:
         try:
             return await health_service.refresh_health(service_id)
+        except _ServiceChangedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ServiceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
