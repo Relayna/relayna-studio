@@ -61,7 +61,12 @@ from relayna_studio.database import (
     services,
     task_projections,
 )
-from relayna_studio.events import StudioEventEnvelope, StudioPullSyncWorker
+from relayna_studio.events import (
+    RedisStudioEventStore,
+    StudioEventEnvelope,
+    StudioEventIngestService,
+    StudioPullSyncWorker,
+)
 from relayna_studio.failed_task_notifications import FailedTaskEmailNotificationWorker
 from relayna_studio.health import (
     CapabilityHealthState,
@@ -94,6 +99,7 @@ from relayna_studio.search import (
     StudioServiceSearchDocument,
     StudioServiceSearchQuery,
     StudioTaskSearchDocument,
+    StudioTaskSearchQuery,
     _encode_cursor,
 )
 from sqlalchemy import delete, func, select, text, update
@@ -569,8 +575,12 @@ async def test_postgres_search_bulk_loads_and_deletes_task_projections(database:
     assert {document.task_id for document in loaded} == {document.task_id for document in documents}
     assert sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == 1
 
-    await store.delete_task_documents(["invalid"])
-    await store.delete_task_documents([document.document_id for document in documents])
+    assert await store.delete_task_documents(["invalid"]) == 0
+    ids = [document.document_id for document in documents]
+    await store.set_task_document(documents[0].model_copy(update={"expires_at": "2020-01-01T00:00:00Z"}))
+    assert await store.delete_task_documents(ids, expired_only=True) == 1
+    assert await store.list_task_document_ids() == set(ids[1:])
+    assert await store.delete_task_documents(ids) == 2
     assert await store.list_task_document_ids() == set()
 
 
@@ -1771,6 +1781,61 @@ async def _contention_versions(database: StudioDatabase) -> dict[str, str]:
     async with database.sessions() as session:
         rows = (await session.execute(text("SELECT task_id, xmin::text FROM studio_task_search_projections"))).all()
     return dict(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["postgres", "redis"])
+async def test_late_event_preserves_latest_task_state_and_filters(database: StudioDatabase, redis: Redis, backend: str):
+    registry, _, search = await _contention_search(database, redis)
+    if backend == "redis":
+        search.store = RedisStudioSearchStore(redis)
+        search.event_store = RedisStudioEventStore(redis)
+    latest = event_envelope()
+    older = event_envelope(cursor="2-0", event_id="event-2", timestamp="2026-08-19T11:00:00Z")
+    older.event = older.event.model_copy(
+        update={"event_type": "status.processing", "payload": {"status": "processing", "stage": "authorize"}}
+    )
+    async with AsyncClient() as client:
+        ingest = StudioEventIngestService(registry, search.event_store, client, search if backend == "redis" else None)
+        assert (await ingest.ingest_events([latest, older])).inserted == 2
+
+    results = await search.search_tasks(StudioTaskSearchQuery(status="failed", stage="charge"))
+    assert results.count == 1
+    task = results.items[0]
+    assert (task.status, task.stage, task.latest_event_type) == ("failed", "charge", latest.event.event_type)
+    assert task.first_seen_at == older.event.timestamp
+    assert task.last_seen_at == task.latest_event_at == latest.event.timestamp
+    assert (await search.search_tasks(StudioTaskSearchQuery(status="processing"))).count == 0
+    assert (await search.search_tasks(StudioTaskSearchQuery(stage="authorize"))).count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["prune", "search"])
+async def test_redis_expiry_preserves_a_task_refreshed_after_read(database: StudioDatabase, redis: Redis, cleanup: str):
+    _, _, search = await _contention_search(database, redis)
+    store = RedisStudioSearchStore(redis)
+    search.store = store
+    expired = _contention_task("live", expires_at=datetime.now(UTC) - timedelta(minutes=1))
+    fresh = expired.model_copy(update={"expires_at": "2099-01-01T00:00:00Z", "status": "completed", "stage": "sent"})
+    await store.set_task_document(expired)
+    read = store.get_task_document if cleanup == "prune" else store.get_task_documents
+
+    async def refresh_after_read(key):
+        snapshot = await read(key)
+        await RedisStudioSearchStore(redis).set_task_document(fresh)
+        return snapshot
+
+    with patch.object(store, read.__name__, side_effect=refresh_after_read):
+        if cleanup == "prune":
+            assert await search.prune_expired_task_documents() == 0
+        else:
+            await search.search_tasks(StudioTaskSearchQuery(task_id="live"))
+
+    assert await store.get_task_document(fresh.document_id) == fresh
+    assert await store.list_task_document_ids() == {fresh.document_id}
+    assert await store.list_task_document_ids_for_service(fresh.service_id) == {fresh.document_id}
+    results = await search.search_tasks(StudioTaskSearchQuery(task_id="live", status="completed", stage="sent"))
+    assert results.items == [fresh]
 
 
 @pytest.mark.asyncio

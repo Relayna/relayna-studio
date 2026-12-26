@@ -5,6 +5,7 @@ import base64
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
+import fakeredis.aioredis
 import httpx
 import pytest
 from pydantic import ValidationError
@@ -1288,7 +1289,7 @@ async def test_registry_store_update_delete_duplicate_and_indexer_edges() -> Non
 @pytest.mark.asyncio
 async def test_search_service_filter_expiry_and_fallback_edges() -> None:
     assert search._earlier_iso(None, "2026-01-01T00:00:00Z") == "2026-01-01T00:00:00Z"
-    redis_store = search.RedisStudioSearchStore(FakeRedis())
+    redis_store = search.RedisStudioSearchStore(fakeredis.aioredis.FakeRedis())
     assert await redis_store.list_service_document_ids_for_filter("status", "healthy") == set()
     await redis_store.delete_task_documents(["missing"])
 
@@ -1332,7 +1333,7 @@ async def test_search_service_filter_expiry_and_fallback_edges() -> None:
     store.get_task_documents.return_value = {expired.document_id: expired}
     loaded = await service._load_task_documents([expired.document_id, "missing"])
     assert loaded == []
-    store.delete_task_documents.assert_awaited_once_with([expired.document_id])
+    store.delete_task_documents.assert_awaited_once_with([expired.document_id], expired_only=True)
 
     registry_service.list_services.return_value = [make_event_record(service_id="svc")]
     fallback = search.StudioSearchService(

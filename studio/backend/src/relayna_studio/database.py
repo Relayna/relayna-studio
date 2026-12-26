@@ -82,7 +82,7 @@ from .events import (
 from .failed_task_notifications import FailedTaskEmailRuntimeSettings, _normalize_batch_wait_seconds
 from .health import StudioServiceHealthDocument
 from .registry import DuplicateServiceError, ServiceNotFoundError, ServiceRecord
-from .search import StudioServiceSearchDocument, StudioTaskSearchDocument, StudioTaskSearchQuery
+from .search import StudioServiceSearchDocument, StudioTaskSearchDocument, StudioTaskSearchQuery, _project_task_field
 
 LOGGER = logging.getLogger(__name__)
 EXPECTED_SCHEMA_REVISION = "0003_recovery"
@@ -813,8 +813,12 @@ async def _upsert_task_projection(
         "service_name": service_name,
         "environment": environment,
         "correlation_id": event.correlation_id or (row["correlation_id"] if row else None),
-        "status": _optional_text(event.payload.get("status")) or (row["status"] if row else None),
-        "stage": _optional_text(event.payload.get("stage")) or (row["stage"] if row else None),
+        "status": _project_task_field(
+            row["status"] if row else None, _optional_text(event.payload.get("status")), use_event_as_latest
+        ),
+        "stage": _project_task_field(
+            row["stage"] if row else None, _optional_text(event.payload.get("stage")), use_event_as_latest
+        ),
         "first_seen_at": first_seen,
         "last_seen_at": last_seen,
         "latest_event_type": event.event_type if use_event_as_latest or row is None else row["latest_event_type"],
@@ -1280,7 +1284,7 @@ class PostgresStudioSearchStore:
                 )
             )
 
-    async def delete_task_documents(self, document_ids: list[str]) -> None:
+    async def delete_task_documents(self, document_ids: list[str], *, expired_only: bool = False) -> int:
         from .search import _decode_cursor
 
         identities: list[tuple[str, str]] = []
@@ -1294,15 +1298,19 @@ class PostgresStudioSearchStore:
             if service_id is not None and task_id is not None:
                 identities.append((service_id, task_id))
         if not identities:
-            return
+            return 0
+        statement = delete(task_projections)
+        if expired_only:
+            statement = statement.where(task_projections.c.expires_at <= _utcnow())
+        removed = 0
         async with self.database.transaction() as session:
             for offset in range(0, len(identities), self._bulk_fetch_size):
                 chunk = identities[offset : offset + self._bulk_fetch_size]
-                await session.execute(
-                    delete(task_projections).where(
-                        tuple_(task_projections.c.service_id, task_projections.c.task_id).in_(chunk)
-                    )
+                result = await session.execute(
+                    statement.where(tuple_(task_projections.c.service_id, task_projections.c.task_id).in_(chunk))
                 )
+                removed += int(getattr(result, "rowcount", 0) or 0)
+        return removed
 
     async def _prune_expired_task_documents(self) -> int:
         cutoff = _utcnow()

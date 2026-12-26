@@ -215,7 +215,7 @@ class StudioSearchStore(Protocol):
 
     async def delete_task_document(self, document_id: str) -> None: ...
 
-    async def delete_task_documents(self, document_ids: list[str]) -> None: ...
+    async def delete_task_documents(self, document_ids: list[str], *, expired_only: bool = False) -> int: ...
 
     async def list_task_document_ids(self) -> set[str]: ...
 
@@ -270,18 +270,12 @@ class RedisStudioSearchStore:
         document_id = document.document_id
         previous = await self.get_task_document(document_id)
         if previous is not None:
-            await self._remove_task_indexes(previous)
+            for key in self._task_index_keys(previous):
+                await self._redis.srem(key, document_id)
         await self._redis.set(self._task_doc_key(document_id), document.model_dump_json())
         await self._redis.sadd(self._task_all_key(), document_id)
-        await self._redis.sadd(self._task_service_members_key(document.service_id), document_id)
-        await self._redis.sadd(self._task_filter_key("service_id", document.service_id), document_id)
-        if document.correlation_id:
-            await self._redis.sadd(self._task_filter_key("correlation_id", document.correlation_id), document_id)
-        if document.status:
-            await self._redis.sadd(self._task_filter_key("status", document.status), document_id)
-        if document.stage:
-            await self._redis.sadd(self._task_filter_key("stage", document.stage), document_id)
-        await self._redis.sadd(self._task_filter_key("task_id", document.task_id), document_id)
+        for key in self._task_index_keys(document):
+            await self._redis.sadd(key, document_id)
 
     async def _update_task_service_metadata(self, document: StudioTaskSearchDocument, changes: dict[str, str]) -> None:
         # None of these fields participate in task indexes. Watch the document so a
@@ -302,15 +296,32 @@ class RedisStudioSearchStore:
         await self._redis.transaction(update_metadata, key)
 
     async def delete_task_document(self, document_id: str) -> None:
-        existing = await self.get_task_document(document_id)
-        if existing is not None:
-            await self._remove_task_indexes(existing)
-        await self._redis.delete(self._task_doc_key(document_id))
-        await self._redis.srem(self._task_all_key(), document_id)
+        await self.delete_task_documents([document_id])
 
-    async def delete_task_documents(self, document_ids: list[str]) -> None:
+    async def delete_task_documents(self, document_ids: list[str], *, expired_only: bool = False) -> int:
+        removed = 0
         for document_id in document_ids:
-            await self.delete_task_document(document_id)
+            removed += await self._delete_task_document(document_id, expired_only=expired_only)
+        return removed
+
+    async def _delete_task_document(self, document_id: str, *, expired_only: bool) -> bool:
+        key = self._task_doc_key(document_id)
+
+        async def remove(pipe: Any) -> None:
+            # WATCH retries the expiry check if ingestion replaces the candidate before EXEC.
+            payload = await pipe.get(key)
+            current = StudioTaskSearchDocument.model_validate_json(payload) if payload is not None else None
+            if expired_only and current is not None and not _document_expired(current):
+                return
+            pipe.multi()
+            if current is not None:
+                for index in self._task_index_keys(current):
+                    pipe.srem(index, document_id)
+            pipe.delete(key)
+            pipe.srem(self._task_all_key(), document_id)
+
+        # DEL and SREM each report whether they removed anything.
+        return any(await self._redis.transaction(remove, key))
 
     async def list_task_document_ids(self) -> set[str]:
         return _decode_members(await self._redis.smembers(self._task_all_key()))
@@ -368,17 +379,12 @@ class RedisStudioSearchStore:
     async def list_service_document_ids_for_token(self, token: str) -> set[str]:
         return _decode_members(await self._redis.smembers(self._service_token_key(token)))
 
-    async def _remove_task_indexes(self, document: StudioTaskSearchDocument) -> None:
-        document_id = document.document_id
-        await self._redis.srem(self._task_service_members_key(document.service_id), document_id)
-        await self._redis.srem(self._task_filter_key("service_id", document.service_id), document_id)
-        await self._redis.srem(self._task_filter_key("task_id", document.task_id), document_id)
-        if document.correlation_id:
-            await self._redis.srem(self._task_filter_key("correlation_id", document.correlation_id), document_id)
-        if document.status:
-            await self._redis.srem(self._task_filter_key("status", document.status), document_id)
-        if document.stage:
-            await self._redis.srem(self._task_filter_key("stage", document.stage), document_id)
+    def _task_index_keys(self, document: StudioTaskSearchDocument) -> Iterable[str]:
+        yield self._task_service_members_key(document.service_id)
+        for field_name in ("service_id", "task_id", "correlation_id", "status", "stage"):
+            value = getattr(document, field_name)
+            if value:
+                yield self._task_filter_key(field_name, value)
 
     async def _remove_service_indexes(self, document: StudioServiceSearchDocument) -> None:
         await self._redis.srem(self._service_filter_key("environment", document.environment), document.service_id)
@@ -449,8 +455,7 @@ class StudioSearchService(StudioSearchIndexer):
         for document_id in await self.store.list_task_document_ids():
             document = await self.store.get_task_document(document_id)
             if document is None or _document_expired(document):
-                await self.store.delete_task_document(document_id)
-                removed += 1
+                removed += await self.store.delete_task_documents([document_id], expired_only=True)
         return removed
 
     async def upsert_service_document(self, service: ServiceRecord, *, health_status: str | None = None) -> None:
@@ -503,7 +508,8 @@ class StudioSearchService(StudioSearchIndexer):
         last_seen_at = _later_iso(current.last_seen_at, next_timestamp)
         latest_event_at = current.latest_event_at
         latest_event_type = current.latest_event_type
-        if _is_not_earlier(next_timestamp, current.latest_event_at):
+        use_event_as_latest = _is_not_earlier(next_timestamp, current.latest_event_at)
+        if use_event_as_latest:
             latest_event_at = _isoformat(_parse_datetime(next_timestamp))
             latest_event_type = event.event_type
         document = current.model_copy(
@@ -511,8 +517,8 @@ class StudioSearchService(StudioSearchIndexer):
                 "service_name": service.name,
                 "environment": service.environment,
                 "correlation_id": event.correlation_id or current.correlation_id,
-                "status": status_value if status_value is not None else current.status,
-                "stage": stage_value if stage_value is not None else current.stage,
+                "status": _project_task_field(current.status, status_value, use_event_as_latest),
+                "stage": _project_task_field(current.stage, stage_value, use_event_as_latest),
                 "first_seen_at": first_seen_at,
                 "last_seen_at": last_seen_at,
                 "latest_event_type": latest_event_type,
@@ -647,7 +653,7 @@ class StudioSearchService(StudioSearchIndexer):
                 expired_ids.append(document_id)
                 continue
             items.append(document)
-        await self.store.delete_task_documents(expired_ids)
+        await self.store.delete_task_documents(expired_ids, expired_only=True)
         return items
 
     async def _load_service_documents(self, service_ids: list[str]) -> dict[str, StudioServiceSearchDocument]:
@@ -666,6 +672,8 @@ class StudioSearchService(StudioSearchIndexer):
             except ServiceNotFoundError:
                 return []
 
+        requested_task_id = _normalize_optional_string(query.task_id)
+        requested_correlation_id = _normalize_optional_string(query.correlation_id)
         documents_by_id: dict[str, StudioTaskSearchDocument] = {}
         for service in services:
             if service.log_config is None:
@@ -675,7 +683,6 @@ class StudioSearchService(StudioSearchIndexer):
                 continue
             for entry in logs.items:
                 message_fields = _json_log_fields(entry.message)
-                requested_correlation_id = _normalize_optional_string(query.correlation_id)
                 entry_correlation_id = _normalize_optional_string(entry.correlation_id)
                 message_correlation_id = _message_field(message_fields, "correlation_id")
                 if requested_correlation_id is not None and requested_correlation_id not in {
@@ -683,13 +690,17 @@ class StudioSearchService(StudioSearchIndexer):
                     message_correlation_id,
                 }:
                     continue
-                task_id = (
-                    _normalize_optional_string(query.task_id)
-                    or _normalize_optional_string(entry.task_id)
-                    or _message_field(message_fields, "task_id")
+                # A Loki text filter also returns partial matches. Only fall back to
+                # the requested ID when neither label nor JSON identifies another task.
+                identifiers = (
+                    requested_task_id,
+                    _normalize_optional_string(entry.task_id),
+                    _message_field(message_fields, "task_id"),
                 )
-                if task_id is None:
+                task_ids = {value for value in identifiers if value is not None}
+                if len(task_ids) != 1:
                     continue
+                task_id = task_ids.pop()
                 document_id = _task_document_id(service.service_id, task_id)
                 timestamp = entry.timestamp
                 existing = documents_by_id.get(document_id)
@@ -959,6 +970,13 @@ def _normalize_optional_string(value: Any) -> str | None:
         return None
     normalized = str(value).strip()
     return normalized or None
+
+
+def _project_task_field(current: str | None, incoming: str | None, is_latest: bool) -> str | None:
+    # Late events can fill missing evidence, but cannot replace a known state.
+    if is_latest:
+        return incoming or current
+    return current or incoming
 
 
 def _is_not_earlier(left: str | None, right: str | None) -> bool:
