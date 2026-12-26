@@ -570,6 +570,13 @@ The production image is built from the repo root:
 docker build -f apps/studio/Dockerfile -t relayna-studio-frontend .
 ```
 
+On a busy development host, use
+`RAYON_NUM_THREADS=1 make -C apps/studio docker-build` to limit the bundler's
+Rayon thread pool. This does not cap Docker or Node as a whole. Leave the
+variable unset for the default parallelism. The build excludes local coverage
+reports, bundles and TypeScript build state so regenerating them can reuse
+the cached image build.
+
 Tag releases publish the frontend image to GHCR as:
 
 ```text
