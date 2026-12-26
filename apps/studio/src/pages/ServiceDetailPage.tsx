@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { useLiveEvents } from "../live-events";
 import { Link } from "../scoped-link";
@@ -325,16 +325,7 @@ export function mergeLogResponses(responses: StudioLogListResponse[], limit: num
 export function mergeMetricResponses(responses: StudioMetricsResponse[]): StudioMetricsResponse {
   const first = responses[0];
   if (!first) {
-    return {
-      service_id: "",
-      task_id: null,
-      from: "",
-      to: "",
-      step_seconds: 0,
-      approximate: false,
-      warnings: [],
-      series: [],
-    };
+    return emptyMetricsResponse({ service_id: "" }, emptyWindow);
   }
   return {
     ...first,
@@ -352,7 +343,7 @@ export function emptyLogResponse(): StudioLogListResponse {
   };
 }
 
-export function emptyMetricsResponse(targetService: ServiceRecord, window: TimeWindow): StudioMetricsResponse {
+export function emptyMetricsResponse(targetService: Pick<ServiceRecord, "service_id">, window: TimeWindow): StudioMetricsResponse {
   return {
     service_id: targetService.service_id,
     task_id: null,
@@ -644,12 +635,11 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   const navigate = useNavigate();
   const servicesState = useStudioServices();
   const service = servicesState.servicesById.get(serviceId) || null;
-  const serviceLogConfigKey = `${service?.service_id || ""}:${service?.log_config ? "configured" : "unconfigured"}`;
-  const serviceMetricsConfigKey = `${service?.service_id || ""}:${service?.metrics_config ? "configured" : "unconfigured"}`;
+  const serviceLogConfigKey = JSON.stringify(service?.log_config ?? null);
+  const serviceMetricsConfigKey = JSON.stringify(service?.metrics_config ?? null);
 
-  const requestVersions = useRef<Record<string, number>>({});
-  useEffect(() => () => { for (const key of Object.keys(requestVersions.current)) requestVersions.current[key]++; }, [serviceId]);
-  const podsInFlight = useRef<{ serviceId: string } | null>(null);
+  const requestVersions = useRef({ logs: 0, summary: 0, charts: 0, connections: 0 });
+  const podsInFlight = useRef<symbol | null>(null);
   const [showServiceConfig, setShowServiceConfig] = useState(false);
   const location = useLocation();
   useEffect(() => { if (workspaceView === "configure") setShowServiceConfig(true); }, [workspaceView]);
@@ -726,172 +716,164 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     void loadServiceEvents(window);
   }
 
-  useEffect(() => {
-    setServiceLogSource("");
-    updateSelectedServicePods([]);
-    if (!service?.log_config) {
-      setServiceLogs(null);
-      setServiceLogsError(null);
-      return;
-    }
-    void loadServiceLogs({
-      targetService: service,
-      source: "",
-      pods: [],
-      window: selectWindow("auto"),
-    });
-  }, [serviceLogConfigKey]);
+  function selectPods(pods: string[]) {
+    updateSelectedServicePods(pods);
+    void loadServiceLogs({ pods });
+    void loadPodMetrics({ pods });
+  }
+
+  // A discovery request may finish after the operator changes filters or ranges.
+  const selectCurrentPods = useRef(selectPods);
+  useLayoutEffect(() => { selectCurrentPods.current = selectPods; });
 
   useEffect(() => {
     updateServicePods(null);
     updateSelectedServicePods([]);
-    if (!service?.metrics_config) {
-      updateServicePods(null);
-      setServicePodsError(null);
-      return;
-    }
-    void loadServicePods(service);
+    setServicePodsError(null);
+    setServicePodsLoading(false);
+    setServiceMetrics(null);
+    setServiceMetricsError(null);
+    setServiceMetricsLoading(false);
+    setPodMetrics(null);
+    setPodMetricsError(null);
+    setPodMetricsLoading(false);
+    if (!service?.metrics_config) return;
+
+    void loadServicePods();
+    void loadServiceMetrics();
+    void loadPodMetrics({ pods: [] });
     const interval = window.setInterval(() => {
-      if (workspaceViewRef.current === "overview" && document.visibilityState === "visible") void loadServicePods(service, { quiet: true });
+      if (workspaceViewRef.current === "overview" && document.visibilityState === "visible") {
+        void loadServicePods({ quiet: true });
+      }
     }, 10000);
-    return () => window.clearInterval(interval);
+    return () => {
+      window.clearInterval(interval);
+      podsInFlight.current = null;
+      requestVersions.current.summary++;
+      requestVersions.current.charts++;
+    };
   }, [serviceMetricsConfigKey]);
 
   useEffect(() => {
-    if (!service?.metrics_config) {
-      setServiceMetrics(null);
-      setServiceMetricsError(null);
-      setPodMetrics(null);
-      setPodMetricsError(null);
-      return;
-    }
-    void loadServiceMetrics({ targetService: service, window: selectWindow("1h") });
-    void loadPodMetrics({ targetService: service, window: selectWindow("1h"), pods: [] });
-  }, [serviceMetricsConfigKey]);
+    setConnectionResult(null);
+    setTestingConnections(false);
+    setServiceLogs(null);
+    setServiceLogsLoading(false);
+    setServiceLogsError(null);
+    const source = service?.log_config?.source_label ? serviceLogSource : "";
+    setServiceLogSource(source);
+    void loadServiceLogs({ source, pods: selectedServicePodsRef.current });
+    return () => {
+      requestVersions.current.logs++;
+      requestVersions.current.connections++;
+    };
+  }, [serviceLogConfigKey, serviceMetricsConfigKey]);
 
   async function loadServiceLogs({
-    targetService = service,
     source = serviceLogSource,
     pods = selectedServicePods,
     window = refreshWindow(activeServiceLogWindow),
   }: {
-    targetService?: ServiceRecord | null;
     source?: string;
     pods?: string[];
     window?: WindowSelection;
   } = {}) {
-    if (!targetService) {
+    if (!service?.log_config) {
       return;
     }
     setServiceLogWindow(window);
     setServiceLogsLoading(true);
     setServiceLogsError(null);
-    const version = (requestVersions.current["loadServiceLogs"] || 0) + 1;
-    requestVersions.current["loadServiceLogs"] = version;
+    const version = ++requestVersions.current.logs;
     try {
       const limit = parseLimit(serviceLogLimit, 20);
       const podFilters = pods.filter((pod) => pod.trim());
-      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, targetService)) {
+      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, service)) {
         setServiceLogs(emptyLogResponse());
         return;
       }
+      const baseQuery = {
+        query: serviceLogQuery,
+        level: serviceLogLevel,
+        source,
+        limit,
+        from: window.from,
+        to: window.to,
+      };
       const payload = podFilters.length
         ? mergeLogResponses(
-            await Promise.all(
-              podFilters.map((pod) =>
-                fetchServiceLogs(targetService.service_id, {
-                  query: serviceLogQuery,
-                  level: serviceLogLevel,
-                  source,
-                  pod,
-                  limit,
-                  from: window.from,
-                  to: window.to,
-                }),
-              ),
-            ),
+            await Promise.all(podFilters.map((pod) => fetchServiceLogs(service.service_id, { ...baseQuery, pod }))),
             limit,
           )
-        : await fetchServiceLogs(targetService.service_id, {
-            query: serviceLogQuery,
-            level: serviceLogLevel,
-            source,
-            limit,
-            from: window.from,
-            to: window.to,
-          });
-      if (requestVersions.current["loadServiceLogs"] !== version) return;
+        : await fetchServiceLogs(service.service_id, baseQuery);
+      if (requestVersions.current.logs !== version) return;
       setServiceLogs(payload);
     } catch (fetchError) {
-      if (requestVersions.current["loadServiceLogs"] !== version) return;
+      if (requestVersions.current.logs !== version) return;
       setServiceLogsError(fetchError instanceof Error ? fetchError.message : "Unable to load service logs.");
     } finally {
-      if (requestVersions.current["loadServiceLogs"] !== version) return;
-      setServiceLogsLoading(false);
+      if (requestVersions.current.logs === version) setServiceLogsLoading(false);
     }
   }
 
-  async function loadServicePods(targetService = service, options: { quiet?: boolean } = {}) {
-    if (!targetService?.metrics_config) {
+  async function loadServicePods(options: { quiet?: boolean } = {}) {
+    if (!service?.metrics_config) {
       updateServicePods(null);
       setServicePodsError("No metrics provider configured for this service.");
       return;
     }
-    if (podsInFlight.current?.serviceId === targetService.service_id) return;
-    const request = { serviceId: targetService.service_id };
+    if (podsInFlight.current) return;
+    const request = Symbol();
     podsInFlight.current = request;
     if (!options.quiet) {
       setServicePodsLoading(true);
     }
     setServicePodsError(null);
-    const version = (requestVersions.current["loadServicePods"] || 0) + 1;
-    requestVersions.current["loadServicePods"] = version;
     try {
-      const payload = await fetchServicePods(targetService.service_id);
-      if (requestVersions.current["loadServicePods"] !== version) return;
+      const payload = await fetchServicePods(service.service_id);
+      if (podsInFlight.current !== request) return;
       const currentSelectedPods = selectedServicePodsRef.current;
       const previousServicePods = servicePodsRef.current;
       const lastNonEmptyServicePods = lastNonEmptyServicePodsRef.current;
       const previousVisiblePods =
-        previousServicePods?.service_id === targetService.service_id ? previousServicePods.pods : [];
+        previousServicePods?.service_id === service.service_id ? previousServicePods.pods : [];
       const previousAvailablePods = previousVisiblePods.length
         ? previousVisiblePods
-        : lastNonEmptyServicePods?.service_id === targetService.service_id
+        : lastNonEmptyServicePods?.service_id === service.service_id
           ? lastNonEmptyServicePods.pods
           : [];
       updateServicePods(payload);
       if (!payload.pods.length && previousAvailablePods.length) {
-        setPodMetrics(emptyMetricsResponse(targetService, activePodMetricWindow));
+        requestVersions.current.charts++;
+        setPodMetrics(null);
+        setPodMetricsError(null);
+        setPodMetricsLoading(false);
         return;
       }
       const nextPods = normalizeSelectedPods(currentSelectedPods, payload.pods, previousAvailablePods);
       const selectionChanged = nextPods.join("\u0000") !== currentSelectedPods.join("\u0000");
       const podsRestored = !previousVisiblePods.length && payload.pods.length > 0 && nextPods.length > 0;
       if (selectionChanged || podsRestored) {
-        updateSelectedServicePods(nextPods);
-        void loadServiceLogs({ targetService, pods: nextPods });
-        void loadPodMetrics({ targetService, pods: nextPods });
+        selectCurrentPods.current(nextPods);
       }
     } catch (fetchError) {
-      if (requestVersions.current["loadServicePods"] !== version) return;
+      if (podsInFlight.current !== request) return;
       setServicePodsError(fetchError instanceof Error ? fetchError.message : "Unable to load service pods.");
     } finally {
-      if (podsInFlight.current === request) podsInFlight.current = null;
-      if (requestVersions.current["loadServicePods"] !== version) return;
-      if (!options.quiet) {
-        setServicePodsLoading(false);
+      if (podsInFlight.current === request) {
+        podsInFlight.current = null;
+        if (!options.quiet) setServicePodsLoading(false);
       }
     }
   }
 
   async function loadServiceMetrics({
-    targetService = service,
     window = refreshWindow(activeServiceMetricWindow),
   }: {
-    targetService?: ServiceRecord | null;
     window?: WindowSelection;
   } = {}) {
-    if (!targetService?.metrics_config) {
+    if (!service?.metrics_config) {
       setServiceMetrics(null);
       setServiceMetricsError("No metrics provider configured for this service.");
       return;
@@ -899,36 +881,32 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     setServiceMetricWindow(window);
     setServiceMetricsLoading(true);
     setServiceMetricsError(null);
-    const version = (requestVersions.current["loadServiceMetrics"] || 0) + 1;
-    requestVersions.current["loadServiceMetrics"] = version;
+    const version = ++requestVersions.current.summary;
     try {
-      const payload = await fetchServiceMetrics(targetService.service_id, {
+      const payload = await fetchServiceMetrics(service.service_id, {
         from: window.from,
         to: window.to,
         groups: serviceMetricSummaryGroups,
       });
-      if (requestVersions.current["loadServiceMetrics"] !== version) return;
+      if (requestVersions.current.summary !== version) return;
       setServiceMetrics(payload);
     } catch (fetchError) {
-      if (requestVersions.current["loadServiceMetrics"] !== version) return;
+      if (requestVersions.current.summary !== version) return;
       setServiceMetrics(null);
       setServiceMetricsError(fetchError instanceof Error ? fetchError.message : "Unable to load service metrics.");
     } finally {
-      if (requestVersions.current["loadServiceMetrics"] !== version) return;
-      setServiceMetricsLoading(false);
+      if (requestVersions.current.summary === version) setServiceMetricsLoading(false);
     }
   }
 
   async function loadPodMetrics({
-    targetService = service,
     window = refreshWindow(activePodMetricWindow),
     pods = selectedServicePods,
   }: {
-    targetService?: ServiceRecord | null;
     window?: WindowSelection;
     pods?: string[];
   } = {}) {
-    if (!targetService?.metrics_config) {
+    if (!service?.metrics_config) {
       setPodMetrics(null);
       setPodMetricsError("No metrics provider configured for this service.");
       return;
@@ -936,12 +914,11 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     setPodMetricWindow(window);
     setPodMetricsLoading(true);
     setPodMetricsError(null);
-    const version = (requestVersions.current["loadPodMetrics"] || 0) + 1;
-    requestVersions.current["loadPodMetrics"] = version;
+    const version = ++requestVersions.current.charts;
     try {
       const podFilters = pods.filter((pod) => pod.trim());
-      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, targetService)) {
-        setPodMetrics(emptyMetricsResponse(targetService, window));
+      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, service)) {
+        setPodMetrics(emptyMetricsResponse(service, window));
         return;
       }
       const baseQuery = {
@@ -955,36 +932,39 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
         ? mergeMetricResponses(
             await Promise.all(
               podFilters.map((pod) =>
-                fetchServiceMetrics(targetService.service_id, {
+                fetchServiceMetrics(service.service_id, {
                   ...baseQuery,
                   pod,
                 }),
               ),
             ),
           )
-        : await fetchServiceMetrics(targetService.service_id, baseQuery);
-      if (requestVersions.current["loadPodMetrics"] !== version) return;
+        : await fetchServiceMetrics(service.service_id, baseQuery);
+      if (requestVersions.current.charts !== version) return;
       setPodMetrics(payload);
     } catch (fetchError) {
-      if (requestVersions.current["loadPodMetrics"] !== version) return;
+      if (requestVersions.current.charts !== version) return;
       setPodMetrics(null);
       setPodMetricsError(fetchError instanceof Error ? fetchError.message : "Unable to load pod metrics.");
     } finally {
-      if (requestVersions.current["loadPodMetrics"] !== version) return;
-      setPodMetricsLoading(false);
+      if (requestVersions.current.charts === version) setPodMetricsLoading(false);
     }
   }
 
   async function testConnections() {
     if (!service || testingConnections) return;
+    const version = ++requestVersions.current.connections;
     setTestingConnections(true); setConnectionResult(null);
     const checks: Array<[string, Promise<unknown>]> = [];
     if (service.log_config) checks.push(["Logs", fetchServiceLogs(service.service_id, { limit: 1 })]);
     if (service.metrics_config) checks.push(["Metrics", fetchServiceMetrics(service.service_id, { groups: ["cpu_usage"], from: new Date(Date.now() - 300000).toISOString(), to: new Date().toISOString() })]);
     try {
       const results = await Promise.allSettled(checks.map(([, request]) => request));
+      if (version !== requestVersions.current.connections) return;
       setConnectionResult(results.map((result, index) => `${checks[index][0]}: ${result.status === "fulfilled" ? "query succeeded" : result.reason instanceof Error ? result.reason.message : "query failed"}`).join(" · ") || "Configure a log or metrics provider first.");
-    } finally { setTestingConnections(false); }
+    } finally {
+      if (version === requestVersions.current.connections) setTestingConnections(false);
+    }
   }
 
   async function handleRefreshService() {
@@ -1371,10 +1351,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
         {service.metrics_config ? <>
         {servicePodsLoading ? <p style={mutedTextStyle}>Loading service pods...</p> : null}
         {servicePodsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{servicePodsError}</p> : null}
-        {!service.metrics_config ? (
-          <p style={mutedTextStyle}>Pod discovery is unavailable until this service sets `metrics_config`.</p>
-        ) : null}
-        {service.metrics_config && !servicePodsLoading && !servicePodsError && !servicePods?.pods.length ? (
+        {!servicePodsLoading && !servicePodsError && !servicePods?.pods.length ? (
           <p style={mutedTextStyle}>No current pods matched this service selector.</p>
         ) : null}
         {servicePods?.pods.length ? (
@@ -1386,9 +1363,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
               type="button"
               onClick={() => {
                 const allPods = servicePods.pods.map((pod) => pod.name);
-                updateSelectedServicePods(allPods);
-                void loadServiceLogs({ pods: allPods });
-                void loadPodMetrics({ pods: allPods });
+                selectPods(allPods);
               }}
               style={secondaryButtonStyle}
             >
@@ -1398,9 +1373,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
             <button
               type="button"
               onClick={() => {
-                updateSelectedServicePods([]);
-                void loadServiceLogs({ pods: [] });
-                void loadPodMetrics({ pods: [] });
+                selectPods([]);
               }}
               style={secondaryButtonStyle}
               disabled={!selectedServicePods.length}
@@ -1423,9 +1396,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
                       ? selectedServicePods.filter((selectedPod) => selectedPod !== pod.name)
                       : [...selectedServicePods, pod.name];
                     const nextPods = normalizeSelectedPods(rawNextPods, servicePods.pods);
-                    updateSelectedServicePods(nextPods);
-                    void loadServiceLogs({ pods: nextPods });
-                    void loadPodMetrics({ pods: nextPods });
+                    selectPods(nextPods);
                   }}
                   style={{
                     ...secondaryButtonStyle,
