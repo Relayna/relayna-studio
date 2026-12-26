@@ -48,4 +48,4 @@ docker-build: ## Build the Studio frontend Docker image
 
 .PHONY: clean
 clean: ## Remove Studio frontend build artefacts
-	rm -rf dist
+	rm -rf dist node_modules/.cache/studio.tsbuildinfo
