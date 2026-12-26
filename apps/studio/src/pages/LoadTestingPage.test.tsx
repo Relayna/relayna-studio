@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { LoadTestingPage } from "./LoadTestingPage";
@@ -61,6 +61,38 @@ describe("service load testing", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel load test" }));
     expect(await screen.findByText("Cancelled")).toBeInTheDocument();
     await waitFor(() => expect(mocks.fetchServiceMetrics).toHaveBeenLastCalledWith("svc", expect.objectContaining({ from: planned.created_at, to: "2026-09-14T01:01:00Z", split_by_pod: true })));
+  });
+
+  it.each([true, false])("ignores a late start when the new run loads successfully=%s", async (loads) => {
+    let finishStart!: (run: LoadRun) => void;
+    const start = new Promise<LoadRun>((resolve) => { finishStart = resolve; });
+    let reads = 0;
+    const other = { ...planned, id: "plan-2", profile_name: "Other", state: "running", output: "Other output" };
+    const original = mocks.requestJson.getMockImplementation()!;
+    mocks.requestJson.mockImplementation(async (path, init) => {
+      if (path.endsWith("/load-tests")) return { items: [planned, other] };
+      if (path.endsWith("/plan-1/start")) return start;
+      if (path.endsWith("/plan-2")) {
+        if (++reads > 1) return new Promise(() => {});
+        if (!loads) throw new Error("Run unavailable");
+        return other;
+      }
+      if (path.endsWith("/plan-2/cancel")) return { ...other, state: "cancelled" };
+      return original(path, init);
+    });
+    show("/services/svc/load-tests?run=plan-1");
+    fireEvent.click(await screen.findByRole("button", { name: "Start load test" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Other running/ }));
+    await screen.findByText(loads ? "Other output" : "Run unavailable");
+    await act(async () => finishStart({ ...planned, state: "running", output: "Late start" }));
+    expect(screen.queryByText("Late start")).not.toBeInTheDocument();
+    if (loads) {
+      fireEvent.click(screen.getByRole("button", { name: "Cancel load test" }));
+      expect(mocks.requestJson).toHaveBeenCalledWith(expect.stringMatching(/plan-2\/cancel$/), { method: "POST" });
+    } else {
+      expect(screen.queryByRole("button", { name: "Cancel load test" })).not.toBeInTheDocument();
+      expect(screen.getByText("Run unavailable")).toBeInTheDocument();
+    }
   });
 
   it("restores a run from its URL and keeps service scope on task links", async () => {
@@ -126,14 +158,31 @@ it("shows OpenAPI provenance and submits its revision with the request", async (
 });
 
 it("keeps cancellation available across an environment edit without querying new-environment telemetry", async () => {
-  current = { ...planned, state: "running", environment: "previous-environment", output: "Original run output" };
+  current = { ...planned, state: "running", environment: "previous-environment", output: "Original run output", tasks: [{ task_id: "old-task", terminal_status: "completed", success: true, total_duration_ms: 1 }], chamber: { run_id: "old-run" } };
   show("/services/svc/load-tests?run=plan-1");
   expect(await screen.findByText("Original run output")).toBeInTheDocument();
+  expect(screen.getByText("old-task")).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /old-task/ })).not.toBeInTheDocument();
   expect(screen.getByText(/Current service telemetry is hidden/)).toBeInTheDocument();
   expect(mocks.fetchServiceMetrics).not.toHaveBeenCalled();
   expect(mocks.fetchServiceLogs).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Cancel load test" }));
   expect(await screen.findByText("Cancelled")).toBeInTheDocument();
+});
+
+it.each(["staging", "previous"])("links Results tasks only for the registered environment with a %s run", async (environment) => {
+  current = { ...planned, state: "completed", environment, chamber: { run_id: "execution" } };
+  const original = mocks.requestJson.getMockImplementation()!;
+  mocks.requestJson.mockImplementation(async (path, init) => {
+    if (path.includes("/execution/tasks?")) return { items: [{ task_id: "exact/1" }] };
+    if (path.includes("/execution?")) return { run: {} };
+    return original(path, init);
+  });
+  show("/services/svc/load-tests?run=plan-1&tab=results&result_tab=Tasks");
+  await screen.findByText("exact/1");
+  const link = screen.queryByRole("link", { name: "Open task" });
+  if (environment === "staging") expect(link).toHaveAttribute("href", "/tasks/svc/exact%2F1");
+  else expect(link).not.toBeInTheDocument();
 });
 
 it("reviews the complete assessment and requires both target and fault approvals", async () => {
@@ -217,7 +266,7 @@ it("refreshes approved profiles after saved connection changes and refreshes run
   show("/services/svc/load-tests?run=plan-1&tab=results"); await screen.findByText("Assessment: inconclusive");
   fireEvent.click(screen.getByLabelText("I verified fault restoration and cleanup on this target.")); fireEvent.click(screen.getByRole("button", { name: "Confirm cleanup verified" }));
   await waitFor(() => expect(screen.queryByLabelText("I verified fault restoration and cleanup on this target.")).not.toBeInTheDocument());
-  fireEvent.click(screen.getByRole("button", { name: "Connection" })); await screen.findByRole("button", { name: "Save connection" }); fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  fireEvent.click(screen.getByRole("button", { name: "Connection" })); await waitFor(() => expect(screen.getByRole("button", { name: "Save connection" })).toBeEnabled()); fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
   await screen.findByText(/Connection saved/); await waitFor(() => expect(mocks.requestJson.mock.calls.filter(([path]) => path.endsWith("/profiles")).length).toBeGreaterThan(1));
 });
 

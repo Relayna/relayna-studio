@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { AssessmentBuilder, initialAssessment } from "./AssessmentBuilder";
@@ -49,6 +49,49 @@ async function builder() { const onPlan = vi.fn(); show(<AssessmentBuilder base=
 async function planned(onPlan: ReturnType<typeof vi.fn>) { click("Review assessment"); await waitFor(() => expect(onPlan).toHaveBeenCalled()); return JSON.parse(mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"))![1].body); }
 
 describe("assessment regressions", () => {
+  it.each(["scenario", "advanced"])("preserves the full deployment when editing via %s import", async (source) => {
+    const onPlan = await builder();
+    const document = config();
+    const dependency = { name: "db", port: 5432 };
+    const worker = { name: "worker", role: "dependency", kind: "Deployment" };
+    document.deployment.services = [dependency, { name: "orders", port: 8080, targetPort: 80 }];
+    document.deployment.workloads = [worker, { name: "orders", role: "target", kind: "StatefulSet", replicas: 2 }];
+    if (source === "scenario") {
+      click("Scenario"); change("Import scenario YAML or JSON", JSON.stringify(document));
+      mocks.requestJson.mockResolvedValueOnce({ document, normalized });
+      click("Validate scenario"); await screen.findByText("Compatibility review"); click("Load reviewed scenario");
+    } else {
+      click("Advanced"); edit("Complete assessment configuration", document);
+    }
+    click("Target");
+    expect(screen.getByLabelText("Workload")).toHaveValue("orders");
+    change("Service port", "9090"); change("Target service", "api"); change("Workload", "api-worker");
+    const { config: result } = await planned(onPlan);
+    expect(result.deployment.services).toEqual([dependency, { name: "api", port: 9090, targetPort: 80 }]);
+    expect(result.deployment.workloads).toEqual([worker, { name: "api-worker", role: "target", kind: "StatefulSet", replicas: 2 }]);
+    expect(result.runtime.trafficAccess).toMatchObject({ service: "api", servicePort: 9090 });
+    expect(result.traffic.entrypoint).toBe("api");
+  });
+  it("applies late uploads only to surviving journeys after edits and removals", async () => {
+    const onPlan = await builder();
+    click("Traffic"); change("Request encoding", "multipart"); click("Add journey"); click("Add journey");
+    fireEvent.change(screen.getAllByLabelText("Request encoding")[1], { target: { value: "multipart" } });
+    const complete: Array<(value: object) => void> = [];
+    const pending = () => new Promise((resolve) => complete.push(resolve));
+    mocks.requestJson.mockImplementationOnce(pending).mockImplementationOnce(pending);
+    for (const input of screen.getAllByLabelText("Upload test file")) {
+      fireEvent.change(input, { target: { files: [new File(["test"], "fixture.txt")] } });
+    }
+    expect(screen.getByRole("button", { name: "Review assessment" })).toBeDisabled();
+    click("Remove journey 1");
+    fireEvent.change(screen.getAllByLabelText("Request path")[1], { target: { value: "/edited" } });
+    await act(async () => complete[1]({ file: { filename: "kept.txt", field: "file" } }));
+    await act(async () => complete[0]({ file: { filename: "removed.txt", field: "file" } }));
+    const journeys = (await planned(onPlan)).config.traffic.journeys;
+    expect(journeys).toHaveLength(2);
+    expect(journeys[0]).toMatchObject({ name: "journey-2", multipart: { files: [{ filename: "kept.txt" }] } });
+    expect(journeys[1]).toMatchObject({ name: "journey-3", path: "/edited" });
+  });
   it("binds reusable targets and synchronizes discovery, ports and inspected runtime", async () => {
     const onPlan = await builder(); change("Assessment name", "Reviewed target"); change("Reusable target", "target-1");
     expect(screen.getByLabelText("Kubernetes context")).toHaveValue("aks");
@@ -161,8 +204,26 @@ describe("connection and reusable target regressions", () => {
     const view = show(<ConnectionPanel base={base} isAdmin onChanged={vi.fn()} />); view.unmount(); reject(new Error("Late request"));
     await Promise.resolve(); expect(screen.queryByText("Late request")).not.toBeInTheDocument();
   });
-  it("surfaces initial errors and keeps administrator overrides disabled without storage", async () => {
-    mocks.requestJson.mockRejectedValue(new Error("Settings unavailable")); show(<ConnectionPanel base={base} isAdmin onChanged={vi.fn()} />); await screen.findByText("Settings unavailable");
+  it("blocks connection changes until settings load, including after a failed read", async () => {
+    let rejectRead!: (error: Error) => void;
+    mocks.requestJson.mockReturnValueOnce(new Promise((_, reject) => { rejectRead = reject; }));
+    show(<ConnectionPanel base={base} isAdmin onChanged={vi.fn()} />);
+    const save = screen.getByRole("button", { name: "Save connection" });
+    expect(save).toBeDisabled();
+    expect(screen.getByLabelText("Connection source")).toBeDisabled();
+    await act(async () => rejectRead(new Error("Settings unavailable")));
+    await screen.findByText("Settings unavailable");
+    expect(save).toBeDisabled();
+    fireEvent.submit(save.closest("form")!);
+    expect(mocks.requestJson).toHaveBeenCalledTimes(1);
+    mocks.requestJson.mockResolvedValueOnce({});
+    click("Retry loading connection");
+    await screen.findByText("The saved connection source is unavailable.");
+    expect(save).toBeDisabled();
+    click("Retry loading connection");
+    await screen.findByLabelText("Integration token");
+    expect(screen.getByLabelText("Connection source")).toHaveValue("ui");
+    expect(save).toBeEnabled();
   });
   it("clones only editable target values and persists all budgets and prerequisites", async () => {
     show(<TargetProfiles base={base} isAdmin />); await screen.findByText("Sandbox"); click("Clone target settings");
@@ -233,6 +294,11 @@ describe("result and evidence regressions", () => {
     await waitFor(() => expect(mocks.requestJson.mock.calls.some(([path]) => path.includes("archived=true") && path.includes("page=2"))).toBe(true));
     fireEvent.click(screen.getByRole("button", { name: /orders.*run-1/ })); await screen.findByText("Assessment: pass");
     expect(screen.getByRole("link", { name: "Download JSON" })).not.toHaveAttribute("href", expect.stringContaining("reference=")); expect(screen.getByRole("button", { name: "Archive run" })).toBeDisabled();
+  });
+  it("keeps task evidence unlinked for workspace history even with a Studio run selected", async () => {
+    show(<RunResults base={base} serviceId="svc" run={run} isAdmin={false} onPlan={vi.fn()} onRefresh={vi.fn()} />, "/?chamber_run=native&result_tab=Tasks");
+    await screen.findByText("exact/1");
+    expect(screen.queryByRole("link", { name: "Open task" })).not.toBeInTheDocument();
   });
   it("reports read, history and mutation errors without implying a passing run", async () => {
     const original = mocks.requestJson.getMockImplementation()!;
