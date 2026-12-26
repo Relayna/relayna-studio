@@ -6,6 +6,7 @@ import time
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
+import fakeredis.aioredis
 import httpx
 import pytest
 import redis_test_support
@@ -420,7 +421,7 @@ async def test_refresh_only_repairs_stale_tasks_owned_by_the_service_with_a_basi
 
 def test_search_service_prunes_expired_tasks_and_cascades_service_delete() -> None:
     async def scenario() -> None:
-        redis = FakeRedis()
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
         search_store = RedisStudioSearchStore(redis, prefix="studio:search")
         search_service = StudioSearchService(
@@ -664,6 +665,35 @@ def test_task_search_falls_back_to_loki_json_body_for_task_id_when_task_label_is
         assert log_query_service.calls[0][1].task_id == "task-123"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "message", "matches"),
+    [
+        (None, '{"task_id":"task-1234","correlation_id":"other"}', False),
+        ("task-1234", "task-123 running", False),
+        ("task-123", '{"task_id":"task-1234"}', False),
+        ("task-1234", '{"task_id":"task-123"}', False),
+        ("task-123", '{"task_id":"task-123"}', True),
+        (None, '{"task_id":"task-123"}', True),
+        (None, "worker accepted task-123", True),
+    ],
+)
+async def test_loki_task_fallback_requires_consistent_structured_ids(label, message, matches):
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    config = _make_log_config() if label else _make_unlabeled_default_task_log_config()
+    await _create_service(registry, "payments-api", log_config=config)
+    entry = StudioLogEntry(
+        service_id="payments-api", timestamp="2026-04-09T11:00:00Z", source="worker", task_id=label, message=message
+    )
+    logs = FakeTaskLogQueryService({"payments-api": StudioLogListResponse(count=1, items=[entry])})
+    search = StudioSearchService(
+        registry, RedisStudioEventStore(redis), RedisStudioSearchStore(redis), log_query_service=logs
+    )
+    results = await search.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+    assert [item.task_id for item in results.items] == (["task-123"] if matches else [])
 
 
 def test_task_search_adds_text_filter_when_task_label_is_absent_and_match_mode_is_default() -> None:
