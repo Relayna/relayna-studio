@@ -169,6 +169,21 @@ Open `http://127.0.0.1:5173/tasks/orders-api/order-1001` for a direct read.
 The mock does not advertise an event feed. Registration alone will not
 populate indexed Task Search. Use the [local tour](operator-tour.md) for that flow.
 
+For a disposable **operator-mode** instance, you can register and refresh all
+three mock services from the command line. This also updates existing records
+with the same IDs. Make the instance's `RELAYNA_STUDIO_OPERATOR_TOKEN`
+available in the shell and use the backend's actual loopback port.
+
+```bash
+python3 scripts/studio_mock_services.py register --use-operator-token \
+  --studio-url http://127.0.0.1:8000 --public-host 127.0.0.1 --port 22176
+```
+
+The script reads the token only with `--use-operator-token`. For Entra, use the
+signed-in UI. Starting with this change, seeding is opt-in. Add `--seed` only
+if the sandbox already allows push ingest. The default skips event seeding,
+as does the existing `--no-seed` flag.
+
 Stop the backend and mock with Ctrl+C and discard the sandbox settings.
 The registry entry persists in its disposable database.
 
