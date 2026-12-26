@@ -1,5 +1,5 @@
 import type { FormEvent, ReactNode } from "react";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { fetchStudioSession, logoutStudio, setStudioCsrfToken, StudioApiError } from "./api";
 import type { StudioMember } from "./types";
@@ -66,18 +66,25 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
   const [signedOut, setSignedOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [permissionMessage, setPermissionMessage] = useState<string | null>(null);
+  const pendingSession = useRef<ReturnType<typeof fetchStudioSession> | null>(null);
 
   const loadSession = useCallback(async (background = false) => {
+    // Share a read only until this session ends, even if the response arrives after logout.
+    if (pendingSession.current) return;
+    const request = fetchStudioSession();
+    pendingSession.current = request;
     // Permission refreshes must preserve the mounted workspace and its inputs.
     if (!background) setLoading(true);
     setError(null);
     try {
-      const session = await fetchStudioSession();
+      const session = await request;
+      if (pendingSession.current !== request) return;
       setStudioCsrfToken(session.csrf_token);
       setUser(session.user);
       setAuthMode(session.auth_mode || "entra");
       setSignedOut(false);
     } catch (fetchError) {
+      if (pendingSession.current !== request) return;
       setStudioCsrfToken(null);
       setUser(null);
       if (fetchError instanceof StudioApiError && fetchError.status === 401) {
@@ -87,20 +94,30 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
         setError(fetchError instanceof Error ? fetchError.message : "Unable to load the Studio session.");
       }
     } finally {
-      setLoading(false);
+      if (pendingSession.current === request) {
+        pendingSession.current = null;
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadSession();
+    return () => { pendingSession.current = null; };
+  }, [loadSession]);
+
+  useEffect(() => {
     function handleApiError(event: Event) {
       const detail = (event as CustomEvent<{ status?: number; input?: string; message?: string; authMode?: string }>).detail;
+      // Session failures are handled by the current loadSession request above.
+      if (detail?.input === "/studio/auth/session" || signedOut) return;
       const status = detail?.status;
       if (status === 401) {
+        pendingSession.current = null;
         setStudioCsrfToken(null);
         setUser(null);
-        if (detail?.authMode === "operator") setAuthMode("operator");
-        if (detail?.input === "/studio/auth/session" || detail?.authMode === "operator") {
+        if (detail?.authMode === "operator") {
+          setAuthMode("operator");
           setSignedOut(true);
         } else {
           const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
@@ -114,7 +131,7 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
     }
     window.addEventListener("relayna:api-error", handleApiError);
     return () => window.removeEventListener("relayna:api-error", handleApiError);
-  }, [loadSession]);
+  }, [loadSession, signedOut]);
 
   const value = useMemo<AuthContextValue | null>(
     () =>
@@ -124,8 +141,11 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
             isAdmin: user.role === "admin" && user.status === "active",
             async signOut() {
               await logoutStudio();
+              pendingSession.current = null;
               setStudioCsrfToken(null);
               setUser(null);
+              setPermissionMessage(null);
+              setError(null);
               setSignedOut(true);
             },
           }

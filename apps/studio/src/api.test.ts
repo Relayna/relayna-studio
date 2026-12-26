@@ -127,6 +127,36 @@ describe("Studio API helpers", () => {
     await expect(requestJson("/generic-error")).rejects.toThrow("Request failed with status 502.");
   });
 
+  it("rejects unreadable telemetry responses but accepts a no-content service deletion", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("<html>Bad gateway</html>"))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse({ series: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchServiceMetrics("orders")).rejects.toThrow("Studio returned invalid JSON.");
+    await expect(fetchServiceMetrics("orders")).rejects.toThrow("Studio returned invalid JSON.");
+    await expect(fetchServiceMetrics("orders")).resolves.toEqual({ series: [] });
+    await expect(deleteService("orders")).resolves.toBeNull();
+  });
+
+  it("propagates an abort while reading a successful response body", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Cancelled", "AbortError");
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_, init) => {
+      const body = jsonResponse({});
+      vi.spyOn(body, "json").mockImplementation(() => new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        controller.abort(reason);
+      }));
+      return body;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const request = requestJson("/slow", { signal: controller.signal });
+    await expect(request).rejects.toBe(reason);
+  });
+
   it("parses, formats, and maps service configuration with configured and default values", () => {
     expect(parseLabelPairs(" app = payments, malformed, empty=, =value, zone = west ")).toEqual({
       app: "payments",
@@ -154,6 +184,7 @@ describe("Studio API helpers", () => {
       log_provider: "",
       log_pod_label: "pod",
       metrics_step_seconds: "30",
+      metrics_task_window_padding_seconds: "120",
       trace_query_path: "/api/traces/{trace_id}",
     });
 
@@ -185,7 +216,7 @@ describe("Studio API helpers", () => {
         pod_label: "pod_name",
         container_label: "container_name",
         step_seconds: 45,
-        task_window_padding_seconds: 180,
+        task_window_padding_seconds: 0,
       },
       trace_config: {
         provider: "tempo",
@@ -203,6 +234,7 @@ describe("Studio API helpers", () => {
       metrics_service_label_key: "app",
       metrics_service_selector_labels: "zone=west",
       metrics_step_seconds: "45",
+      metrics_task_window_padding_seconds: "0",
       trace_public_base_url: "https://traces.example.test",
     });
 
@@ -293,7 +325,7 @@ describe("Studio API helpers", () => {
       pod_label: "pod",
       container_label: "container",
       step_seconds: 30,
-      task_window_padding_seconds: 120,
+      task_window_padding_seconds: 0,
     });
 
     expect(buildServicePayload({ ...base, trace_provider: "tempo" }).trace_config).toBeNull();
@@ -315,6 +347,33 @@ describe("Studio API helpers", () => {
         trace_query_path: " ",
       }).trace_config,
     ).toMatchObject({ provider: "tempo", query_path: "/api/traces/{trace_id}" });
+  });
+
+  it.each(["", "  ", "invalid"])("defaults missing or invalid padding %j to 120 seconds", (padding) => {
+    const payload = buildServicePayload({
+      ...emptyDraft(), metrics_provider: "prometheus", metrics_task_window_padding_seconds: padding,
+    });
+    expect(payload.metrics_config?.task_window_padding_seconds).toBe(120);
+  });
+
+  it("infers providers on create but honors Disabled on edit even with populated fields", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+    const draft = {
+      ...emptyDraft(),
+      log_base_url: "https://loki.example.test",
+      log_service_selector_labels: "service=orders",
+      metrics_base_url: "https://prom.example.test",
+      metrics_namespace: "prod",
+      metrics_task_window_padding_seconds: "0",
+    };
+    await createService(draft);
+    await updateService("orders", { ...draft, metrics_provider: "prometheus", metrics_profile_id: "metrics" });
+    await updateService("orders", { ...draft, log_provider: "loki", log_profile_id: "logs" });
+    const payloads = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(payloads[0]).toMatchObject({ log_config: { provider: "loki" }, metrics_config: { provider: "prometheus" } });
+    expect(payloads[1]).toMatchObject({ log_config: null, metrics_config: { profile_id: "metrics", task_window_padding_seconds: 0 } });
+    expect(payloads[2]).toMatchObject({ log_config: { profile_id: "logs" }, metrics_config: null });
   });
 
   it("calls every mutation and fixed-path endpoint with encoded identifiers", async () => {
