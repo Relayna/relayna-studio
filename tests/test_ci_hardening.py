@@ -23,6 +23,18 @@ def test_ci_runs_repository_and_dependency_hardening_checks() -> None:
         assert snippet in ci
 
 
+def test_backend_ci_runs_the_full_suite_once_under_coverage() -> None:
+    backend = read_workflow("ci.yml").split("  studio-frontend:", 1)[0]
+    assert backend.count("run: make -C studio/backend coverage") == 1
+    assert "run: make -C studio/backend test" not in backend
+    assert backend.index("db-migration-cycle") < backend.index("studio/backend coverage")
+    assert backend.index("Install promtool") < backend.index("studio/backend coverage")
+    makefile = (REPO_ROOT / "studio/backend/Makefile").read_text()
+    coverage = makefile.split("coverage: ##", 1)[1].split(".PHONY:", 1)[0]
+    assert "pytest --cov=relayna_studio" in coverage
+    assert coverage.strip().endswith(" tests")
+
+
 def test_ci_scans_studio_images_and_release_checks_precede_promotion() -> None:
     ci = read_workflow("ci.yml")
     for image in ("relayna-studio-backend:latest", "relayna-studio-frontend:latest"):
