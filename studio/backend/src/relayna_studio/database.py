@@ -1136,6 +1136,22 @@ class PostgresStudioEventStore:
             return int(getattr(result, "rowcount", 0) or 0)
 
 
+def _task_identities(document_ids: list[str]) -> list[tuple[str, str]]:
+    from .search import _decode_cursor
+
+    identities: list[tuple[str, str]] = []
+    for document_id in document_ids:
+        try:
+            identity = _decode_cursor(document_id)
+        except ValueError:
+            continue
+        service_id = identity.get("service_id")
+        task_id = identity.get("task_id")
+        if service_id is not None and task_id is not None:
+            identities.append((service_id, task_id))
+    return identities
+
+
 class PostgresStudioSearchStore:
     _bulk_fetch_size = 1000
     _retention_batch_size = 1000
@@ -1190,40 +1206,15 @@ class PostgresStudioSearchStore:
             return not bool(await session.scalar(select(task_projections.c.service_id).limit(1)))
 
     async def get_task_document(self, document_id: str) -> StudioTaskSearchDocument | None:
-        from .search import _decode_cursor
-
-        try:
-            identity = _decode_cursor(document_id)
-        except ValueError:
-            return None
-        async with self.database.sessions() as session:
-            row = (
-                (
-                    await session.execute(
-                        select(task_projections).where(
-                            task_projections.c.service_id == identity.get("service_id"),
-                            task_projections.c.task_id == identity.get("task_id"),
-                        )
-                    )
-                )
-                .mappings()
-                .one_or_none()
-            )
-        return _task_from_row(row) if row else None
+        documents = await self._read_task_documents([document_id])
+        # A valid cursor may have a different encoding from the canonical document key.
+        return next(iter(documents.values()), None)
 
     async def get_task_documents(self, document_ids: list[str]) -> dict[str, StudioTaskSearchDocument]:
-        from .search import _decode_cursor, _task_document_id
+        return await self._read_task_documents(document_ids)
 
-        identities: list[tuple[str, str]] = []
-        for document_id in document_ids:
-            try:
-                identity = _decode_cursor(document_id)
-            except ValueError:
-                continue
-            service_id = identity.get("service_id")
-            task_id = identity.get("task_id")
-            if service_id is not None and task_id is not None:
-                identities.append((service_id, task_id))
+    async def _read_task_documents(self, document_ids: list[str]) -> dict[str, StudioTaskSearchDocument]:
+        identities = _task_identities(document_ids)
         documents: dict[str, StudioTaskSearchDocument] = {}
         async with self.database.sessions() as session:
             for offset in range(0, len(identities), self._bulk_fetch_size):
@@ -1240,7 +1231,8 @@ class PostgresStudioSearchStore:
                     .all()
                 )
                 for row in rows:
-                    documents[_task_document_id(row["service_id"], row["task_id"])] = _task_from_row(row)
+                    document = _task_from_row(row)
+                    documents[document.document_id] = document
         return documents
 
     async def set_task_document(self, document: StudioTaskSearchDocument) -> None:
@@ -1269,27 +1261,10 @@ class PostgresStudioSearchStore:
         document = await self.get_task_document(document_id)
         if document is None:
             return
-        async with self.database.transaction() as session:
-            await session.execute(
-                delete(task_projections).where(
-                    task_projections.c.service_id == document.service_id,
-                    task_projections.c.task_id == document.task_id,
-                )
-            )
+        await self.delete_task_documents([document_id])
 
     async def delete_task_documents(self, document_ids: list[str], *, expired_only: bool = False) -> int:
-        from .search import _decode_cursor
-
-        identities: list[tuple[str, str]] = []
-        for document_id in document_ids:
-            try:
-                identity = _decode_cursor(document_id)
-            except ValueError:
-                continue
-            service_id = identity.get("service_id")
-            task_id = identity.get("task_id")
-            if service_id is not None and task_id is not None:
-                identities.append((service_id, task_id))
+        identities = _task_identities(document_ids)
         if not identities:
             return 0
         statement = delete(task_projections)

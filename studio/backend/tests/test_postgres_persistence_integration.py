@@ -713,6 +713,21 @@ async def test_postgres_service_search_bounds_rows_and_queries(database: StudioD
 
 
 @pytest.mark.asyncio
+async def test_single_projection_uses_decoded_identity(database: StudioDatabase) -> None:
+    await PostgresServiceRegistryStore(database).create(service_record())
+    store = PostgresStudioSearchStore(database)
+    task = _contention_task("task-0")
+    await store.set_task_document(task)
+    alternate = _encode_cursor({"service_id": task.service_id, "task_id": task.task_id, "extra": "ignored"})
+    incomplete = _encode_cursor({"task_id": task.task_id})
+    assert await store.get_task_document(incomplete) is None
+    await store.delete_task_document(incomplete)
+    assert await store.get_task_document(alternate) == task
+    await store.delete_task_document(alternate)
+    assert await store.get_task_document(task.document_id) is None
+
+
+@pytest.mark.asyncio
 async def test_postgres_search_bulk_loads_and_deletes_task_projections(database: StudioDatabase) -> None:
     await PostgresServiceRegistryStore(database).create(service_record())
     store = PostgresStudioSearchStore(database)
