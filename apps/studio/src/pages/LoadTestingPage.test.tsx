@@ -252,7 +252,15 @@ it("reports service loading, missing service and request errors", async () => {
 });
 
 it("reports profile/history failures and preserves selected-run errors for retry", async () => {
-  mocks.requestJson.mockRejectedValue(new Error("Studio unavailable")); show("/services/svc/load-tests?run=plan-1"); await screen.findByText("Studio unavailable"); expect(screen.getByText("Loading load test…")).toBeInTheDocument();
+  mocks.requestJson.mockRejectedValue(new Error("Studio unavailable"));
+  show("/services/svc/load-tests?run=plan-1");
+  await screen.findByText("Studio unavailable");
+  mocks.requestJson.mockResolvedValueOnce(planned);
+  fireEvent.click(screen.getByRole("button", { name: "Retry loading run" }));
+  await screen.findByRole("button", { name: "Start load test" });
+  expect(screen.queryByText("Studio unavailable")).not.toBeInTheDocument();
+  expect(screen.getByText(/Could not load recent tests.*Studio unavailable/)).toBeInTheDocument();
+  expect(screen.getByText(/Could not load approved operations.*Studio unavailable/)).toBeInTheDocument();
 });
 
 it("refreshes approved profiles after saved connection changes and refreshes run cleanup state", async () => {
@@ -274,4 +282,55 @@ it("suspends telemetry while the browser document is hidden", async () => {
   current = { ...planned, state: "completed", finished_at: planned.created_at }; show("/services/svc/load-tests?run=plan-1"); await screen.findByText("Task accepted");
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true); fireEvent(document, new Event("visibilitychange")); const calls = mocks.fetchServiceLogs.mock.calls.length;
   hidden.mockReturnValue(false); fireEvent(document, new Event("visibilitychange")); await waitFor(() => expect(mocks.fetchServiceLogs.mock.calls.length).toBeGreaterThan(calls)); hidden.mockRestore();
+});
+
+it("clears operation and history errors only after those reads recover", async () => {
+  mocks.requestJson.mockRejectedValueOnce(new Error("Operations unavailable")).mockRejectedValueOnce(new Error("History unavailable"));
+  show();
+  expect(screen.queryByText(/load tests will appear here/)).not.toBeInTheDocument();
+  await screen.findByText(/Operations unavailable/);
+  expect(screen.getByText(/History unavailable/)).toBeInTheDocument();
+  expect(screen.queryByText(/load tests will appear here/)).not.toBeInTheDocument();
+  mocks.requestJson.mockResolvedValueOnce({ profiles: [profile], message: "" }).mockResolvedValueOnce({ items: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh operations" }));
+  await screen.findByLabelText("Text *");
+  expect(screen.queryByText(/Operations unavailable|History unavailable/)).not.toBeInTheDocument();
+  expect(screen.getByText(/load tests will appear here/)).toBeInTheDocument();
+});
+
+it("keeps a failed cancellation visible when the next status read succeeds", async () => {
+  current = { ...planned, state: "running", output: "Started" };
+  show("/services/svc/load-tests?run=plan-1");
+  await screen.findByText("Started");
+  mocks.requestJson.mockRejectedValueOnce(new Error("Cancel denied"));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel load test" }));
+  await screen.findByText("Cancel denied");
+  current = { ...current, output: "Still running" };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh run" }));
+  await screen.findByText("Still running");
+  expect(screen.getByText("Cancel denied")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel load test" }));
+  await screen.findByText("Cancelled");
+  expect(screen.queryByText("Cancel denied")).not.toBeInTheDocument();
+});
+
+it("updates recent runs in creation order and never inserts an older bookmark", async () => {
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    ...planned, id: String(index), profile_name: `Recent ${index}`, created_at: new Date(2026, 10, 30 - index).toISOString(),
+  }));
+  const original = mocks.requestJson.getMockImplementation()!;
+  mocks.requestJson.mockImplementation(async (path, init) => {
+    if (path.endsWith("/load-tests")) return { items };
+    if (path.endsWith("/19")) return { ...items[19], state: "completed", output: "Updated" };
+    return original(path, init);
+  });
+  show("/services/svc/load-tests?run=plan-1");
+  await screen.findByRole("button", { name: "Start load test" });
+  const names = () => Array.from(document.querySelectorAll(".load-history-item strong"), el => el.textContent);
+  const expected = items.map(item => item.profile_name);
+  expect(names()).toEqual(expected);
+  fireEvent.click(screen.getByRole("button", { name: /Recent 19 planned/ }));
+  await screen.findByText("Updated");
+  expect(screen.getByRole("button", { name: /Recent 19 completed/ })).toBeInTheDocument();
+  expect(names()).toEqual(expected);
 });

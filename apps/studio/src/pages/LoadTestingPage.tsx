@@ -2,7 +2,7 @@ import { AssessmentBuilder } from "../chamber/AssessmentBuilder";
 import { ConnectionPanel } from "../chamber/ConnectionPanel";
 import { RunResults } from "../chamber/RunResults";
 import { TargetProfiles } from "../chamber/TargetProfiles";
-import { JsonView } from "../chamber/common";
+import { JsonView, post as body } from "../chamber/common";
 import { RunMonitor } from "../chamber/RunMonitor";
 import { LoadProfileManager } from "./LoadProfileManager";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
@@ -17,7 +17,6 @@ import { MetricLineChart, metricLabel, seriesLabel, podMetricLineColor } from ".
 import type { ServiceRecord, StudioLogListResponse, StudioMetricsResponse } from "../types";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "Unable to load test data.";
-const body = (value: unknown) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
 
 export function LoadTestingPage() {
   const { serviceId = "" } = useParams();
@@ -53,27 +52,34 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
   const selectionRevision = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [runError, setRunError] = useState("");
+  const [profileError, setProfileError] = useState("");
+  const [historyError, setHistoryError] = useState("");
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [revision, setRevision] = useState(0);
 
   useLayoutEffect(() => {
     // Invalidate outstanding actions even if navigation later returns to the same run.
     selectionRevision.current++;
-    setRun(null); setBusy(false); setError(""); setConfirmedTarget(false); setConfirmedFaults(false);
+    setRun(null); setBusy(false); setError(""); setRunError(""); setConfirmedTarget(false); setConfirmedFaults(false);
   }, [selected]);
 
   useEffect(() => {
     let alive = true;
-    void Promise.allSettled([
-      requestJson<{ profiles: LoadProfile[]; message: string; errors?: string[] }>(`${base}/profiles`),
-      requestJson<{ items: LoadRun[] }>(base),
-    ]).then(([options, recent]) => {
+    setHistoryLoaded(false);
+    void requestJson<{ profiles: LoadProfile[]; message: string; errors?: string[] }>(`${base}/profiles`).then(options => {
       if (!alive) return;
-      if (options.status === "fulfilled") {
-        setProfiles(options.value.profiles); setSetup(options.value.message); setImportErrors(options.value.errors || []);
-        if (options.value.profiles[0]) chooseProfile(options.value.profiles[0]);
-      } else { setSetup(""); setError(message(options.reason)); }
-      if (recent.status === "fulfilled") setHistory(recent.value.items);
-      else setError(message(recent.reason));
+      setProfileError(""); setProfiles(options.profiles); setSetup(options.message); setImportErrors(options.errors || []);
+      if (options.profiles[0]) chooseProfile(options.profiles[0]);
+    }, failure => {
+      if (!alive) return;
+      setSetup(""); setProfileError(message(failure));
+    });
+    void requestJson<{ items: LoadRun[] }>(base).then(recent => {
+      if (!alive) return;
+      setHistoryError(""); setHistory(recent.items); setHistoryLoaded(true);
+    }, failure => {
+      if (alive) setHistoryError(message(failure));
     });
     return () => { alive = false; };
   }, [base, profileRevision]);
@@ -86,12 +92,13 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
       try {
         const result = await requestJson<LoadRun>(`${base}/${encodeURIComponent(selected)}`);
         if (!alive) return;
-        setRun(result); setError("");
-        setHistory((old) => [result, ...old.filter((item) => item.id !== result.id)].slice(0, 20));
+        setRun(result); setRunError("");
+        // The history endpoint owns the latest twenty by creation time.
+        setHistory(old => old.map(item => item.id === result.id ? result : item));
         if (visible && (tab === "configure" || tab === "monitor") && result.state !== "planned" && !terminalLoadStates.has(result.state)) timer = setTimeout(poll, 4000);
       } catch (failure) {
         if (!alive) return;
-        setError(message(failure));
+        setRunError(message(failure));
         if (visible && (tab === "configure" || tab === "monitor")) timer = setTimeout(poll, 10000);
       }
     }
@@ -143,6 +150,8 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
       <div className="load-context"><span>{service.environment}</span><strong>{service.name}</strong><small>Powered by Ampule Chamber</small></div>
     </header>
     {error && <NoticeBanner tone="error">{error}</NoticeBanner>}
+    {runError && <NoticeBanner tone="error">{runError}</NoticeBanner>}
+    {profileError && <NoticeBanner tone="error">Could not load approved operations. {profileError}</NoticeBanner>}
     {!isAdmin && <NoticeBanner tone="info">You have read-only access. An administrator can create and start load tests.</NoticeBanner>}
     <nav className="chamber-main-tabs" aria-label="Load testing workspace">{["configure", "monitor", "results", "profiles", "connection"].map((value) => <button key={value} aria-current={tab === value ? "page" : undefined} onClick={() => chooseTab(value)}>{value[0].toUpperCase() + value.slice(1)}</button>)}</nav>
     <div className={`load-layout${tab === "monitor" ? " load-layout--monitor" : ""}`}><div className="load-main">
@@ -196,11 +205,12 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
           </SectionCard>
           {run.environment === service.environment ? <RunTelemetry key={run.id} service={service} run={run} active={visible} /> : <NoticeBanner tone="info">This run targets {run.environment}; the service is now registered in {service.environment}. Runner output and cancellation remain available. Current service telemetry is hidden because it may describe another environment.</NoticeBanner>}
         </>}
-      </> : <p role="status">Loading load test…</p>}
+      </> : runError ? <button style={secondaryButtonStyle} onClick={() => setRevision(old => old + 1)}>Retry loading run</button> : <p role="status">Loading load test…</p>}
       </>}
     </div><aside className="load-history"><SectionCard title="Recent load tests" subtitle="Latest 20 plans and runs · retained for 30 days">
       <button type="button" style={secondaryButtonStyle} onClick={() => selectRun("", "configure")}>New load test</button>
-      {!history.length && <p>Your service's load tests will appear here.</p>}
+      {historyError && <NoticeBanner tone="error">Could not load recent tests. {historyError}</NoticeBanner>}
+      {historyLoaded && !history.length && <p>Your service's load tests will appear here.</p>}
       {history.map((item) => <button className={`load-history-item ${selected === item.id ? "is-selected" : ""}`} aria-current={selected === item.id ? "true" : undefined} key={item.id} onClick={() => selectRun(item.id, tab === "connection" || tab === "profiles" ? "configure" : tab)}><strong>{item.profile_name}</strong><span>{item.state} · {formatTimestamp(item.created_at)}</span></button>)}
     </SectionCard></aside></div>
   </div>;
