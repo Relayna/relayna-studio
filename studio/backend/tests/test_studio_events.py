@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -10,7 +12,13 @@ import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
 from redis_transaction import RedisTransactions
 from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
-from relayna_studio.events import RedisStudioEventStore, StudioEventEnvelope, StudioEventStream, StudioPullSyncWorker
+from relayna_studio.events import (
+    RedisStudioEventStore,
+    StudioEventEnvelope,
+    StudioEventIngestService,
+    StudioEventStream,
+    StudioPullSyncWorker,
+)
 from test_studio_federation import install_service, make_capability_document, make_record
 
 from relayna.observability import RelaynaServiceEvent, ServiceEventSourceKind, StudioEventIngestMethod
@@ -413,6 +421,107 @@ def test_studio_pull_sync_advances_existing_cursor(monkeypatch) -> None:
         unchanged = client.get("/studio/services/payments-api/events")
         assert unchanged.json()["count"] == 2
         assert request_limits == ["200", "1", "200", "1"]
+
+
+@pytest.mark.asyncio
+async def test_pull_sync_bounds_workers_and_continues_past_stalled_and_failed_feeds(monkeypatch) -> None:
+    caps = make_capability_document(supported_routes=["events.feed"])
+    services = [make_record(service_id=f"feed{i}", capabilities=caps) for i in range(40)]
+    registry = AsyncMock()
+    registry.list_services.return_value = [
+        make_record(service_id="disabled", status=ServiceStatus.DISABLED, capabilities=caps),
+        make_record(service_id="unsupported"),
+        *services,
+    ]
+    store = RedisStudioEventStore(FakeRedis())
+    active = peak = 0
+
+    def track(method):
+        async def operation(*args):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0)
+                return await method(*args)
+            finally:
+                active -= 1
+
+        return operation
+
+    for name in ("get_pull_cursor", "insert_event", "set_pull_cursor"):
+        monkeypatch.setattr(store, name, track(getattr(store, name)))
+
+    requests = []
+    workers = set()
+    last_started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        service_id = request.url.host.split(".")[0]
+        requests.append(service_id)
+        workers.add(asyncio.current_task())
+        if service_id == "feed0":
+            await last_started.wait()
+        elif service_id == "feed1":
+            raise httpx.ReadError("dropped")
+        elif service_id == "feed39":
+            last_started.set()
+        await asyncio.sleep(0)
+        return feed_page(PROCESSING_EVENT)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ingest = StudioEventIngestService(registry, store, client, pull_storage_slots=asyncio.Semaphore(2))
+        await asyncio.wait_for(ingest.sync_registered_services(), timeout=2)
+
+    assert len(workers) == 16
+    assert peak == 2
+    assert sorted(requests) == sorted(service.service_id for service in services)
+    for service in services:
+        expected = None if service.service_id == "feed1" else "evt-1"
+        assert await store.get_pull_cursor(service.service_id) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_feed", [False, True])
+async def test_pull_cancellation_drains_workers_before_unlocking(cancel_feed: bool) -> None:
+    caps = make_capability_document(supported_routes=["events.feed"])
+    registry = AsyncMock()
+    registry.list_services.return_value = [make_record(service_id=sid, capabilities=caps) for sid in ("a", "b")]
+    started = asyncio.Event()
+    actions = []
+
+    class Coordinator:
+        @asynccontextmanager
+        async def try_lock(self, name):
+            try:
+                yield True
+            finally:
+                actions.append("unlock")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "a.example.test":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.01)
+                actions.append("drained")
+        await started.wait()
+        if cancel_feed:
+            raise asyncio.CancelledError
+        await asyncio.Event().wait()
+        return feed_page()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ingest = StudioEventIngestService(registry, RedisStudioEventStore(FakeRedis()), client)
+        worker = StudioPullSyncWorker(ingest, coordinator=Coordinator())
+        task = asyncio.create_task(worker.run_forever())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if not cancel_feed:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    assert actions == ["drained", "unlock"]
 
 
 @pytest.mark.asyncio
