@@ -576,12 +576,17 @@ def configure_observability(*, service: str, app: str, env: str) -> structlog.Bo
 ```
 
 Expose Relayna federation routes, metrics, status history, events, execution
-graphs, and observations from the API process:
+graphs, and observations from the API process. Supply the service's Relayna
+`topology` and mount the fixed `/events/feed` route before `/events/{task_id}`
+so Studio receives JSON when it polls the feed.
 
 ```python
 from fastapi import FastAPI
 
 from relayna.api import (
+    EVENTS_CAPABILITY_ROUTE_IDS,
+    EXECUTION_CAPABILITY_ROUTE_IDS,
+    STATUS_CAPABILITY_ROUTE_IDS,
     create_capabilities_router,
     create_events_router,
     create_execution_router,
@@ -589,6 +594,7 @@ from relayna.api import (
     create_relayna_lifespan,
     create_status_router,
     get_relayna_runtime,
+    merge_capability_route_ids,
 )
 
 app = FastAPI(
@@ -603,8 +609,18 @@ app = FastAPI(
 runtime = get_relayna_runtime(app)
 logger = configure_observability(service="orders-api", app="orders-api", env="prod-aks")
 
-app.include_router(create_capabilities_router(topology=topology))
+app.include_router(
+    create_capabilities_router(
+        topology=topology,
+        supported_routes=merge_capability_route_ids(
+            STATUS_CAPABILITY_ROUTE_IDS,
+            EVENTS_CAPABILITY_ROUTE_IDS,
+            EXECUTION_CAPABILITY_ROUTE_IDS,
+        ),
+    )
+)
 app.include_router(create_metrics_router(runtime.metrics))
+app.include_router(create_events_router(service_event_store=runtime.service_event_store))
 app.include_router(
     create_status_router(
         sse_stream=runtime.sse_stream,
@@ -612,19 +628,20 @@ app.include_router(
         latest_status_store=runtime.store,
     )
 )
-app.include_router(create_events_router(service_event_store=runtime.service_event_store))
 app.include_router(create_execution_router(execution_graph_service=runtime.execution_graph_service))
 ```
 
 Wire the worker to the same Redis observation store, expose worker metrics, and
 emit task-aware JSON logs. Relayna handles trace propagation across RabbitMQ
-headers; the worker only needs the OpenTelemetry SDK configured at startup.
+headers. Configure the OpenTelemetry SDK at startup, supply your initialized
+`rabbitmq_client`, and call `await run_worker()` from the worker entry point.
 
 ```python
 from redis.asyncio import Redis
 
 from relayna.api import RelaynaMetrics, start_metrics_http_server
-from relayna.consumer import RetryPolicy, TaskConsumer
+from relayna.consumer import RetryPolicy, TaskConsumer, TaskContext
+from relayna.contracts import TaskEnvelope
 from relayna.observability import RedisObservationStore, make_redis_observation_sink
 
 redis = Redis.from_url("redis://redis.default.svc.cluster.local:6379/0")
@@ -633,11 +650,11 @@ logger = configure_observability(service="orders-api", app="orders-worker", env=
 metrics = RelaynaMetrics(service="orders-api")
 
 
-async def handle_order(message: dict) -> None:
+async def handle_order(message: TaskEnvelope, context: TaskContext) -> None:
     logger.info(
         "order_handler_started",
-        task_id=message["task_id"],
-        correlation_id=message.get("correlation_id"),
+        task_id=message.task_id,
+        correlation_id=message.correlation_id,
         stage="worker",
     )
     ...
@@ -651,8 +668,10 @@ consumer = TaskConsumer(
     metrics=metrics,
 )
 
-start_metrics_http_server(metrics, port=8001)
-await consumer.run_forever()
+
+async def run_worker() -> None:
+    start_metrics_http_server(metrics, port=8001)
+    await consumer.run_forever()
 ```
 
 Use low-cardinality pod labels and Prometheus scrape annotations on both API and
