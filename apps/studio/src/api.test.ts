@@ -13,6 +13,7 @@ import {
   fetchFailedTasks,
   fetchIncidentInbox,
   fetchIncident,
+  fetchRecoveryPlans,
   updateIncident,
   splitIncident,
   mergeIncident,
@@ -100,6 +101,17 @@ function emptyDraft(): ServiceDraft {
 describe("Studio API helpers", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("requests summaries only for recovery lists and keeps the environment and offset", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ items: [], count: 0 }));
+    vi.stubGlobal("fetch", fetcher);
+    await fetchRecoveryPlans("us & eu", 50);
+    await fetchRecoveryPlans("");
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      "/studio/recovery/plans?environment=us+%26+eu&offset=50&summary=true",
+      "/studio/recovery/plans?offset=0&summary=true",
+    ]);
   });
 
   it("returns JSON and reports structured and unstructured request failures", async () => {

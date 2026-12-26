@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from "reac
 import { controlRecoveryPlan, createRecoveryPlan, fetchRecoveryPlan, fetchRecoveryPlans, previewRecovery } from "../api";
 import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
-import type { RecoveryItem, RecoveryPlan, RecoveryPreview, RecoverySelection } from "../types";
+import type { RecoveryItem, RecoveryPlan, RecoveryPlanSummary, RecoveryPreview, RecoverySelection } from "../types";
 import { InlineCodeBox, NoticeBanner, SectionCard, formatTimestamp, inputStyle, primaryButtonStyle, secondaryButtonStyle } from "../ui";
 
 type Handoff = { service_id: string; failure_ids: string[] };
@@ -47,8 +47,8 @@ export function RecoveryCenterPage() {
   const [preview, setPreview] = useState<RecoveryPreview | null>(null);
   const [selection, setSelection] = useState<RecoverySelection | null>(null);
   const requestId = useRef(crypto.randomUUID());
-  const [plans, setPlans] = useState<RecoveryPlan[]>([]);
-  const [total, setTotal] = useState(0);
+  const [plans, setPlans] = useState<RecoveryPlanSummary[]>([]);
+  const [total, setTotal] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
   const [plan, setPlan] = useState<RecoveryPlan | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -68,7 +68,7 @@ export function RecoveryCenterPage() {
   useEffect(() => {
     let active = true;
     const currentScope = `${planId || ""}:${environment}`;
-    setPlan(null); setPlans([]); setConfirmation(null); setLoading(true); setError(null); setReadError(null);
+    setPlan(null); setPlans([]); setTotal(null); setConfirmation(null); setLoading(true); setError(null); setReadError(null);
     let reading = false;
     async function load() {
       if (lock.current || reading || document.hidden) return;
@@ -176,12 +176,12 @@ export function RecoveryCenterPage() {
         })}>Save pinned plan</button>
       </div> : null}
     </SectionCard> : null}
-    {!planId ? <SectionCard title="Recovery plans" subtitle={`${total} plans${environment ? ` in ${environment}` : " across environments"}`}>
-      {!loading && !plans.length ? <p>No recovery plans yet. Select failed tasks to prepare the first cohort.</p> : null}
+    {!planId ? <SectionCard title="Recovery plans" subtitle={total === null ? undefined : `${total} plans${environment ? ` in ${environment}` : " across environments"}`}>
+      {total === 0 && !readError ? <p>No recovery plans yet. Select failed tasks to prepare the first cohort.</p> : null}
       <div className="studio-stack-sm">{plans.map((p) => <Link className="studio-subcard recovery-item" key={p.plan_id} to={`/recovery/${p.plan_id}${environment ? `?environment=${encodeURIComponent(environment)}` : ""}`}>
         <strong>{p.service_name} · {p.environment}</strong><span>{p.state} · {p.report.observed_success}/{p.report.selected} observed successes · {p.report.unknown_acceptance} acceptance unknown</span><span className="studio-inline-meta">{formatTimestamp(p.created_at)}</span>
       </Link>)}</div>
-      <div className="studio-action-row"><button style={secondaryButtonStyle} disabled={offset === 0 || loading} onClick={() => setOffset((n) => Math.max(0, n - 50))}>Previous plans</button><button style={secondaryButtonStyle} disabled={offset + 50 >= total || loading} onClick={() => setOffset((n) => n + 50)}>Next plans</button></div>
+      <div className="studio-action-row"><button style={secondaryButtonStyle} disabled={offset === 0 || loading} onClick={() => setOffset((n) => Math.max(0, n - 50))}>Previous plans</button><button style={secondaryButtonStyle} disabled={total === null || offset + 50 >= total || loading} onClick={() => setOffset((n) => n + 50)}>Next plans</button></div>
     </SectionCard> : null}
     {plan ? <>
       <SectionCard title={`${plan.service_name} · ${plan.environment}`} subtitle={`Plan ${plan.plan_id}`}>

@@ -234,6 +234,7 @@ def test_full_login_rbac_and_local_logout(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     with TestClient(app) as admin_client, TestClient(app) as reader_client:
         assert admin_client.get("/studio/services").status_code == 401
+        assert admin_client.get("/studio/recovery/plans?summary=true").status_code == 401
         assert admin_client.get("/studio/gateway/services").status_code == 200
         ingest = admin_client.post("/studio/ingest/events", json={"events": []})
         assert ingest.json()["detail"] != "Studio authentication is required."

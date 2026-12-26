@@ -913,6 +913,10 @@ export type RecoveryPlan = RecoveryPreview & {
   };
 };
 
+export type RecoveryPlanSummary = Pick<RecoveryPlan, "plan_id" | "service_name" | "environment" | "state" | "created_at"> & {
+  report: Pick<RecoveryPlan["report"], "selected" | "observed_success" | "unknown_acceptance">;
+};
+
 export type CockpitSource = {
   state: "fresh" | "stale" | "missing" | "partial" | "unsupported" | "unavailable" | "not_configured";
   detail: string;
