@@ -28,14 +28,9 @@ import type { ServiceDraft, ServiceRecord, StudioServiceSearchItem } from "../ty
 
 const REGISTRY_PAGE_SIZE = 25;
 
-type ConfirmationRequest = {
-  title: string;
-  body: string;
-  confirmLabel: string;
-  challengeText?: string;
-  challengeLabel?: string;
-  onConfirm: () => Promise<void>;
-};
+type DraftTextKey = {
+  [K in keyof ServiceDraft]-?: string extends ServiceDraft[K] ? K : never;
+}[keyof ServiceDraft];
 
 export function ServicesPage() {
   const navigate = useNavigate();
@@ -61,7 +56,7 @@ export function ServicesPage() {
   const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ServiceDraft>(servicesState.emptyDraft);
   const editorRef = useRef<HTMLDivElement | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<"save" | "delete" | null>(null);
   const [searchDraft, setSearchDraft] = useState({
     query: "",
     environment,
@@ -72,7 +67,7 @@ export function ServicesPage() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<StudioServiceSearchItem[] | null>(null);
-  const [confirmation, setConfirmation] = useState<ConfirmationRequest | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   useEffect(() => {
     searchVersion.current++;
@@ -80,6 +75,7 @@ export function ServicesPage() {
     setSearchLoading(false);
     setSearchDraft((current) => ({ ...current, environment }));
     setSearchResults(null);
+    setSearchError(null);
   }, [environment]);
 
   // Keep the clamped page if the registry later grows again.
@@ -93,10 +89,14 @@ export function ServicesPage() {
   }
 
   function startCreate() {
+    servicesState.clearMessages();
+    resetDraft();
+  }
+
+  function resetDraft() {
     setShowEditor(true);
     setEditingServiceId(null);
     setDraft({ ...servicesState.emptyDraft, environment: environment || servicesState.emptyDraft.environment });
-    servicesState.clearMessages();
   }
 
   function startEdit(service: ServiceRecord, opener: HTMLButtonElement) {
@@ -113,9 +113,29 @@ export function ServicesPage() {
     else registryRange.current?.focus();
   }
 
+  function textField(
+    key: DraftTextKey,
+    label: string,
+    placeholder: string,
+    options: { disabled?: boolean; readOnly?: boolean; inputMode?: "numeric" } = {},
+  ) {
+    return (
+      <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+        {label}
+        <input
+          {...options}
+          value={draft[key]}
+          onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))}
+          placeholder={placeholder}
+          style={inputStyle}
+        />
+      </label>
+    );
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSaving(true);
+    setPending("save");
     try {
       const saved = editingServiceId
         ? await servicesState.update(editingServiceId, draft)
@@ -126,37 +146,20 @@ export function ServicesPage() {
     } catch {
       // Shared services context populates the error banner for failed mutations.
     } finally {
-      setSaving(false);
+      setPending(null);
     }
-  }
-
-  function requestDeleteEditingService() {
-    if (!editingServiceId) {
-      return;
-    }
-    const serviceId = editingServiceId;
-    setConfirmation({
-      title: "Delete service",
-      body: `Delete '${serviceId}' from the Studio registry. This also removes retained task search documents for the service.`,
-      confirmLabel: "Delete Service",
-      challengeText: serviceId,
-      challengeLabel: `Type ${serviceId} to confirm deletion`,
-      onConfirm: async () => {
-        await handleDeleteEditingService(serviceId);
-      },
-    });
   }
 
   async function handleDeleteEditingService(serviceId: string) {
-    setSaving(true);
+    setPending("delete");
     try {
       await servicesState.remove(serviceId);
-      startCreate();
+      resetDraft();
     } catch {
       // Shared services context populates the error banner for failed mutations.
     } finally {
-      setSaving(false);
-      setConfirmation(null);
+      setPending(null);
+      setDeleteTarget(null);
     }
   }
 
@@ -248,7 +251,7 @@ export function ServicesPage() {
         {isAdmin && setupOpen && <ObservabilityProfileManager state={profilesState} />}
         <SectionCard
           title="Gateway Import"
-          subtitle="Export registered services for Gateway Admin."
+          subtitle="Export services from all environments for Gateway Admin."
           className="studio-section-card--compact"
           action={
             <a href="/studio/gateway/services" style={{ ...secondaryButtonStyle, textDecoration: "none" }}>
@@ -258,7 +261,7 @@ export function ServicesPage() {
           }
         >
           <div className="studio-metrics-grid studio-metrics-grid--4 studio-metrics-grid--compact">
-            <MetricCard label="Exportable" value={hasSnapshot ? String(scopedServices.length) : "—"} className="studio-metric-card--compact" />
+            <MetricCard label="Exportable" value={hasSnapshot ? String(servicesState.services.length) : "—"} className="studio-metric-card--compact" />
             <MetricCard label="Route Prefix" value="/services/*" className="studio-metric-card--compact" />
             <MetricCard label="Owner" value="Gateway" className="studio-metric-card--compact" />
             <MetricCard label="Credentials" value="Excluded" className="studio-metric-card--compact" />
@@ -417,34 +420,9 @@ export function ServicesPage() {
             }
           >
           <form onSubmit={handleSubmit} className="studio-stack-sm">
-            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-              Service id
-              <input
-                value={draft.service_id}
-                onChange={(event) => setDraft((current) => ({ ...current, service_id: event.target.value }))}
-                placeholder="payments-api"
-                style={inputStyle}
-                disabled={Boolean(editingServiceId)}
-              />
-            </label>
-            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-              Name
-              <input
-                value={draft.name}
-                onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
-                placeholder="Payments API"
-                style={inputStyle}
-              />
-            </label>
-            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-              Base URL
-              <input
-                value={draft.base_url}
-                onChange={(event) => setDraft((current) => ({ ...current, base_url: event.target.value }))}
-                placeholder="https://service.example.test"
-                style={inputStyle}
-              />
-            </label>
+            {textField("service_id", "Service id", "payments-api", { disabled: Boolean(editingServiceId) })}
+            {textField("name", "Name", "Payments API")}
+            {textField("base_url", "Base URL", "https://service.example.test")}
             <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
               Environment
               <input
@@ -458,24 +436,8 @@ export function ServicesPage() {
                 style={inputStyle}
               />
             </label>
-            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-              Tags
-              <input
-                value={draft.tags}
-                onChange={(event) => setDraft((current) => ({ ...current, tags: event.target.value }))}
-                placeholder="core, edge, latency-sensitive"
-                style={inputStyle}
-              />
-            </label>
-            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-              Auth mode
-              <input
-                value={draft.auth_mode}
-                onChange={(event) => setDraft((current) => ({ ...current, auth_mode: event.target.value }))}
-                placeholder="internal_network"
-                style={inputStyle}
-              />
-            </label>
+            {textField("tags", "Tags", "core, edge, latency-sensitive")}
+            {textField("auth_mode", "Auth mode", "internal_network")}
 
             <details style={insetSurfaceStyle}>
               <summary style={{ cursor: "pointer", fontSize: 16, fontWeight: 700, listStyle: "none" }}>Log Configuration</summary>
@@ -495,78 +457,14 @@ export function ServicesPage() {
                     <option value="loki">Loki</option>
                   </select>
                 </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Log base URL
-                  <input
-                    readOnly={Boolean(draft.log_profile_id)}
-                    value={draft.log_base_url}
-                    onChange={(event) => setDraft((current) => ({ ...current, log_base_url: event.target.value }))}
-                    placeholder="https://loki.example.test"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Loki tenant id
-                  <input
-                    readOnly={Boolean(draft.log_profile_id)}
-                    value={draft.log_tenant_id}
-                    onChange={(event) => setDraft((current) => ({ ...current, log_tenant_id: event.target.value }))}
-                    placeholder="optional"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Service label key
-                  <input
-                    value={draft.log_service_label_key}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, log_service_label_key: event.target.value }))
-                    }
-                    placeholder="service"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Service label value
-                  <input
-                    value={draft.log_service_label_value}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, log_service_label_value: event.target.value }))
-                    }
-                    placeholder="checker-service"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  App label key
-                  <input
-                    value={draft.log_app_label_key}
-                    onChange={(event) => setDraft((current) => ({ ...current, log_app_label_key: event.target.value }))}
-                    placeholder="app"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Additional selector labels
-                  <input
-                    value={draft.log_service_selector_labels}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, log_service_selector_labels: event.target.value }))
-                    }
-                    placeholder="namespace=prod"
-                    style={inputStyle}
-                  />
-                </label>
+                {textField("log_base_url", "Log base URL", "https://loki.example.test", { readOnly: Boolean(draft.log_profile_id) })}
+                {textField("log_tenant_id", "Loki tenant id", "optional", { readOnly: Boolean(draft.log_profile_id) })}
+                {textField("log_service_label_key", "Service label key", "service")}
+                {textField("log_service_label_value", "Service label value", "checker-service")}
+                {textField("log_app_label_key", "App label key", "app")}
+                {textField("log_service_selector_labels", "Additional selector labels", "namespace=prod")}
                 <div className="studio-form-grid studio-form-grid--triple">
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Log pod label
-                    <input
-                      value={draft.log_pod_label}
-                      onChange={(event) => setDraft((current) => ({ ...current, log_pod_label: event.target.value }))}
-                      placeholder="pod"
-                      style={inputStyle}
-                    />
-                  </label>
+                  {textField("log_pod_label", "Log pod label", "pod")}
                   <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
                     Log pod match
                     <select
@@ -583,47 +481,11 @@ export function ServicesPage() {
                       <option value="regex">Regex</option>
                     </select>
                   </label>
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Log pod value template
-                    <input
-                      value={draft.log_pod_value_template}
-                      onChange={(event) =>
-                        setDraft((current) => ({ ...current, log_pod_value_template: event.target.value }))
-                      }
-                      placeholder="{pod}"
-                      style={inputStyle}
-                    />
-                  </label>
+                  {textField("log_pod_value_template", "Log pod value template", "{pod}")}
                 </div>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Task id label
-                  <input
-                    value={draft.log_task_id_label}
-                    onChange={(event) => setDraft((current) => ({ ...current, log_task_id_label: event.target.value }))}
-                    placeholder="task_id"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Correlation id label
-                  <input
-                    value={draft.log_correlation_id_label}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, log_correlation_id_label: event.target.value }))
-                    }
-                    placeholder="correlation_id"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Level label
-                  <input
-                    value={draft.log_level_label}
-                    onChange={(event) => setDraft((current) => ({ ...current, log_level_label: event.target.value }))}
-                    placeholder="level"
-                    style={inputStyle}
-                  />
-                </label>
+                {textField("log_task_id_label", "Task id label", "task_id")}
+                {textField("log_correlation_id_label", "Correlation id label", "correlation_id")}
+                {textField("log_level_label", "Level label", "level")}
                 <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
                   Task match mode
                   <select
@@ -646,17 +508,7 @@ export function ServicesPage() {
                     <option value="structured_metadata">structured_metadata</option>
                   </select>
                 </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Task match template
-                  <input
-                    value={draft.log_task_match_template}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, log_task_match_template: event.target.value }))
-                    }
-                    placeholder="{task_id}"
-                    style={inputStyle}
-                  />
-                </label>
+                {textField("log_task_match_template", "Task match template", "{task_id}")}
               </div>
             </details>
 
@@ -678,130 +530,20 @@ export function ServicesPage() {
                     <option value="prometheus">Prometheus</option>
                   </select>
                 </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Prometheus base URL
-                  <input
-                    readOnly={Boolean(draft.metrics_profile_id)}
-                    value={draft.metrics_base_url}
-                    onChange={(event) => setDraft((current) => ({ ...current, metrics_base_url: event.target.value }))}
-                    placeholder="https://prometheus.example.test"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Namespace
-                  <input
-                    value={draft.metrics_namespace}
-                    onChange={(event) => setDraft((current) => ({ ...current, metrics_namespace: event.target.value }))}
-                    placeholder="prod"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Prometheus selector key
-                  <input
-                    value={draft.metrics_service_label_key}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, metrics_service_label_key: event.target.value }))
-                    }
-                    placeholder="service"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Prometheus selector value
-                  <input
-                    value={draft.metrics_service_label_value}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, metrics_service_label_value: event.target.value }))
-                    }
-                    placeholder="payments-api"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Additional selector labels
-                  <input
-                    value={draft.metrics_service_selector_labels}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, metrics_service_selector_labels: event.target.value }))
-                    }
-                    placeholder="app=payments-worker"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Relayna runtime service label
-                  <input
-                    value={draft.metrics_runtime_service_label_value}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, metrics_runtime_service_label_value: event.target.value }))
-                    }
-                    placeholder="relayna"
-                    style={inputStyle}
-                  />
-                </label>
+                {textField("metrics_base_url", "Prometheus base URL", "https://prometheus.example.test", { readOnly: Boolean(draft.metrics_profile_id) })}
+                {textField("metrics_namespace", "Namespace", "prod")}
+                {textField("metrics_service_label_key", "Prometheus selector key", "service")}
+                {textField("metrics_service_label_value", "Prometheus selector value", "payments-api")}
+                {textField("metrics_service_selector_labels", "Additional selector labels", "app=payments-worker")}
+                {textField("metrics_runtime_service_label_value", "Relayna runtime service label", "relayna")}
                 <div className="studio-form-grid studio-form-grid--triple">
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Namespace label
-                    <input
-                      value={draft.metrics_namespace_label}
-                      onChange={(event) =>
-                        setDraft((current) => ({ ...current, metrics_namespace_label: event.target.value }))
-                      }
-                      placeholder="namespace"
-                      style={inputStyle}
-                    />
-                  </label>
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Pod label
-                    <input
-                      value={draft.metrics_pod_label}
-                      onChange={(event) => setDraft((current) => ({ ...current, metrics_pod_label: event.target.value }))}
-                      placeholder="pod"
-                      style={inputStyle}
-                    />
-                  </label>
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Container label
-                    <input
-                      value={draft.metrics_container_label}
-                      onChange={(event) =>
-                        setDraft((current) => ({ ...current, metrics_container_label: event.target.value }))
-                      }
-                      placeholder="container"
-                      style={inputStyle}
-                    />
-                  </label>
+                  {textField("metrics_namespace_label", "Namespace label", "namespace")}
+                  {textField("metrics_pod_label", "Pod label", "pod")}
+                  {textField("metrics_container_label", "Container label", "container")}
                 </div>
                 <div className="studio-form-grid studio-form-grid--triple">
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Step seconds
-                    <input
-                      value={draft.metrics_step_seconds}
-                      onChange={(event) =>
-                        setDraft((current) => ({ ...current, metrics_step_seconds: event.target.value }))
-                      }
-                      inputMode="numeric"
-                      placeholder="30"
-                      style={inputStyle}
-                    />
-                  </label>
-                  <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                    Task padding seconds
-                    <input
-                      value={draft.metrics_task_window_padding_seconds}
-                      onChange={(event) =>
-                        setDraft((current) => ({
-                          ...current,
-                          metrics_task_window_padding_seconds: event.target.value,
-                        }))
-                      }
-                      inputMode="numeric"
-                      placeholder="120"
-                      style={inputStyle}
-                    />
-                  </label>
+                  {textField("metrics_step_seconds", "Step seconds", "30", { inputMode: "numeric" })}
+                  {textField("metrics_task_window_padding_seconds", "Task padding seconds", "120", { inputMode: "numeric" })}
                 </div>
               </div>
             </details>
@@ -822,52 +564,16 @@ export function ServicesPage() {
                     <option value="tempo">Tempo</option>
                   </select>
                 </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Tempo base URL
-                  <input
-                    readOnly={Boolean(draft.trace_profile_id)}
-                    value={draft.trace_base_url}
-                    onChange={(event) => setDraft((current) => ({ ...current, trace_base_url: event.target.value }))}
-                    placeholder="https://tempo.example.test"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Public Tempo URL
-                  <input
-                    value={draft.trace_public_base_url}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, trace_public_base_url: event.target.value }))
-                    }
-                    placeholder="http://localhost:3200"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Tenant ID
-                  <input
-                    readOnly={Boolean(draft.trace_profile_id)}
-                    value={draft.trace_tenant_id}
-                    onChange={(event) => setDraft((current) => ({ ...current, trace_tenant_id: event.target.value }))}
-                    placeholder="tenant-a"
-                    style={inputStyle}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                  Query path
-                  <input
-                    value={draft.trace_query_path}
-                    onChange={(event) => setDraft((current) => ({ ...current, trace_query_path: event.target.value }))}
-                    placeholder="/api/traces/{trace_id}"
-                    style={inputStyle}
-                  />
-                </label>
+                {textField("trace_base_url", "Tempo base URL", "https://tempo.example.test", { readOnly: Boolean(draft.trace_profile_id) })}
+                {textField("trace_public_base_url", "Public Tempo URL", "http://localhost:3200")}
+                {textField("trace_tenant_id", "Tenant ID", "tenant-a", { readOnly: Boolean(draft.trace_profile_id) })}
+                {textField("trace_query_path", "Query path", "/api/traces/{trace_id}")}
               </div>
             </details>
 
-            <button type="submit" disabled={saving} style={primaryButtonStyle}>
+            <button type="submit" disabled={pending !== null} style={primaryButtonStyle}>
               <StudioIcon name="save" />
-              {saving ? "Saving..." : editingServiceId ? "Save Service" : "Register Service"}
+              {pending === "save" ? "Saving..." : editingServiceId ? "Save Service" : "Register Service"}
             </button>
           </form>
 
@@ -880,12 +586,12 @@ export function ServicesPage() {
                 </Link>
                 <button
                   type="button"
-                  onClick={requestDeleteEditingService}
-                  disabled={saving}
+                  onClick={() => setDeleteTarget(editingServiceId)}
+                  disabled={pending !== null}
                   style={destructiveButtonStyle}
                 >
                   <StudioIcon name="delete" />
-                  {saving ? "Deleting..." : "Delete Service"}
+                  {pending === "delete" ? "Deleting..." : "Delete Service"}
                 </button>
               </div>
             </SectionCard>
@@ -1034,17 +740,17 @@ export function ServicesPage() {
           </>
         ) : null}
       </SectionCard>
-      {confirmation ? (
+      {deleteTarget ? (
         <ConfirmationDialog
-          title={confirmation.title}
-          body={<p>{confirmation.body}</p>}
-          confirmLabel={confirmation.confirmLabel}
-          challengeText={confirmation.challengeText}
-          challengeLabel={confirmation.challengeLabel}
-          pending={saving}
+          title="Delete service"
+          body={<p>Delete '{deleteTarget}' from the Studio registry. This also removes retained task search documents for the service.</p>}
+          confirmLabel="Delete Service"
+          challengeText={deleteTarget}
+          challengeLabel={`Type ${deleteTarget} to confirm deletion`}
+          pending={pending === "delete"}
           tone="danger"
-          onCancel={() => setConfirmation(null)}
-          onConfirm={() => void confirmation.onConfirm()}
+          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => void handleDeleteEditingService(deleteTarget)}
         />
       ) : null}
     </div>
