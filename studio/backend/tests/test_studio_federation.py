@@ -68,7 +68,7 @@ class FakeRedis:
         items = self.lists.get(key, [])
         return items[int(start) : int(stop) + 1]
 
-    def pipeline(self) -> FakePipeline:
+    def pipeline(self, *, transaction: bool = True) -> FakePipeline:
         return FakePipeline(self)
 
     async def aclose(self) -> None:
@@ -79,6 +79,9 @@ class FakePipeline:
     def __init__(self, redis: FakeRedis) -> None:
         self._redis = redis
         self._ops: list[tuple[str, tuple[object, ...]]] = []
+
+    def pttl(self, key: str) -> None:
+        self._ops.append(("pttl", (key,)))
 
     def lpush(self, key: str, payload: str) -> None:
         self._ops.append(("lpush", (key, payload)))
@@ -98,7 +101,9 @@ class FakePipeline:
     async def execute(self) -> list[object]:
         results: list[object] = []
         for op, args in self._ops:
-            if op == "lpush":
+            if op == "pttl":
+                results.append(-1 if args[0] in self._redis.values else -2)
+            elif op == "lpush":
                 key, payload = args
                 self._redis.lists.setdefault(str(key), []).insert(0, str(payload))
                 results.append(1)

@@ -4,15 +4,18 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import batched
+from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
+from redis.exceptions import NoPermissionError
 
 from relayna.api import EVENTS_FEED_ROUTE_ID, CapabilityDocument, sse_response
 from relayna.observability import (
@@ -36,6 +39,7 @@ if TYPE_CHECKING:
     from .search import StudioSearchIndexer
 
 LOGGER = logging.getLogger(__name__)
+_REPLAY_BATCH_SIZE = 128
 
 
 def _utcnow() -> datetime:
@@ -218,6 +222,23 @@ class RedisStudioEventStore:
 
     def task_channel(self, service_id: str, task_id: str) -> str:
         return f"{self.prefix}:channel:task:{service_id}:{task_id}"
+
+    async def _replay_task_evidence(self, envelopes: Iterable[StudioEventEnvelope]) -> None:
+        for batch in batched(envelopes, _REPLAY_BATCH_SIZE):
+            # Check only key lifetimes. Reading the payloads here would transfer history twice.
+            pipe = self.redis.pipeline(transaction=False)
+            for envelope in batch:
+                pipe.pttl(self.event_key(_event_dedupe_key(envelope.service_id, envelope.event)))
+            started = monotonic()
+            try:
+                lifetimes = await pipe.execute()
+            except NoPermissionError:
+                # Redis ACLs that predate this optimization may only allow the original commands.
+                lifetimes = [-2] * len(batch)
+            for envelope, ttl_ms in zip(batch, lifetimes, strict=True):
+                # -1 is persistent, -2 is absent. Earlier inserts may outlast a short TTL.
+                if ttl_ms != -1 and ttl_ms <= (monotonic() - started) * 1000:
+                    await self.insert_event(envelope)
 
     async def insert_event(self, envelope: StudioEventEnvelope) -> bool:
         event = envelope.event
