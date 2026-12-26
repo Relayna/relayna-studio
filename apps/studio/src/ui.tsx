@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -51,35 +52,32 @@ export const mutedTextStyle: CSSProperties = {
   overflowWrap: "anywhere",
 };
 
-export const primaryButtonStyle: CSSProperties = {
+const buttonStyle: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   justifyContent: "center",
   gap: 8,
-  border: "none",
   borderRadius: 14,
+  fontWeight: 500,
+  cursor: "pointer",
+};
+
+export const primaryButtonStyle: CSSProperties = {
+  ...buttonStyle,
+  border: "none",
   background: "var(--studio-primary)",
   color: "var(--studio-primary-contrast)",
   padding: "12px 16px",
   fontSize: 14,
-  fontWeight: 500,
-  cursor: "pointer",
-  boxShadow: "none",
 };
 
 export const secondaryButtonStyle: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  justifyContent: "center",
-  gap: 8,
-  borderRadius: 14,
+  ...buttonStyle,
   border: "1px solid var(--studio-border)",
   background: "var(--studio-surface)",
   color: "var(--studio-text)",
   padding: "10px 14px",
   fontSize: 13,
-  fontWeight: 500,
-  cursor: "pointer",
 };
 
 export function StudioIcon({
@@ -353,22 +351,21 @@ export function ConfirmationDialog({
   const dialogRef = useRef<HTMLElement | null>(null);
   const challengeInputRef = useRef<HTMLInputElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
-  const previouslyFocusedElementRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setChallengeValue("");
   }, [title, challengeText]);
 
-  useEffect(() => {
-    previouslyFocusedElementRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusTarget = challengeInputRef.current || cancelButtonRef.current || dialogRef.current;
-    focusTarget?.focus();
-
-    return () => {
-      previouslyFocusedElementRef.current?.focus();
-    };
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => opener?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    // Both action buttons are disabled during submission.
+    const target = challengeInputRef.current ?? (pending ? dialogRef.current : cancelButtonRef.current);
+    target?.focus();
+  }, [pending, challengeText]);
 
   const requiresChallenge = Boolean(challengeText);
   const challengeMatches = !requiresChallenge || challengeValue === challengeText;
@@ -407,7 +404,7 @@ export function ConfirmationDialog({
     const lastElement = focusableElements[focusableElements.length - 1];
     const activeElement = document.activeElement;
     const activeElementIsInsideDialog =
-      activeElement instanceof Node && Boolean(dialogRef.current?.contains(activeElement));
+      activeElement !== dialogRef.current && Boolean(dialogRef.current?.contains(activeElement));
 
     if (event.shiftKey && (!activeElementIsInsideDialog || activeElement === firstElement)) {
       event.preventDefault();
@@ -469,14 +466,16 @@ export function ConfirmationDialog({
   );
 }
 
-const statusPalette: Record<ServiceStatus, { background: string; border: string; color: string }> = {
+type BadgePalette = { background: string; border: string; color: string };
+
+const statusPalette: Record<ServiceStatus, BadgePalette> = {
   registered: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
   healthy: { background: "var(--rn-color-success-surface)", border: "var(--rn-color-success)", color: "var(--rn-color-success)" },
   unavailable: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
   disabled: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
 };
 
-const healthPalette: Record<HealthStatus, { background: string; border: string; color: string }> = {
+const healthPalette: Record<HealthStatus, BadgePalette> = {
   healthy: { background: "var(--rn-color-success-surface)", border: "var(--rn-color-success)", color: "var(--rn-color-success)" },
   degraded: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
   stale: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
@@ -501,17 +500,11 @@ export function formatTimestamp(value?: string | null) {
 }
 
 export function formatLogLevel(value?: string | null) {
-  if (!value) {
-    return "unlabeled";
-  }
-  return value;
+  return value || "unlabeled";
 }
 
 export function formatLogSource(value?: string | null) {
-  if (!value) {
-    return "unknown";
-  }
-  return value;
+  return value || "unknown";
 }
 
 export function supportsCapability(capabilities: Record<string, unknown> | null | undefined, capabilityId: string) {
@@ -607,8 +600,7 @@ export function buildMermaid(graph: ExecutionGraph) {
   return lines.join("\n");
 }
 
-export function StatusBadge({ status }: { status: ServiceStatus }) {
-  const palette = statusPalette[status];
+function Badge({ status, palette }: { status: ServiceStatus | HealthStatus; palette: BadgePalette }) {
   return (
     <span
       style={{
@@ -631,28 +623,12 @@ export function StatusBadge({ status }: { status: ServiceStatus }) {
   );
 }
 
+export function StatusBadge({ status }: { status: ServiceStatus }) {
+  return <Badge status={status} palette={statusPalette[status]} />;
+}
+
 export function HealthBadge({ status }: { status: HealthStatus }) {
-  const palette = healthPalette[status];
-  return (
-    <span
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        borderRadius: 999,
-        padding: "6px 10px",
-        border: `1px solid ${palette.border}`,
-        background: palette.background,
-        color: palette.color,
-        fontSize: 12,
-        fontWeight: 500,
-        textTransform: "uppercase",
-        letterSpacing: 0.9,
-      }}
-    >
-      {status}
-    </span>
-  );
+  return <Badge status={status} palette={healthPalette[status]} />;
 }
 
 export function LogSourceBadge({ source }: { source?: string | null }) {
@@ -920,7 +896,6 @@ export function InlineCodeBox({ value, minHeight = 180, label }: { value: string
         resize: "vertical",
         fontFamily: "var(--rn-font-family-mono)",
         fontSize: 12,
-        background: "var(--studio-surface-strong)",
       }}
     />
   );
