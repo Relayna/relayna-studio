@@ -127,6 +127,26 @@ describe("Studio API helpers", () => {
     await expect(requestJson("/generic-error")).rejects.toThrow("Request failed with status 502.");
   });
 
+  it("reports validation messages without echoing invalid inputs or unrelated detail", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ detail: [
+        { loc: ["query", "step"], msg: "Must be positive", input: "private input" },
+        { loc: [], msg: "Invalid time range" }, null, { msg: 42 },
+      ] }, 422))
+      .mockResolvedValueOnce(jsonResponse({ detail: { input: "private input" } }, 422));
+    vi.stubGlobal("fetch", fetchMock);
+    const listener = vi.fn();
+    window.addEventListener("relayna:api-error", listener);
+    try {
+      const message = "query.step: Must be positive\nInvalid time range";
+      await expect(fetchServiceMetrics("orders")).rejects.toMatchObject({ message, status: 422 });
+      expect(listener.mock.calls[0][0].detail.message).toBe(message);
+      await expect(fetchServiceLogs("orders", {})).rejects.toThrow("Request failed with status 422.");
+    } finally {
+      window.removeEventListener("relayna:api-error", listener);
+    }
+  });
+
   it("rejects unreadable telemetry responses but accepts a no-content service deletion", async () => {
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response("<html>Bad gateway</html>"))
@@ -138,7 +158,7 @@ describe("Studio API helpers", () => {
     await expect(fetchServiceMetrics("orders")).rejects.toThrow("Studio returned invalid JSON.");
     await expect(fetchServiceMetrics("orders")).rejects.toThrow("Studio returned invalid JSON.");
     await expect(fetchServiceMetrics("orders")).resolves.toEqual({ series: [] });
-    await expect(deleteService("orders")).resolves.toBeNull();
+    await expect(deleteService("orders")).resolves.toBeUndefined();
   });
 
   it("propagates an abort while reading a successful response body", async () => {
@@ -388,6 +408,7 @@ describe("Studio API helpers", () => {
     await updateServiceStatus("service/id", "disabled");
     await refreshService("service/id");
     await runHealthCheck("service/id");
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await deleteService("service/id");
     await fetchTaskEvents("service/id", "task/id", 7);
     await fetchTaskTraces("service/id", "task/id");
@@ -404,6 +425,7 @@ describe("Studio API helpers", () => {
 
     const calls = fetchMock.mock.calls.map(([input, init]) => [String(input), init?.method || "GET"]);
     expect(calls).toContainEqual(["/studio/services/service%2Fid", "PATCH"]);
+    expect(calls).toContainEqual(["/studio/services/service%2Fid", "DELETE"]);
     expect(calls).toContainEqual(["/studio/tasks/service%2Fid/task%2Fid?join=none", "GET"]);
     expect(calls).toContainEqual(["/studio/failed-tasks/service%2Fid/failure%2Fid", "DELETE"]);
     expect(calls).toHaveLength(20);

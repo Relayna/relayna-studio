@@ -66,6 +66,23 @@ export async function requestJson<T>(input: string, init?: RequestInit): Promise
   return request;
 }
 
+function apiErrorMessage(detail: unknown, status: number) {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    // FastAPI validation errors can also carry the submitted input and context.
+    const messages: string[] = [];
+    for (const issue of detail) {
+      if (typeof issue?.msg !== "string" || !issue.msg.trim()) continue;
+      const field = Array.isArray(issue.loc)
+        ? issue.loc.filter((part: unknown) => typeof part === "string" || typeof part === "number").join(".")
+        : "";
+      messages.push(field ? `${field}: ${issue.msg}` : issue.msg);
+    }
+    if (messages.length) return messages.join("\n");
+  }
+  return `Request failed with status ${status}.`;
+}
+
 async function performRequest<T>(input: string, init?: RequestInit): Promise<T> {
   const method = (init?.method || "GET").toUpperCase();
   let resolvedInit = init;
@@ -84,8 +101,8 @@ async function performRequest<T>(input: string, init?: RequestInit): Promise<T> 
   try {
     const response = await fetch(input, { ...resolvedInit, signal: controller.signal });
     if (!response.ok) {
-      const payload = (await response.json().catch(() => null)) as { detail?: string; auth_mode?: string } | null;
-      const message = payload?.detail || `Request failed with status ${response.status}.`;
+      const payload = (await response.json().catch(() => null)) as { detail?: unknown; auth_mode?: string } | null;
+      const message = apiErrorMessage(payload?.detail, response.status);
       window.dispatchEvent(
         new CustomEvent("relayna:api-error", { detail: { status: response.status, input, message, authMode: payload?.auth_mode } }),
       );
@@ -383,7 +400,7 @@ export async function runHealthCheck(serviceId: string) {
 }
 
 export async function deleteService(serviceId: string) {
-  return requestJson<Record<string, unknown>>(`/studio/services/${encodeURIComponent(serviceId)}`, {
+  await requestJson<null>(`/studio/services/${encodeURIComponent(serviceId)}`, {
     method: "DELETE",
   });
 }
