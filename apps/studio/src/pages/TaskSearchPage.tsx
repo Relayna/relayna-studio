@@ -126,7 +126,11 @@ export function TaskSearchPage() {
       }, (item) => `${item.last_seen_at || ""}|${item.task_id}`) : null;
       const payload = scoped || await searchTasks(nextQuery);
       if (version !== requestVersion.current) return;
-      if (scoped?.errors.length) setError(`Partial search: ${scoped.errors.map((item) => `${item.service_id}: ${item.detail}`).join("; ")}`);
+      if (scoped?.errors.length) {
+        const details = scoped.errors.map((item) => `${item.service_id}: ${item.detail}`).join("; ");
+        if (!scoped.scanned_services.length) throw new Error(`Search unavailable: ${details}`);
+        setError(`Partial search: ${details}`);
+      }
       setResult((current) =>
         nextQuery.cursor && current
           ? {

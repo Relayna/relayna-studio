@@ -562,12 +562,16 @@ export function MetricLineChart({
 }
 
 export function ServiceDetailPage() {
+  const { serviceId = "" } = useParams();
+  return <ServiceDetail key={serviceId} serviceId={serviceId} />;
+}
+
+function ServiceDetail({ serviceId }: { serviceId: string }) {
   const workspaceView = useWorkspaceView();
   const workspaceViewRef = useRef(workspaceView);
   workspaceViewRef.current = workspaceView;
   const { isAdmin } = useStudioAuth();
   const navigate = useNavigate();
-  const { serviceId = "" } = useParams();
   const servicesState = useStudioServices();
   const service = servicesState.servicesById.get(serviceId) || null;
   const serviceLogConfigKey = `${service?.service_id || ""}:${service?.log_config ? "configured" : "unconfigured"}`;

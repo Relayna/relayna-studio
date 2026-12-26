@@ -31,6 +31,10 @@ const emptyState: DlqQueryState = {
 
 export function DlqPage() {
   const { serviceId = "" } = useParams();
+  return <ServiceDlq key={serviceId} serviceId={serviceId} />;
+}
+
+function ServiceDlq({ serviceId }: { serviceId: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const servicesState = useStudioServices();
   const service = servicesState.servicesById.get(serviceId) || null;
@@ -219,10 +223,10 @@ export function DlqPage() {
         </form>
 
         {loading ? <p style={mutedTextStyle}>Loading DLQ messages...</p> : null}
-        {!loading && mode === "indexed" && !(indexedPayload?.items.length || 0) ? (
+        {!loading && !error && mode === "indexed" && indexedPayload?.items.length === 0 ? (
           <p style={mutedTextStyle}>No DLQ messages matched the current filters.</p>
         ) : null}
-        {!loading && mode === "broker" && !(brokerPayload?.items.length || 0) ? (
+        {!loading && !error && mode === "broker" && brokerPayload?.items.length === 0 ? (
           <p style={mutedTextStyle}>No live broker DLQ messages matched the current filters.</p>
         ) : null}
         {mode === "indexed" && indexedPayload?.items.length ? (

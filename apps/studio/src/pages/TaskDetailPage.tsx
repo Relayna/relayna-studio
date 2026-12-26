@@ -676,6 +676,7 @@ export function TaskDetailPage() {
       setTaskTracePath(null);
       setTaskTracePathError(null);
       setSelectedTracePathNodeId(null);
+      setSelectedTraceSpan(null);
       return;
     }
     setTaskTimeline(null);
@@ -900,6 +901,7 @@ export function TaskDetailPage() {
       setTaskTracePathError(fetchError instanceof Error ? fetchError.message : "Unable to load task trace path.");
     } finally {
       if (requestVersions.current["loadTaskTracePath"] !== version) return;
+      setSelectedTraceSpan(null);
       setTaskTracePathLoading(false);
     }
   }
@@ -1763,7 +1765,7 @@ export function TaskDetailPage() {
       </div>
       </div>
 
-      {selectedTraceSpan ? (
+      {taskDetail && selectedTraceSpan ? (
         <div
           className="studio-dialog-backdrop"
           role="presentation"
