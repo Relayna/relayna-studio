@@ -105,6 +105,63 @@ function isoToLocalDateTime(value: string) {
   return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
 }
 
+async function checkManualWindow(
+  label: "Service log" | "Service event" | "Task log",
+  reload: string,
+  path: string,
+  from: string,
+  to: string,
+) {
+  fireEvent.change(screen.getByLabelText(label + " window mode"), { target: { value: "manual" } });
+  await waitFor(() => expect(screen.getByLabelText(label + " from")).toBeEnabled());
+  const localFrom = isoToLocalDateTime(from);
+  const localTo = isoToLocalDateTime(to);
+  fireEvent.change(screen.getByLabelText(label + " from"), { target: { value: localFrom } });
+  fireEvent.change(screen.getByLabelText(label + " to"), { target: { value: localTo } });
+  await waitFor(() => {
+    expect(screen.getByLabelText(label + " from")).toHaveValue(localFrom);
+    expect(screen.getByLabelText(label + " to")).toHaveValue(localTo);
+  });
+
+  const beforeReload = fetchMock.mock.calls.length;
+  fireEvent.click(screen.getByRole("button", { name: reload }));
+  await waitFor(() => {
+    const windows = getRequests(beforeReload)
+      .filter((url) => url.pathname === path)
+      .map(({ searchParams }) => [searchParams.get("from"), searchParams.get("to")]);
+    expect(windows).toContainEqual([new Date(from).toISOString(), new Date(to).toISOString()]);
+  });
+}
+
+async function checkQuickWindow(label: string, path: string) {
+  const beforeChange = fetchMock.mock.calls.length;
+  fireEvent.change(screen.getByLabelText(label + " window mode"), { target: { value: "15m" } });
+  await waitFor(() => {
+    const durations = getRequests(beforeChange)
+      .filter((url) => url.pathname === path)
+      .map(({ searchParams }) => Date.parse(searchParams.get("to") ?? "") - Date.parse(searchParams.get("from") ?? ""));
+    expect(durations).toContain(15 * 60 * 1000);
+  });
+}
+
+function deferFirstLogRequest(path: string, detail: string) {
+  const baseImpl = fetchMock.getMockImplementation()!;
+  let calls = 0;
+  let resolveFirst!: (response: Response) => void;
+  const first = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+  fetchMock.mockImplementation(async (input, init) => {
+    if (String(input).startsWith(path + "?") && (init?.method || "GET") === "GET") {
+      calls += 1;
+      return calls === 1 ? first : jsonResponse({ detail }, 502);
+    }
+    return baseImpl(input, init);
+  });
+  return {
+    get calls() { return calls; },
+    resolveEmpty: () => resolveFirst(jsonResponse({ count: 0, items: [], next_cursor: null })),
+  };
+}
+
 function serviceListResponse(services: MockServiceRecord[]) {
   return jsonResponse({ count: services.length, services });
 }
@@ -561,8 +618,8 @@ function mockPodDiscovery() {
   });
 }
 
-function getRequests() {
-  return fetchMock.mock.calls
+function getRequests(start = 0) {
+  return fetchMock.mock.calls.slice(start)
     .filter(([, init]) => (init?.method || "GET") === "GET")
     .map(([input]) => new URL(String(input), "http://studio.test"));
 }
@@ -1619,27 +1676,10 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Payments API" })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service log window mode"), { target: { value: "manual" } });
-    await waitFor(() => expect(screen.getByLabelText("Service log from")).toBeEnabled());
-    const serviceLogFrom = isoToLocalDateTime("2026-04-08T09:50:00Z");
-    const serviceLogTo = isoToLocalDateTime("2026-04-08T10:10:00Z");
-    fireEvent.change(screen.getByLabelText("Service log from"), { target: { value: serviceLogFrom } });
-    fireEvent.change(screen.getByLabelText("Service log to"), { target: { value: serviceLogTo } });
-    await waitFor(() => expect(screen.getByLabelText("Service log from")).toHaveValue(serviceLogFrom));
-    await waitFor(() => expect(screen.getByLabelText("Service log to")).toHaveValue(serviceLogTo));
-    fireEvent.click(screen.getByRole("button", { name: "Reload Logs" }));
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/logs" &&
-          parsed.searchParams.get("from") === new Date("2026-04-08T09:50:00Z").toISOString() &&
-          parsed.searchParams.get("to") === new Date("2026-04-08T10:10:00Z").toISOString()
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkManualWindow(
+      "Service log", "Reload Logs", "/studio/services/payments-api/logs",
+      "2026-04-08T09:50:00Z", "2026-04-08T10:10:00Z",
+    );
   });
 
   it("applies quick service log windows immediately", async () => {
@@ -1676,57 +1716,21 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByText("old service log line")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service log window mode"), { target: { value: "15m" } });
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        const from = parsed.searchParams.get("from");
-        const to = parsed.searchParams.get("to");
-        return (
-          parsed.pathname === "/studio/services/payments-api/logs" &&
-          Boolean(from) &&
-          Boolean(to) &&
-          new Date(to || "").getTime() - new Date(from || "").getTime() === 15 * 60 * 1000
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkQuickWindow("Service log", "/studio/services/payments-api/logs");
     await waitFor(() => expect(screen.queryByText("old service log line")).not.toBeInTheDocument());
   });
 
   it("renders service log loading, empty, and error states", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let serviceLogCalls = 0;
-    let resolveServiceLogs: ((response: Response) => void) | null = null;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-
-      if (url.startsWith("/studio/services/payments-api/logs?") && method === "GET") {
-        serviceLogCalls += 1;
-        if (serviceLogCalls === 1) {
-          return await new Promise<Response>((resolve) => {
-            resolveServiceLogs = resolve;
-          });
-        }
-        return jsonResponse({ detail: "Loki query failed." }, 502);
-      }
-
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    const logs = deferFirstLogRequest("/studio/services/payments-api/logs", "Loki query failed.");
 
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Payments API" })).toBeInTheDocument();
     expect(await screen.findByText("Loading service logs...")).toBeInTheDocument();
-
-    await act(async () => {
-      resolveServiceLogs?.(jsonResponse({ count: 0, items: [], next_cursor: null }));
-      await Promise.resolve();
-    });
+    expect(logs.calls).toBe(1);
+    await act(async () => logs.resolveEmpty());
 
     expect(await screen.findByText("No service logs matched the current filters.")).toBeInTheDocument();
 
@@ -1864,27 +1868,10 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Payments API" })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "manual" } });
-    await waitFor(() => expect(screen.getByLabelText("Service event from")).toBeEnabled());
-    const serviceEventFrom = isoToLocalDateTime("2026-04-08T09:45:00Z");
-    const serviceEventTo = isoToLocalDateTime("2026-04-08T10:15:00Z");
-    fireEvent.change(screen.getByLabelText("Service event from"), { target: { value: serviceEventFrom } });
-    fireEvent.change(screen.getByLabelText("Service event to"), { target: { value: serviceEventTo } });
-    await waitFor(() => expect(screen.getByLabelText("Service event from")).toHaveValue(serviceEventFrom));
-    await waitFor(() => expect(screen.getByLabelText("Service event to")).toHaveValue(serviceEventTo));
-    fireEvent.click(screen.getByRole("button", { name: "Reload Activity" }));
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/events" &&
-          parsed.searchParams.get("from") === new Date("2026-04-08T09:45:00Z").toISOString() &&
-          parsed.searchParams.get("to") === new Date("2026-04-08T10:15:00Z").toISOString()
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkManualWindow(
+      "Service event", "Reload Activity", "/studio/services/payments-api/events",
+      "2026-04-08T09:45:00Z", "2026-04-08T10:15:00Z",
+    );
   });
 
   it.each(["service", "task"])("preserves scoped live %s arrivals across a delayed snapshot", async (scope) => {
@@ -1958,22 +1945,7 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByText("task-old")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "15m" } });
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        const from = parsed.searchParams.get("from");
-        const to = parsed.searchParams.get("to");
-        return (
-          parsed.pathname === "/studio/services/payments-api/events" &&
-          Boolean(from) &&
-          Boolean(to) &&
-          new Date(to || "").getTime() - new Date(from || "").getTime() === 15 * 60 * 1000
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkQuickWindow("Service event", "/studio/services/payments-api/events");
     await waitFor(() => expect(screen.queryByText("task-old")).not.toBeInTheDocument());
   });
 
@@ -3546,27 +3518,10 @@ describe("App", () => {
     await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "manual" } });
-    await waitFor(() => expect(screen.getByLabelText("Task log from")).toBeEnabled());
-    const taskLogFrom = isoToLocalDateTime("2026-04-08T09:55:00Z");
-    const taskLogTo = isoToLocalDateTime("2026-04-08T10:06:00Z");
-    fireEvent.change(screen.getByLabelText("Task log from"), { target: { value: taskLogFrom } });
-    fireEvent.change(screen.getByLabelText("Task log to"), { target: { value: taskLogTo } });
-    await waitFor(() => expect(screen.getByLabelText("Task log from")).toHaveValue(taskLogFrom));
-    await waitFor(() => expect(screen.getByLabelText("Task log to")).toHaveValue(taskLogTo));
-    fireEvent.click(screen.getByRole("button", { name: "Reload Logs" }));
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/tasks/payments-api/task-123/logs" &&
-          parsed.searchParams.get("from") === new Date("2026-04-08T09:55:00Z").toISOString() &&
-          parsed.searchParams.get("to") === new Date("2026-04-08T10:06:00Z").toISOString()
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkManualWindow(
+      "Task log", "Reload Logs", "/studio/tasks/payments-api/task-123/logs",
+      "2026-04-08T09:55:00Z", "2026-04-08T10:06:00Z",
+    );
   });
 
   it("applies quick task log windows immediately", async () => {
@@ -3611,60 +3566,22 @@ describe("App", () => {
     await openTaskTelemetry();
 
     expect(await screen.findByText("old task log line")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "15m" } });
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        const from = parsed.searchParams.get("from");
-        const to = parsed.searchParams.get("to");
-        return (
-          parsed.pathname === "/studio/tasks/payments-api/task-123/logs" &&
-          Boolean(from) &&
-          Boolean(to) &&
-          new Date(to || "").getTime() - new Date(from || "").getTime() === 15 * 60 * 1000
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkQuickWindow("Task log", "/studio/tasks/payments-api/task-123/logs");
     await waitFor(() => expect(screen.queryByText("old task log line")).not.toBeInTheDocument());
   });
 
   it("renders task log loading, empty, and error states", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let taskLogCalls = 0;
-    let resolveTaskLogs: ((response: Response) => void) | null = null;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-
-      if (url.startsWith("/studio/tasks/payments-api/task-123/logs?") && method === "GET") {
-        taskLogCalls += 1;
-        if (taskLogCalls === 1) {
-          return await new Promise<Response>((resolve) => {
-            resolveTaskLogs = resolve;
-          });
-        }
-        return jsonResponse({ detail: "Task Loki query failed." }, 502);
-      }
-
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    const logs = deferFirstLogRequest("/studio/tasks/payments-api/task-123/logs", "Task Loki query failed.");
 
     render(<App />);
     await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
     expect(await screen.findByText("Loading task logs...")).toBeInTheDocument();
-
-    expect(taskLogCalls).toBe(1);
-
-    await act(async () => {
-      resolveTaskLogs?.(jsonResponse({ count: 0, items: [], next_cursor: null }));
-      await Promise.resolve();
-    });
+    expect(logs.calls).toBe(1);
+    await act(async () => logs.resolveEmpty());
 
     expect(await screen.findByText("No task logs matched the current filters.")).toBeInTheDocument();
 
