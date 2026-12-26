@@ -7,6 +7,7 @@ import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
+from redis_transactions import FakeTransactions
 from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
 from relayna_studio.federation import JoinMode, StudioFederationService
 from relayna_studio.registry import CapabilityRefreshError, HttpCapabilityFetcher
@@ -14,7 +15,7 @@ from relayna_studio.registry import CapabilityRefreshError, HttpCapabilityFetche
 from relayna.api import AliasConfigSummary, CapabilityDocument, CapabilityServiceMetadata
 
 
-class FakeRedis:
+class FakeRedis(FakeTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:

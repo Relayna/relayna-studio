@@ -14,9 +14,10 @@ import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport
+from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport, Response
 from postgres_reset import reset_database
 from redis.asyncio import Redis
+from redis.asyncio.client import Pipeline
 from relayna_studio import app as studio_app_module
 from relayna_studio import backfill as backfill_module
 from relayna_studio._chamber_connection import _ConnectionStore, _ConnectionUpdate
@@ -61,7 +62,13 @@ from relayna_studio.database import (
     services,
     task_projections,
 )
-from relayna_studio.events import StudioEventEnvelope, StudioPullSyncWorker
+from relayna_studio.events import (
+    RedisStudioEventStore,
+    StudioEventEnvelope,
+    StudioEventIngestService,
+    StudioEventStream,
+    StudioPullSyncWorker,
+)
 from relayna_studio.failed_task_notifications import FailedTaskEmailNotificationWorker
 from relayna_studio.health import (
     CapabilityHealthState,
@@ -107,6 +114,7 @@ from relayna.observability import (
     ServiceEventSourceKind,
     StudioEventIngestMethod,
 )
+from relayna.observability.feed import RedisServiceEventFeedStore
 
 DATABASE_URL = os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL", "")
 REDIS_URL = os.getenv("RELAYNA_STUDIO_TEST_REDIS_URL", "")
@@ -393,6 +401,112 @@ async def test_event_transactional_projection_dedupe_queries_retention_and_outbo
     assert await store.prune_expired() == 2
     async with database.sessions() as session:
         assert await session.scalar(select(func.count()).select_from(outbox)) == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_event_interrupted_before_exec_is_retryable_once(redis: Redis) -> None:
+    store = RedisStudioEventStore(redis, ttl_seconds=60)
+    indexer = AsyncMock()
+    ingest = StudioEventIngestService(AsyncMock(), store, AsyncMock(), search_indexer=indexer)
+    event = event_envelope()
+    async with redis.pubsub() as sub:
+        await sub.subscribe(store.task_channel("payments-api", "task-1"))
+        await sub.get_message(timeout=1)
+        with patch.object(Pipeline, "execute", side_effect=ConnectionError("dropped before EXEC")):
+            with pytest.raises(ConnectionError, match="dropped"):
+                await ingest.ingest_events([event])
+        assert await redis.get(store.event_key("payments-api:status:event-1")) is None
+        assert not (await store.list_service_events("payments-api")).items
+        indexer.upsert_task_document.assert_not_awaited()
+        results = await asyncio.gather(*(ingest.ingest_events([event]) for _ in range(4)))
+        assert sum(result.inserted for result in results) == 1
+        assert sum(result.duplicate for result in results) == 3
+        indexer.upsert_task_document.assert_awaited_once()
+        assert (await store.list_service_events("payments-api")).count == 1
+        assert (await store.list_task_events("payments-api", "task-1")).count == 1
+        assert await redis.ttl(store.event_key("payments-api:status:event-1")) > 0
+        assert await sub.get_message(timeout=1)
+        assert await sub.get_message(timeout=0.05) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres", [False, True])
+async def test_task_channels_isolate_ambiguous_pairs_and_filter_legacy_publications(database, redis, postgres):
+    store = PostgresStudioEventStore(database, redis) if postgres else RedisStudioEventStore(redis)
+    first = event_envelope(task_id="c", event_id="first")
+    first.service_id = "a:b"
+    second = event_envelope(task_id="b:c", event_id="second")
+    second.service_id = "a"
+    if postgres:
+        registry = PostgresServiceRegistryStore(database)
+        await registry.create(service_record("a:b"))
+        await registry.create(service_record("a", base_url="https://other.example.test"))
+    assert store.task_channel("a:b", "c") != store.task_channel("a", "b:c")
+    assert store.task_channel("a", "c") == "studio:events:channel:task:a:c"
+    stream = StudioEventStream(event_store=store, keepalive_interval_seconds=0.05).stream_task("a:b", "c")
+    assert b"ready" in await anext(stream)
+    assert b"keepalive" in await anext(stream)
+    assert await store.insert_event(second)
+    assert await store.insert_event(first)
+    if postgres:
+        assert await PostgresOutboxRelay(database, redis).relay_once() == 4
+    assert b'"event_id":"first"' in await anext(stream)
+    left = (await store.list_task_events("a:b", "c")).items
+    right = (await store.list_task_events("a", "b:c")).items
+    assert [item.event_id for item in left] == ["first"]
+    assert [item.event_id for item in right] == ["second"]
+    legacy = "studio:events:channel:task:a:b:c"
+    await redis.publish(legacy, right[0].model_dump_json())
+    await redis.publish(legacy, left[0].model_copy(update={"task_id": "wrong"}).model_dump_json())
+    await redis.publish(legacy, left[0].model_dump_json())
+    assert b'"task_id":"c"' in await anext(stream)
+    assert b"keepalive" in await anext(stream)
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres", [False, True])
+async def test_pull_resumes_across_workers_before_advancing_cursor(database, redis, postgres):
+    record = service_record()
+    registry = AsyncMock()
+    registry.get_service.return_value = record
+    if postgres:
+        await PostgresServiceRegistryStore(database).create(record)
+    store = PostgresStudioEventStore(database, redis) if postgres else RedisStudioEventStore(redis)
+    await store.set_pull_cursor(record.service_id, "0")
+    feed = RedisServiceEventFeedStore(redis)
+    for i in range(6):
+        await feed.add_status_event({"task_id": "task", "event_id": str(i), "status": "processing"})
+    requests = []
+
+    async def handler(request):
+        params = request.url.params
+        requests.append(params.get("after"))
+        if len(requests) == 3:
+            raise ConnectError("interrupted")
+        page = await feed.get_feed(after=params.get("after"), limit=int(params["limit"]))
+        return Response(200, json=page.model_dump(mode="json"))
+
+    async with AsyncClient(transport=MockTransport(handler)) as client:
+
+        async def sync():
+            ingest = StudioEventIngestService(registry, store, client, pull_max_pages=1, pull_page_limit=2)
+            await ingest.sync_service(record)
+
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "0"
+        await feed.add_status_event({"task_id": "task", "event_id": "6", "status": "processing"})
+        with pytest.raises(ConnectError):
+            await sync()
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "0"
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "5"
+        assert requests == [None, None, "4", "4", "2"]
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "6"
+        items = (await store.list_service_events(record.service_id)).items
+        assert sorted(item.event_id for item in items) == list("123456")
 
 
 @pytest.mark.asyncio

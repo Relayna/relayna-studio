@@ -78,6 +78,7 @@ from .events import (
     StudioServiceActivitySnapshot,
     _event_dedupe_key,
     _parse_timestamp,
+    _task_key_part,
 )
 from .failed_task_notifications import FailedTaskEmailRuntimeSettings, _normalize_batch_wait_seconds
 from .health import StudioServiceHealthDocument
@@ -877,7 +878,7 @@ class PostgresStudioEventStore:
         return f"{self.prefix}:channel:service:{service_id}"
 
     def task_channel(self, service_id: str, task_id: str) -> str:
-        return f"{self.prefix}:channel:task:{service_id}:{task_id}"
+        return f"{self.prefix}:channel:task:{_task_key_part(service_id, task_id)}"
 
     async def insert_event(self, envelope: StudioEventEnvelope) -> bool:
         event = envelope.event

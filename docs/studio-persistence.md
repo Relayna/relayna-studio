@@ -19,7 +19,7 @@ deployment. Studio reads portable history over the registered HTTP service.
 | Operator audit log | PostgreSQL | A database trigger rejects updates and deletes. |
 | Incident identity, owner/lifecycle, grouping corrections and history | PostgreSQL | Counts/evidence are live reads; history and audit writes commit with state changes. |
 | Browser sessions and OIDC login transactions | Redis | Opaque-token hashes retain the existing fixed TTL behavior. |
-| SSE/pub-sub delivery | Redis | PostgreSQL outbox rows publish the existing event payloads and channel names after commit. |
+| SSE/pub-sub delivery | Redis | PostgreSQL outbox rows publish event payloads after commit. See task channel compatibility below. |
 | Caches and short-lived coordination | Redis | No durable Studio state should rely solely on these keys. |
 | SDK status, leases, workflows, dedupe and runtime stores | Redis | Unchanged; no SDK PostgreSQL dependency was added. |
 
@@ -116,6 +116,26 @@ pooled connection while work is running, without holding a database transaction
 open during upstream requests. An error during lock acquisition or release
 invalidates that connection so an uncertain session lock cannot return to the
 pool. These changes require no schema migration or configuration changes.
+
+### Event ingestion and task channel compatibility
+
+Pull sync reads up to 25 pages of 200 events per pass. If a feed has more
+pages, Studio saves the original head and continuation in Redis for 24 hours.
+The completed cursor advances only after reaching the previous cursor or the
+end of the retained feed. Losing the continuation restarts the walk from the
+head. New arrivals are picked up after the current walk finishes.
+
+Compared with Studio 1.18.1, task channels and Redis task keys change only
+when the service or task ID contains a colon. Upgraded readers filter retained
+history and queued publications by both IDs. Finish upgrading all readers
+before relying on isolation. Older readers can miss new publications for
+these pairs and can still mix older events. HTTP cursors, SSE event payloads
+and the PostgreSQL schema are unchanged.
+
+Redis-only stores use `WATCH` and `MULTI`/`EXEC` for event writes. Check
+restricted Redis ACLs for transaction support. Existing payloads without
+history from an interrupted 1.18.1 write remain subject to their original
+deduplication lifetime.
 
 ### Startup and readiness
 
