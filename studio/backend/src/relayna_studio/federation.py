@@ -4,9 +4,11 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -71,6 +73,7 @@ SERVICE_WORKFLOW_TOPOLOGY_PATH = "/workflow/topology"
 SERVICE_DLQ_MESSAGES_PATH = "/dlq/messages"
 SERVICE_FAILED_TASKS_PATH = "/failed-tasks"
 _FAILED_TASK_PAGE_SIZE = 50
+_FAILED_TASK_PAGE_MAX_AGE_SECONDS = 10
 SERVICE_FAILED_TASK_PATH = "/failed-tasks/{failure_id}"
 SERVICE_FAILED_TASK_INVESTIGATE_PATH = "/failed-tasks/{failure_id}/mark-investigated"
 SERVICE_FAILED_TASK_UNINVESTIGATE_PATH = "/failed-tasks/{failure_id}/mark-uninvestigated"
@@ -204,6 +207,16 @@ class _FailedTaskPage:
     cursor: str | None
     items: list[dict[str, Any]]
     next_cursor: str | None
+    expires_at: float
+
+
+def _failed_task_scan(federation: StudioFederationService) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Share unfinished pages within one scan only when the default reader is in use."""
+    reader = federation.list_failed_tasks
+    # A custom reader may enforce permissions or narrow the results.
+    if getattr(reader, "__func__", None) is not StudioFederationService.list_failed_tasks:
+        return reader
+    return partial(federation._list_failed_task_page, scan_pages={})
 
 
 @dataclass(slots=True)
@@ -367,14 +380,31 @@ class StudioFederationService:
                 upstream = position.get("cursor")
                 visited.add((sid, upstream))
                 saved = scan_pages.pop(sid, None) if scan_pages is not None else None
-                if saved and saved.cursor == upstream and saved.filters == filters and saved.service == service:
+                if (
+                    saved
+                    and saved.cursor == upstream
+                    and saved.filters == filters
+                    and saved.service == service
+                    and monotonic() < saved.expires_at
+                ):
                     rows, next_cursor = saved.items, saved.next_cursor
                 else:
+                    # Snapshot the revision and mutable capabilities before awaiting the upstream read.
+                    registration = deepcopy(service) if scan_pages is not None else service
                     payload = await self._fetch_failed_tasks(
                         service, cursor=upstream, limit=_FAILED_TASK_PAGE_SIZE, **filters
                     )
                     rows, next_cursor = payload["items"], payload.get("next_cursor")
                     saved = None
+                    if scan_pages is not None and rows and len(rows) <= _FAILED_TASK_PAGE_SIZE:
+                        saved = _FailedTaskPage(
+                            registration,
+                            filters,
+                            upstream,
+                            rows,
+                            next_cursor,
+                            monotonic() + _FAILED_TASK_PAGE_MAX_AGE_SECONDS,
+                        )
                 if next_cursor and (sid, next_cursor) in visited:
                     raise StudioFederationError(
                         status_code=502,
@@ -384,11 +414,8 @@ class StudioFederationService:
                     )
                 items = rows[position["skip"] :]
                 if items or not next_cursor:
-                    if scan_pages is not None and items and len(rows) <= _FAILED_TASK_PAGE_SIZE:
-                        # Include the private revision and mutable capabilities in the registration snapshot.
-                        scan_pages[sid] = saved or _FailedTaskPage(
-                            deepcopy(service), filters, upstream, rows, next_cursor
-                        )
+                    if scan_pages is not None and items and saved:
+                        scan_pages[sid] = saved
                     pages[sid] = items
                     following[sid] = next_cursor
                     position["done"] = not items

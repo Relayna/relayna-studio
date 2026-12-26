@@ -6,7 +6,6 @@ import logging
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from typing import Any, Protocol
 
 import httpx
@@ -15,7 +14,7 @@ from pydantic import BaseModel, Field
 from redis.exceptions import LockNotOwnedError
 
 from ._diagnostic_observations import _record
-from .federation import StudioFederationService
+from .federation import StudioFederationService, _failed_task_scan
 from .registry import OutboundUrlPolicyError, StudioOutboundUrlPolicy
 
 LOGGER = logging.getLogger(__name__)
@@ -339,10 +338,7 @@ class FailedTaskEmailNotificationService:
         items: list[dict[str, Any]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
-        list_page = self.federation_service.list_failed_tasks
-        if isinstance(self.federation_service, StudioFederationService):
-            # Retain unfinished upstream pages only for this worker scan.
-            list_page = partial(self.federation_service._list_failed_task_page, scan_pages={})
+        list_page = _failed_task_scan(self.federation_service)
         while True:
             payload = await list_page(
                 investigation_status="unreviewed",
