@@ -126,25 +126,16 @@ jobs:
           syft docker:relayna-studio-backend:release --output "spdx-json=relayna-studio-backend-$RELEASE_TAG.spdx.json"
           syft docker:relayna-studio-frontend:release --output "spdx-json=relayna-studio-frontend-$RELEASE_TAG.spdx.json"
 
-      - name: Select release assets
-        id: assets
-        run: |
-          {
-            echo 'paths<<EOF'
-            echo 'studio-dist/*.whl'
-            echo "relayna-studio-backend-$RELEASE_TAG.spdx.json"
-            echo "relayna-studio-frontend-$RELEASE_TAG.spdx.json"
-            echo SHA256SUMS
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
-
       - name: Upload verified release files
         uses: actions/upload-artifact@v4
         with:
           name: studio-release-files
           overwrite: true
           path: |
-            ${{ steps.assets.outputs.paths }}
+            studio-dist/*.whl
+            relayna-studio-backend-${{ env.RELEASE_TAG }}.spdx.json
+            relayna-studio-frontend-${{ env.RELEASE_TAG }}.spdx.json
+            SHA256SUMS
             release-notes.md
           if-no-files-found: error
 

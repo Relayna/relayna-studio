@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tomllib
@@ -76,23 +75,18 @@ def test_studio_release_checks_both_versions_and_the_sdk_floor(release_checkout:
     assert "requires SDK 2.3.0" in run_validator("studio-v3.0.1", cwd=release_checkout).stderr
 
 
-def test_studio_release_selects_only_its_artifacts(tmp_path: Path) -> None:
+def test_studio_release_selects_only_its_artifacts() -> None:
     workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text()
     assert 'tags:\n      - "studio-v*"' in workflow
     assert "needs: prepare" in workflow
     assert "github.event_name == 'push' && github.ref_type == 'tag'" in workflow
-    assets_step = workflow.split("      - name: Select release assets\n", 1)[1].split("      - name:", 1)[0]
-    script = assets_step.split("        run: |\n", 1)[1]
-    output = tmp_path / "assets"
-    tag = "studio-v3.0.1"
-    subprocess.run(
-        ["bash", "-e", "-c", script],
-        env={**os.environ, "GITHUB_OUTPUT": str(output), "RELEASE_TAG": tag},
-        check=True,
-    )
-    assert output.read_text().splitlines()[1:-1] == [
+    upload = workflow.split("      - name: Upload verified release files\n", 1)[1].split("      - ", 1)[0]
+    assert "name: studio-release-files" in upload
+    paths = upload.split("          path: |\n", 1)[1].split("          if-no-files-found:", 1)[0]
+    assert [line.strip() for line in paths.splitlines()] == [
         "studio-dist/*.whl",
-        f"relayna-studio-backend-{tag}.spdx.json",
-        f"relayna-studio-frontend-{tag}.spdx.json",
+        "relayna-studio-backend-${{ env.RELEASE_TAG }}.spdx.json",
+        "relayna-studio-frontend-${{ env.RELEASE_TAG }}.spdx.json",
         "SHA256SUMS",
+        "release-notes.md",
     ]
