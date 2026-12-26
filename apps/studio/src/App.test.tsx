@@ -4304,6 +4304,45 @@ describe("App", () => {
     expect(screen.queryByDisplayValue(/tempo-public/)).not.toBeInTheDocument();
   });
 
+  it("replaces pending first task reads when the shared window changes", async () => {
+    services[0].metrics_config = { provider: "prometheus", base_url: "https://metrics.example.test" };
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    const original = fetchMock.getMockImplementation()!;
+    const pending: Array<() => void> = [];
+    const queries: URL[] = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "https://studio.test");
+      if (!/task-123\/(logs|metrics)$/.test(url.pathname)) return original(input, init);
+      queries.push(url);
+      if (queries.length <= 2) {
+        return new Promise<Response>(resolve => pending.push(() => resolve(jsonResponse({ detail: "Old range failed" }, 503))));
+      }
+      return url.pathname.endsWith("/logs")
+        ? jsonResponse({ count: 1, items: [{ timestamp: new Date().toISOString(), message: "fresh range", fields: {} }] })
+        : jsonResponse({ ...metricsResponse("task-123"), warnings: ["Updated metrics range"] });
+    });
+    render(<App />);
+    const shared = await screen.findByLabelText(/Shared telemetry window/, {}, { timeout: 5000 });
+    fireEvent.change(shared, { target: { value: "15m" } });
+    expect(queries).toHaveLength(0);
+    await openTaskTelemetry();
+    expect(pending).toHaveLength(2);
+    fireEvent.change(shared, { target: { value: "1h" } });
+    expect(queries).toHaveLength(4);
+    for (const { searchParams } of queries.slice(2)) {
+      expect(Date.parse(searchParams.get("to")!) - Date.parse(searchParams.get("from")!)).toBe(3600000);
+    }
+    await act(async () => pending.forEach(finish => finish()));
+    expect(screen.getByText("fresh range")).toBeInTheDocument();
+    expect(screen.getByText("Updated metrics range")).toBeInTheDocument();
+    expect(screen.queryByText("Old range failed")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "auto" } });
+    expect(shared).toHaveValue("");
+    fireEvent.change(shared, { target: { value: "1h" } });
+    await flushRenderPromises();
+    expect(screen.getByLabelText("Task log window mode")).toHaveValue("1h");
+  });
+
   it("reloads task investigations, joins and filters while sharing telemetry windows", async () => {
     services[0] = { ...services[0], metrics_config: { provider: "prometheus", base_url: "https://prometheus.example.test", service_selector_labels: { app: "payments-api" } } };
     window.history.replaceState({}, "", "/tasks/payments-api/task-123"); render(<App />); await openTaskTelemetry();

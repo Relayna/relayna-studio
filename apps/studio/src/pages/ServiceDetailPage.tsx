@@ -566,6 +566,71 @@ export function MetricLineChart({
   );
 }
 
+type WindowSelection = TimeWindow & { mode: TimeWindowMode };
+
+function selectWindow(mode: TimeWindowMode, from = "", to = ""): WindowSelection {
+  return { mode, ...resolveWindow(mode, from, to) };
+}
+
+function refreshWindow(selection: WindowSelection) {
+  return selection.mode === "manual" ? selection : selectWindow(selection.mode);
+}
+
+function WindowFields({ label, selection, onChange }: {
+  label: "Service metrics" | "Pod metrics" | "Service log" | "Service event";
+  selection: WindowSelection;
+  onChange: (selection: WindowSelection) => void;
+}) {
+  const auto = label === "Service event" || label === "Service log";
+  const pods = label === "Pod metrics";
+  const from = isoToLocalDateTime(selection.from);
+  const to = isoToLocalDateTime(selection.to);
+  return (
+    <div className="studio-log-filter-grid studio-log-window-grid" style={auto ? { marginTop: 12 } : undefined}>
+      <label className="studio-filter-field">
+        <span>{label === "Service event" ? "Activity" : label === "Service log" ? "Log" : "Metrics"} Window</span>
+        <select
+          aria-label={`${label} window mode`}
+          value={selection.mode}
+          onChange={(event) => onChange(selectWindow(event.target.value as TimeWindowMode, from, to))}
+          style={inputStyle}
+        >
+          {auto && <option value="auto">Auto window</option>}
+          <option value="15m">Last 15 minutes</option>
+          <option value="1h">Last hour</option>
+          {pods && <option value="12h">Last 12 hours</option>}
+          <option value="24h">Last 24 hours</option>
+          {pods && <option value="1w">Last week</option>}
+          {pods && <option value="1mo">Last month</option>}
+          <option value="manual">Custom range</option>
+        </select>
+      </label>
+      <label className="studio-filter-field">
+        <span>From</span>
+        <input
+          aria-label={`${label} from`}
+          type="datetime-local"
+          value={from}
+          onChange={(event) => onChange(selectWindow("manual", event.target.value, to))}
+          disabled={selection.mode !== "manual"}
+          style={inputStyle}
+        />
+      </label>
+      <label className="studio-filter-field">
+        <span>To</span>
+        <input
+          aria-label={`${label} to`}
+          type="datetime-local"
+          value={to}
+          onChange={(event) => onChange(selectWindow("manual", from, event.target.value))}
+          disabled={selection.mode !== "manual"}
+          style={inputStyle}
+        />
+      </label>
+    </div>
+  );
+}
+
 export function ServiceDetailPage() {
   const { serviceId = "" } = useParams();
   return <ServiceDetail key={serviceId} serviceId={serviceId} />;
@@ -602,9 +667,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   const [serviceEventTaskFilter, setServiceEventTaskFilter] = useState("");
   const [serviceEventSourceFilter, setServiceEventSourceFilter] = useState<"" | ServiceEventSourceKind>("");
   const [serviceEventTypeFilter, setServiceEventTypeFilter] = useState("");
-  const [serviceEventWindowMode, setServiceEventWindowMode] = useState<TimeWindowMode>("auto");
-  const [serviceEventManualFrom, setServiceEventManualFrom] = useState("");
-  const [serviceEventManualTo, setServiceEventManualTo] = useState("");
+  const [serviceEventWindow, setServiceEventWindow] = useState(() => selectWindow("auto"));
 
   const [serviceLogs, setServiceLogs] = useState<StudioLogListResponse | null>(null);
   const [serviceLogsLoading, setServiceLogsLoading] = useState(false);
@@ -613,9 +676,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   const [serviceLogLevel, setServiceLogLevel] = useState("");
   const [serviceLogSource, setServiceLogSource] = useState("");
   const [serviceLogLimit, setServiceLogLimit] = useState("20");
-  const [serviceLogWindowMode, setServiceLogWindowMode] = useState<TimeWindowMode>("auto");
-  const [serviceLogManualFrom, setServiceLogManualFrom] = useState("");
-  const [serviceLogManualTo, setServiceLogManualTo] = useState("");
+  const [activeServiceLogWindow, setServiceLogWindow] = useState(() => selectWindow("auto"));
   const [servicePods, setServicePods] = useState<ServicePodListResponse | null>(null);
   const [servicePodsLoading, setServicePodsLoading] = useState(false);
   const [servicePodsError, setServicePodsError] = useState<string | null>(null);
@@ -626,15 +687,11 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   const [serviceMetrics, setServiceMetrics] = useState<StudioMetricsResponse | null>(null);
   const [serviceMetricsLoading, setServiceMetricsLoading] = useState(false);
   const [serviceMetricsError, setServiceMetricsError] = useState<string | null>(null);
-  const [serviceMetricWindowMode, setServiceMetricWindowMode] = useState<TimeWindowMode>("1h");
-  const [serviceMetricManualFrom, setServiceMetricManualFrom] = useState("");
-  const [serviceMetricManualTo, setServiceMetricManualTo] = useState("");
+  const [activeServiceMetricWindow, setServiceMetricWindow] = useState(() => selectWindow("1h"));
   const [podMetrics, setPodMetrics] = useState<StudioMetricsResponse | null>(null);
   const [podMetricsLoading, setPodMetricsLoading] = useState(false);
   const [podMetricsError, setPodMetricsError] = useState<string | null>(null);
-  const [podMetricWindowMode, setPodMetricWindowMode] = useState<TimeWindowMode>("1h");
-  const [podMetricManualFrom, setPodMetricManualFrom] = useState("");
-  const [podMetricManualTo, setPodMetricManualTo] = useState("");
+  const [activePodMetricWindow, setPodMetricWindow] = useState(() => selectWindow("1h"));
   const [refreshingService, setRefreshingService] = useState(false);
   const [confirmation, setConfirmation] = useState<ConfirmationRequest | null>(null);
   const [confirmationPending, setConfirmationPending] = useState(false);
@@ -658,20 +715,20 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     if (!serviceId) {
       return;
     }
-    setServiceEventWindowMode("auto");
-    setServiceEventManualFrom("");
-    setServiceEventManualTo("");
     void loadServiceEvents(emptyWindow);
   }, [serviceId]);
 
-  const activeServiceEventWindow = resolveWindow(serviceEventWindowMode, serviceEventManualFrom, serviceEventManualTo);
+  // Activity advances with its live stream. Other panels hold the bounds of their last query.
+  const activeServiceEventWindow = refreshWindow(serviceEventWindow);
+
+  function changeEventWindow(window: WindowSelection) {
+    setServiceEventWindow(window);
+    void loadServiceEvents(window);
+  }
 
   useEffect(() => {
     setServiceLogSource("");
     updateSelectedServicePods([]);
-    setServiceLogWindowMode("auto");
-    setServiceLogManualFrom("");
-    setServiceLogManualTo("");
     if (!service?.log_config) {
       setServiceLogs(null);
       setServiceLogsError(null);
@@ -681,7 +738,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
       targetService: service,
       source: "",
       pods: [],
-      window: emptyWindow,
+      window: selectWindow("auto"),
     });
   }, [serviceLogConfigKey]);
 
@@ -700,21 +757,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
     return () => window.clearInterval(interval);
   }, [serviceMetricsConfigKey]);
 
-  const activeServiceLogWindow = resolveWindow(serviceLogWindowMode, serviceLogManualFrom, serviceLogManualTo);
-  const activeServiceMetricWindow = resolveWindow(
-    serviceMetricWindowMode,
-    serviceMetricManualFrom,
-    serviceMetricManualTo,
-  );
-  const activePodMetricWindow = resolveWindow(podMetricWindowMode, podMetricManualFrom, podMetricManualTo);
-
   useEffect(() => {
-    setServiceMetricWindowMode("1h");
-    setServiceMetricManualFrom("");
-    setServiceMetricManualTo("");
-    setPodMetricWindowMode("1h");
-    setPodMetricManualFrom("");
-    setPodMetricManualTo("");
     if (!service?.metrics_config) {
       setServiceMetrics(null);
       setServiceMetricsError(null);
@@ -722,24 +765,25 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
       setPodMetricsError(null);
       return;
     }
-    void loadServiceMetrics({ targetService: service, window: resolveWindow("1h", "", "") });
-    void loadPodMetrics({ targetService: service, window: resolveWindow("1h", "", ""), pods: [] });
+    void loadServiceMetrics({ targetService: service, window: selectWindow("1h") });
+    void loadPodMetrics({ targetService: service, window: selectWindow("1h"), pods: [] });
   }, [serviceMetricsConfigKey]);
 
   async function loadServiceLogs({
     targetService = service,
     source = serviceLogSource,
     pods = selectedServicePods,
-    window = activeServiceLogWindow,
+    window = refreshWindow(activeServiceLogWindow),
   }: {
     targetService?: ServiceRecord | null;
     source?: string;
     pods?: string[];
-    window?: TimeWindow;
+    window?: WindowSelection;
   } = {}) {
     if (!targetService) {
       return;
     }
+    setServiceLogWindow(window);
     setServiceLogsLoading(true);
     setServiceLogsError(null);
     const version = (requestVersions.current["loadServiceLogs"] || 0) + 1;
@@ -842,16 +886,17 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
 
   async function loadServiceMetrics({
     targetService = service,
-    window = activeServiceMetricWindow,
+    window = refreshWindow(activeServiceMetricWindow),
   }: {
     targetService?: ServiceRecord | null;
-    window?: TimeWindow;
+    window?: WindowSelection;
   } = {}) {
     if (!targetService?.metrics_config) {
       setServiceMetrics(null);
       setServiceMetricsError("No metrics provider configured for this service.");
       return;
     }
+    setServiceMetricWindow(window);
     setServiceMetricsLoading(true);
     setServiceMetricsError(null);
     const version = (requestVersions.current["loadServiceMetrics"] || 0) + 1;
@@ -876,20 +921,19 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
 
   async function loadPodMetrics({
     targetService = service,
-    window = activePodMetricWindow,
+    window = refreshWindow(activePodMetricWindow),
     pods = selectedServicePods,
-    mode = podMetricWindowMode,
   }: {
     targetService?: ServiceRecord | null;
-    window?: TimeWindow;
+    window?: WindowSelection;
     pods?: string[];
-    mode?: TimeWindowMode;
   } = {}) {
     if (!targetService?.metrics_config) {
       setPodMetrics(null);
       setPodMetricsError("No metrics provider configured for this service.");
       return;
     }
+    setPodMetricWindow(window);
     setPodMetricsLoading(true);
     setPodMetricsError(null);
     const version = (requestVersions.current["loadPodMetrics"] || 0) + 1;
@@ -903,7 +947,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
       const baseQuery = {
         from: window.from,
         to: window.to,
-        step: metricStepSeconds(mode),
+        step: metricStepSeconds(window.mode),
         groups: podMetricGroups,
         split_by_pod: true,
       };
@@ -1121,14 +1165,16 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
         <ConversationCapability service={service} />
         {!service.log_config || !service.metrics_config ? <NoticeBanner>Telemetry setup is incomplete. Configure {(!service.log_config ? ["logs"] : []).concat(!service.metrics_config ? ["metrics"] : []).join(" and ")} to inspect this service. <Link to="/services">Open service settings</Link>.</NoticeBanner> : null}
         <div className="studio-action-row studio-service-observation-controls">
-          <label className="studio-filter-field"><span>Shared observation window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
+          <label className="studio-filter-field"><span>Shared observation window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} value="" onChange={(event) => {
             const mode = event.target.value as TimeWindowMode;
             if (!mode) return;
-            const window = resolveWindow(mode, "", "");
-            setServiceEventWindowMode(mode); setServiceLogWindowMode(mode); setServiceMetricWindowMode(mode); setPodMetricWindowMode(mode);
-            void loadServiceEvents(window);
-            if (service.log_config) void loadServiceLogs({ targetService: service, window });
-            if (service.metrics_config) { void loadServiceMetrics({ targetService: service, window }); void loadPodMetrics({ targetService: service, window, mode }); }
+            const window = selectWindow(mode);
+            changeEventWindow(window);
+            if (service.log_config) void loadServiceLogs({ window });
+            if (service.metrics_config) {
+              void loadServiceMetrics({ window });
+              void loadPodMetrics({ window });
+            }
           }}><option value="">Choose a shared window</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option></select></label>
           <button type="button" style={secondaryButtonStyle} disabled={testingConnections || (!service.log_config && !service.metrics_config)} onClick={() => void testConnections()}>{testingConnections ? "Testing connections…" : "Test telemetry connections"}</button>
         </div>
@@ -1226,72 +1272,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
         }
       >
         {service.metrics_config ? <>
-        <div className="studio-log-filter-grid studio-log-window-grid">
-          <label className="studio-filter-field">
-            <span>Metrics Window</span>
-            <select
-              aria-label="Service metrics window mode"
-              value={serviceMetricWindowMode}
-              onChange={(event) => {
-                const nextMode = event.target.value as TimeWindowMode;
-                let nextManualFrom = serviceMetricManualFrom;
-                let nextManualTo = serviceMetricManualTo;
-                if (nextMode === "manual") {
-                  nextManualFrom = isoToLocalDateTime(activeServiceMetricWindow.from);
-                  nextManualTo = isoToLocalDateTime(activeServiceMetricWindow.to);
-                  setServiceMetricManualFrom(nextManualFrom);
-                  setServiceMetricManualTo(nextManualTo);
-                }
-                setServiceMetricWindowMode(nextMode);
-                void loadServiceMetrics({ window: resolveWindow(nextMode, nextManualFrom, nextManualTo) });
-              }}
-              style={inputStyle}
-            >
-              <option value="15m">Last 15 minutes</option>
-              <option value="1h">Last hour</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="manual">Custom range</option>
-            </select>
-          </label>
-          <label className="studio-filter-field">
-            <span>From</span>
-            <input
-              aria-label="Service metrics from"
-              type="datetime-local"
-              value={
-                serviceMetricWindowMode === "manual"
-                  ? serviceMetricManualFrom
-                  : isoToLocalDateTime(activeServiceMetricWindow.from)
-              }
-              onChange={(event) => {
-                const nextFrom = event.target.value;
-                setServiceMetricManualFrom(nextFrom);
-                void loadServiceMetrics({ window: resolveWindow("manual", nextFrom, serviceMetricManualTo) });
-              }}
-              disabled={serviceMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>To</span>
-            <input
-              aria-label="Service metrics to"
-              type="datetime-local"
-              value={
-                serviceMetricWindowMode === "manual"
-                  ? serviceMetricManualTo
-                  : isoToLocalDateTime(activeServiceMetricWindow.to)
-              }
-              onChange={(event) => {
-                const nextTo = event.target.value;
-                setServiceMetricManualTo(nextTo);
-                void loadServiceMetrics({ window: resolveWindow("manual", serviceMetricManualFrom, nextTo) });
-              }}
-              disabled={serviceMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-        </div>
+        <WindowFields label="Service metrics" selection={activeServiceMetricWindow} onChange={(window) => void loadServiceMetrics({ window })} />
         <div style={{ marginBottom: 12 }}>
           <strong>Service Metrics Summary</strong>
           <p style={{ ...mutedTextStyle, margin: "4px 0 0" }}>
@@ -1299,7 +1280,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
           </p>
         </div>
         <p style={mutedTextStyle}>
-          {describeWindow(serviceMetricWindowMode, activeServiceMetricWindow.from, activeServiceMetricWindow.to)}
+          {describeWindow(activeServiceMetricWindow.mode, activeServiceMetricWindow.from, activeServiceMetricWindow.to)}
         </p>
         {serviceMetricsLoading ? <p style={mutedTextStyle}>Loading service metrics...</p> : null}
         {serviceMetricsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{serviceMetricsError}</p> : null}
@@ -1334,78 +1315,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
             Reload Charts
           </button>
         </div>
-        <div className="studio-log-filter-grid studio-log-window-grid">
-          <label className="studio-filter-field">
-            <span>Metrics Window</span>
-            <select
-              aria-label="Pod metrics window mode"
-              value={podMetricWindowMode}
-              onChange={(event) => {
-                const nextMode = event.target.value as TimeWindowMode;
-                let nextManualFrom = podMetricManualFrom;
-                let nextManualTo = podMetricManualTo;
-                if (nextMode === "manual") {
-                  nextManualFrom = isoToLocalDateTime(activePodMetricWindow.from);
-                  nextManualTo = isoToLocalDateTime(activePodMetricWindow.to);
-                  setPodMetricManualFrom(nextManualFrom);
-                  setPodMetricManualTo(nextManualTo);
-                }
-                setPodMetricWindowMode(nextMode);
-                void loadPodMetrics({
-                  window: resolveWindow(nextMode, nextManualFrom, nextManualTo),
-                  mode: nextMode,
-                });
-              }}
-              style={inputStyle}
-            >
-              <option value="15m">Last 15 minutes</option>
-              <option value="1h">Last hour</option>
-              <option value="12h">Last 12 hours</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="1w">Last week</option>
-              <option value="1mo">Last month</option>
-              <option value="manual">Custom range</option>
-            </select>
-          </label>
-          <label className="studio-filter-field">
-            <span>From</span>
-            <input
-              aria-label="Pod metrics from"
-              type="datetime-local"
-              value={podMetricWindowMode === "manual" ? podMetricManualFrom : isoToLocalDateTime(activePodMetricWindow.from)}
-              onChange={(event) => {
-                const nextFrom = event.target.value;
-                setPodMetricManualFrom(nextFrom);
-                void loadPodMetrics({
-                  window: resolveWindow("manual", nextFrom, podMetricManualTo),
-                  mode: "manual",
-                });
-              }}
-              disabled={podMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>To</span>
-            <input
-              aria-label="Pod metrics to"
-              type="datetime-local"
-              value={podMetricWindowMode === "manual" ? podMetricManualTo : isoToLocalDateTime(activePodMetricWindow.to)}
-              onChange={(event) => {
-                const nextTo = event.target.value;
-                setPodMetricManualTo(nextTo);
-                void loadPodMetrics({
-                  window: resolveWindow("manual", podMetricManualFrom, nextTo),
-                  mode: "manual",
-                });
-              }}
-              disabled={podMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-        </div>
+        <WindowFields label="Pod metrics" selection={activePodMetricWindow} onChange={(window) => void loadPodMetrics({ window })} />
         <p style={mutedTextStyle}>
-          {describeWindow(podMetricWindowMode, activePodMetricWindow.from, activePodMetricWindow.to)}
+          {describeWindow(activePodMetricWindow.mode, activePodMetricWindow.from, activePodMetricWindow.to)}
         </p>
         {podMetricsLoading ? <p style={mutedTextStyle}>Loading pod metrics...</p> : null}
         {podMetricsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{podMetricsError}</p> : null}
@@ -1597,75 +1509,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
               style={inputStyle}
             />
           </div>
-          <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
-            <label className="studio-filter-field">
-              <span>Activity Window</span>
-              <select
-                aria-label="Service event window mode"
-                value={serviceEventWindowMode}
-                onChange={(event) => {
-                  const nextMode = event.target.value as TimeWindowMode;
-                  let nextManualFrom = serviceEventManualFrom;
-                  let nextManualTo = serviceEventManualTo;
-                  if (nextMode === "manual") {
-                    nextManualFrom = isoToLocalDateTime(activeServiceEventWindow.from);
-                    nextManualTo = isoToLocalDateTime(activeServiceEventWindow.to);
-                    setServiceEventManualFrom(nextManualFrom);
-                    setServiceEventManualTo(nextManualTo);
-                  }
-                  setServiceEventWindowMode(nextMode);
-                  void loadServiceEvents(resolveWindow(nextMode, nextManualFrom, nextManualTo));
-                }}
-                style={inputStyle}
-              >
-                <option value="auto">Auto window</option>
-                <option value="15m">Last 15 minutes</option>
-                <option value="1h">Last hour</option>
-                <option value="24h">Last 24 hours</option>
-                <option value="manual">Custom range</option>
-              </select>
-            </label>
-            <label className="studio-filter-field">
-              <span>From</span>
-              <input
-                aria-label="Service event from"
-                type="datetime-local"
-                value={
-                  serviceEventWindowMode === "manual"
-                    ? serviceEventManualFrom
-                    : isoToLocalDateTime(activeServiceEventWindow.from)
-                }
-                onChange={(event) => {
-                  const nextFrom = event.target.value;
-                  setServiceEventManualFrom(nextFrom);
-                  void loadServiceEvents(resolveWindow("manual", nextFrom, serviceEventManualTo));
-                }}
-                disabled={serviceEventWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-            <label className="studio-filter-field">
-              <span>To</span>
-              <input
-                aria-label="Service event to"
-                type="datetime-local"
-                value={
-                  serviceEventWindowMode === "manual"
-                    ? serviceEventManualTo
-                    : isoToLocalDateTime(activeServiceEventWindow.to)
-                }
-                onChange={(event) => {
-                  const nextTo = event.target.value;
-                  setServiceEventManualTo(nextTo);
-                  void loadServiceEvents(resolveWindow("manual", serviceEventManualFrom, nextTo));
-                }}
-                disabled={serviceEventWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-          </div>
+          <WindowFields label="Service event" selection={activeServiceEventWindow} onChange={changeEventWindow} />
           <p style={mutedTextStyle}>
-            {describeWindow(serviceEventWindowMode, activeServiceEventWindow.from, activeServiceEventWindow.to)}
+            {describeWindow(activeServiceEventWindow.mode, activeServiceEventWindow.from, activeServiceEventWindow.to)}
           </p>
           {serviceEventsLoading ? <p style={mutedTextStyle}>Loading service activity...</p> : null}
           {serviceEventsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{serviceEventsError}</p> : null}
@@ -1769,75 +1615,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
               />
             </label>
           </div>
-          <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
-            <label className="studio-filter-field">
-              <span>Log Window</span>
-              <select
-                aria-label="Service log window mode"
-                value={serviceLogWindowMode}
-                onChange={(event) => {
-                  const nextMode = event.target.value as TimeWindowMode;
-                  let nextManualFrom = serviceLogManualFrom;
-                  let nextManualTo = serviceLogManualTo;
-                  if (nextMode === "manual") {
-                    nextManualFrom = isoToLocalDateTime(activeServiceLogWindow.from);
-                    nextManualTo = isoToLocalDateTime(activeServiceLogWindow.to);
-                    setServiceLogManualFrom(nextManualFrom);
-                    setServiceLogManualTo(nextManualTo);
-                  }
-                  setServiceLogWindowMode(nextMode);
-                  void loadServiceLogs({ window: resolveWindow(nextMode, nextManualFrom, nextManualTo) });
-                }}
-                style={inputStyle}
-              >
-                <option value="auto">Auto window</option>
-                <option value="15m">Last 15 minutes</option>
-                <option value="1h">Last hour</option>
-                <option value="24h">Last 24 hours</option>
-                <option value="manual">Custom range</option>
-              </select>
-            </label>
-            <label className="studio-filter-field">
-              <span>From</span>
-              <input
-                aria-label="Service log from"
-                type="datetime-local"
-                value={
-                  serviceLogWindowMode === "manual"
-                    ? serviceLogManualFrom
-                    : isoToLocalDateTime(activeServiceLogWindow.from)
-                }
-                onChange={(event) => {
-                  const nextFrom = event.target.value;
-                  setServiceLogManualFrom(nextFrom);
-                  void loadServiceLogs({ window: resolveWindow("manual", nextFrom, serviceLogManualTo) });
-                }}
-                disabled={serviceLogWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-            <label className="studio-filter-field">
-              <span>To</span>
-              <input
-                aria-label="Service log to"
-                type="datetime-local"
-                value={
-                  serviceLogWindowMode === "manual"
-                    ? serviceLogManualTo
-                    : isoToLocalDateTime(activeServiceLogWindow.to)
-                }
-                onChange={(event) => {
-                  const nextTo = event.target.value;
-                  setServiceLogManualTo(nextTo);
-                  void loadServiceLogs({ window: resolveWindow("manual", serviceLogManualFrom, nextTo) });
-                }}
-                disabled={serviceLogWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-          </div>
+          <WindowFields label="Service log" selection={activeServiceLogWindow} onChange={(window) => void loadServiceLogs({ window })} />
           <p style={mutedTextStyle}>
-            {describeWindow(serviceLogWindowMode, activeServiceLogWindow.from, activeServiceLogWindow.to)}
+            {describeWindow(activeServiceLogWindow.mode, activeServiceLogWindow.from, activeServiceLogWindow.to)}
           </p>
           {serviceLogSourceOptions.length ? (
             <datalist id={`service-log-sources-${service.service_id}`}>
