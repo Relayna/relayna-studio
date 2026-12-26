@@ -177,6 +177,29 @@ describe("Studio API helpers", () => {
     await expect(request).rejects.toBe(reason);
   });
 
+  it("keeps individual tags and both providers' selectors intact on an unrelated edit", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+    const tags = ["ops,eu", "finance", "path\\", "both\\,characters"];
+    const logs = { service: "payments", zone: "a,b=west", region: "a\\b" };
+    const metrics = { service: "payments", zone: "a,b", region: "east" };
+    const draft = serviceToDraft({
+      service_id: "payments", name: "Payments", base_url: "https://payments.example.test",
+      environment: "prod", tags, auth_mode: "internal_network", status: "healthy",
+      log_config: { provider: "loki", base_url: "https://logs.example.test", service_selector_labels: logs },
+      metrics_config: {
+        provider: "prometheus", base_url: "https://metrics.example.test", service_selector_labels: metrics,
+        namespace: "prod", namespace_label: "namespace", pod_label: "pod", container_label: "container",
+        step_seconds: 30, task_window_padding_seconds: 120,
+      },
+    });
+    await updateService("payments", { ...draft, name: "Payments API" });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      tags, log_config: { service_selector_labels: logs }, metrics_config: { service_selector_labels: metrics },
+    });
+    expect(parseLabelPairs(" , zone=west\\,east, , pattern=foo\\d, ")).toEqual({ zone: "west,east", pattern: "foo\\d" });
+  });
+
   it("parses, formats, and maps service configuration with configured and default values", () => {
     expect(parseLabelPairs(" app = payments, malformed, empty=, =value, zone = west ")).toEqual({
       app: "payments",

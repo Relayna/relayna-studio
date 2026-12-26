@@ -147,11 +147,29 @@ export async function updateStudioUser(
   });
 }
 
+function escapeDraftItem(value: string) {
+  return value.replace(/[\\,]/g, "\\$&");
+}
+
+function splitDraftItems(value: string) {
+  const items: string[] = [];
+  let item = "";
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === ",") {
+      items.push(item.trim());
+      item = "";
+    } else if (value[i] === "\\" && (value[i + 1] === "," || value[i + 1] === "\\")) {
+      item += value[++i];
+    } else {
+      item += value[i];
+    }
+  }
+  items.push(item.trim());
+  return items;
+}
+
 export function parseLabelPairs(value: string) {
-  return value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean)
+  return splitDraftItems(value)
     .reduce<Record<string, string>>((accumulator, item) => {
       const separatorIndex = item.indexOf("=");
       if (separatorIndex <= 0) {
@@ -170,7 +188,7 @@ export function parseLabelPairs(value: string) {
 export function formatLabelPairs(value: Record<string, string>) {
   return Object.entries(value)
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, itemValue]) => `${key}=${itemValue}`)
+    .map(([key, itemValue]) => escapeDraftItem(`${key}=${itemValue}`))
     .join(", ");
 }
 
@@ -203,7 +221,7 @@ export function serviceToDraft(service: ServiceRecord): ServiceDraft {
     name: service.name,
     base_url: service.base_url,
     environment: service.environment,
-    tags: service.tags.join(", "),
+    tags: service.tags.map(escapeDraftItem).join(", "),
     auth_mode: service.auth_mode,
     log_profile_id: service.log_config?.profile_id || "",
     log_provider: service.log_config?.provider || "",
@@ -293,10 +311,7 @@ export function buildServicePayload(draft: ServiceDraft) {
     name: draft.name.trim(),
     base_url: draft.base_url.trim(),
     environment: draft.environment.trim(),
-    tags: draft.tags
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean),
+    tags: splitDraftItems(draft.tags).filter(Boolean),
     auth_mode: draft.auth_mode.trim(),
     log_config: hasLogConfig
         ? {
