@@ -15,7 +15,7 @@ vi.mock("./services-context", () => ({ useStudioServices: () => services }));
 const initial = api.serviceToDraft({ service_id: "orders", name: "Orders", base_url: "http://orders.internal", environment: "prod", tags: [], auth_mode: "internal_network", status: "registered" });
 const profile = (provider: ObservabilityProfile["provider"] = "loki", overrides = {}): ObservabilityProfile => ({ id: provider, name: `Shared ${provider}`, environment: "prod", provider, base_url: "http://telemetry.internal", tenant_id: "tenant", auth_mode: "none", defaults: {}, revision: 1, updated_at: "now", used_by: [], credential_configured: false, ...overrides });
 let saved: ObservabilityProfile[];
-let calls: Array<{ path: string; init?: RequestInit }>;
+const requestByMethod = (method: string) => vi.mocked(api.requestJson).mock.calls.find(([, init]) => init?.method === method)?.[1];
 function Harness({ enabled = true, initialDraft = initial }: { enabled?: boolean; initialDraft?: ServiceDraft }) {
   const state = useObservabilityProfiles(enabled);
   const [draft, setDraft] = useState<ServiceDraft>(initialDraft);
@@ -25,9 +25,8 @@ function change(label: string, value: string) { fireEvent.change(screen.getByLab
 function open() { fireEvent.click(screen.getByRole("button", { name: "Manage observability profiles" })); }
 
 beforeEach(() => {
-  vi.clearAllMocks(); auth.isAdmin = true; saved = []; calls = []; services.emptyDraft = initial;
+  vi.clearAllMocks(); auth.isAdmin = true; saved = []; services.emptyDraft = initial;
   vi.mocked(api.requestJson).mockImplementation(async (path, init) => {
-    calls.push({ path, init });
     if (init?.method === "POST" && path.endsWith("/test")) return { ok: true, detail: "Connection verified." } as never;
     if (init?.method === "DELETE") { saved = []; return null as never; }
     if (init?.method) { const body = JSON.parse(init.body as string); saved = [profile(body.provider, { ...body, id: body.provider })]; return saved[0] as never; }
@@ -61,8 +60,7 @@ describe("observability profiles", () => {
     change("Provider defaults (JSON)", '{"pod_label":"instance"}');
     fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
     await screen.findByText("Observability profile saved.");
-    const created = calls.find(c => c.init?.method === "POST")!;
-    expect(JSON.parse(created.init!.body as string)).toMatchObject({ token: "synthetic-private", tenant_id: "tenant" });
+    expect(JSON.parse(requestByMethod("POST")?.body as string)).toMatchObject({ token: "synthetic-private", tenant_id: "tenant" });
     expect(screen.queryByLabelText("Bearer token")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Test Production logs" }));
     await screen.findByText("Production logs: Connection verified.");
@@ -73,14 +71,14 @@ describe("observability profiles", () => {
     change("Profile name", "Renamed");
     fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
     await screen.findByRole("button", { name: "Edit Renamed" });
-    const updated = JSON.parse(calls.find(c => c.init?.method === "PUT")!.init!.body as string);
+    const updated = JSON.parse(requestByMethod("PUT")?.body as string);
     expect(updated).toMatchObject({ revision: 1, username: "user", password: "synthetic-password" });
     expect(updated).not.toHaveProperty("id"); expect(updated).not.toHaveProperty("used_by");
     fireEvent.click(screen.getByRole("button", { name: "Edit Renamed" }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel profile edit" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete Renamed" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
-    expect(calls.some(c => c.init?.method === "DELETE")).toBe(false);
+    expect(requestByMethod("DELETE")).toBeUndefined();
     fireEvent.click(screen.getByRole("button", { name: "Edit Renamed" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete Renamed" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete profile" }));
@@ -95,8 +93,7 @@ describe("observability profiles", () => {
     expect(screen.queryByLabelText("Profile tenant ID")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
     await screen.findByText("Observability profile saved.");
-    const created = calls.find(c => c.init?.method === "POST")!;
-    expect(JSON.parse(created.init!.body as string)).not.toHaveProperty("tenant_id");
+    expect(JSON.parse(requestByMethod("POST")?.body as string)).not.toHaveProperty("tenant_id");
   });
 
   it("selects only matching providers and environments, applies defaults, detaches, and keeps selectors", async () => {
@@ -135,20 +132,24 @@ describe("observability profiles", () => {
     await screen.findByText("Invalid endpoint");
     fireEvent.click(screen.getByRole("button", { name: "Close observability profiles" })); open();
     expect(screen.getByLabelText("Profile name")).toHaveValue("Tempo");
+    saved = [profile("tempo", { name: "Remote traces" })];
     fireEvent.click(screen.getByRole("button", { name: "Reload profiles" }));
+    expect(await screen.findByRole("button", { name: "Edit Remote traces" })).toBeVisible();
   });
 
   it("shows referenced profiles, disables deletion, reports connection errors, and preserves blank credentials", async () => {
-    saved = [profile("prometheus", { name: "Metrics", used_by: ["orders"], credential_configured: true })];
+    saved = [profile("prometheus", { name: "Metrics", used_by: ["orders"], auth_mode: "bearer", credential_configured: true })];
     render(<Harness />); open(); await screen.findByText("Used by: orders");
     expect(screen.getByRole("button", { name: "Delete Metrics" })).toBeDisabled();
     vi.mocked(api.requestJson).mockResolvedValueOnce({ ok: false, detail: "Unauthorized" });
     fireEvent.click(screen.getByRole("button", { name: "Test Metrics" })); await screen.findByText("Metrics: Unauthorized");
     fireEvent.click(screen.getByRole("button", { name: "Edit Metrics" }));
+    expect(screen.getByLabelText("Bearer token")).toHaveValue("");
     expect(screen.queryByLabelText("Profile tenant ID")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
     await screen.findByText("Observability profile saved.");
-    const updated = JSON.parse(calls.find(c => c.init?.method === "PUT")!.init!.body as string);
+    const updated = JSON.parse(requestByMethod("PUT")?.body as string);
+    expect(updated.auth_mode).toBe("bearer");
     expect(updated).not.toHaveProperty("token");
     expect(updated.tenant_id).toBe("tenant");
   });
