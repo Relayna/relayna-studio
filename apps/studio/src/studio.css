@@ -565,8 +565,12 @@ button:hover {
   color: var(--studio-secondary-strong);
 }
 
+.studio-action-row:has(> .studio-action-menu[open]) {
+  align-items: flex-start;
+}
+
 .studio-action-menu {
-  position: relative;
+  flex: 0 1 12rem;
 }
 
 .studio-action-menu summary {
@@ -581,12 +585,7 @@ button:hover {
 }
 
 .studio-action-menu > div {
-  position: absolute;
-  right: 0;
-  z-index: 12;
   display: grid;
-  width: max-content;
-  max-width: min(320px, 90vw);
   gap: 7px;
   margin-top: 6px;
   border: 1px solid var(--studio-border);
@@ -1178,7 +1177,7 @@ summary { cursor: pointer; font-weight: 600; padding: 12px 4px; }
   .monitor-log-toolbar, .monitor-log-panel > header { padding-left: 12px; padding-right: 12px; }
   .monitor-log-toolbar input:first-of-type { flex-basis: calc(100% - 90px); }
   .monitor-log-toolbar input { width: 110px; }
-  .monitor-log-scroll--wrap .monitor-log-table th:nth-child(3), .monitor-log-table td:nth-child(3) { display: none; }
+  .monitor-log-table th:nth-child(3), .monitor-log-table td:nth-child(3) { display: none; }
   .monitor-log-table td, .monitor-log-table th { padding: 6px; }
   .monitor-log-scroll--wrap .monitor-log-table th:first-child { width: 74px; }
   .monitor-log-scroll--wrap .monitor-log-table th:nth-child(2) { width: 58px; }
@@ -1206,7 +1205,7 @@ summary { cursor: pointer; font-weight: 600; padding: 12px 4px; }
 .monitor-event time { grid-row: 1 / 5; }
 .monitor-event strong, .monitor-event span, .monitor-event small { grid-column: 2; }
 .monitor-event strong { text-transform: capitalize; }
-.monitor-log-summary { display: inline !important; border: 0 !important; padding: 0 !important; font: inherit !important; color: inherit !important; text-align: left; background: transparent !important; white-space: inherit; overflow-wrap: inherit; }
+.monitor-log-summary { display: inline !important; border: 0 !important; padding: 0 !important; font: inherit !important; text-align: left; background: transparent !important; white-space: inherit; overflow-wrap: inherit; }
 .monitor-log-summary::before { content: "▸ "; }
 .monitor-log-summary[aria-expanded="true"]::before { content: "▾ "; }
 .monitor-log-detail { border: 1px solid var(--studio-border); background: var(--studio-surface-muted); border-radius: 8px; margin: 12px 18px; min-width: 0; }
