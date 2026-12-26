@@ -1091,6 +1091,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   return (
     <div className="studio-stack-lg">
       <p hidden={workspaceView === "monitor"} role="status" style={mutedTextStyle}>{streamState}</p>
+      {servicesState.mutationError ? <NoticeBanner tone="error">{servicesState.mutationError}</NoticeBanner> : null}
       {servicesState.notice ? <NoticeBanner>{servicesState.notice}</NoticeBanner> : null}
 
       <SectionCard
@@ -1139,7 +1140,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
           <details className="studio-action-menu">
             <summary>Lifecycle actions</summary>
             <div>
-              <button type="button" onClick={() => void servicesState.updateStatus(service.service_id, "registered")} style={secondaryButtonStyle}>
+              <button type="button" onClick={() => void servicesState.updateStatus(service.service_id, "registered").catch(() => {
+                // The services context displays the mutation error.
+              })} style={secondaryButtonStyle}>
                 <StudioIcon name="enable" />
                 Enable
               </button>

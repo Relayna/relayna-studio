@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { BrowserRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { TaskSearchPage } from "./TaskSearchPage";
@@ -91,4 +91,31 @@ it("blocks a reversed range without changing the URL", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("From must be earlier");
   expect(requests()).toHaveLength(0);
   expect(window.location.search).toBe("");
+});
+
+it("runs an explicit unfiltered search once when the last URL filter is removed", async () => {
+  const requests = mount("task_id=foo");
+  await screen.findByText("Matches:");
+  fireEvent.change(screen.getByLabelText("Task ID"), { target: { value: "" } });
+  submit();
+  await waitFor(() => expect(requests()).toEqual([{ task_id: "foo", limit: "50" }, { limit: "50" }]));
+  expect(window.location.search).toBe("");
+  await screen.findByText("Matches:");
+  fireEvent.click(screen.getByText("Clear"));
+  expect(screen.queryByText("Matches:")).not.toBeInTheDocument();
+  expect(requests()).toHaveLength(2);
+});
+
+it("invalidates a pending unfiltered search even when Clear leaves the URL unchanged", async () => {
+  const requests = mount("environment=prod");
+  expect(requests()).toEqual([]);
+  let finish!: (response: Response) => void;
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  submit();
+  expect(screen.getByText(/Searching retained/)).toBeInTheDocument();
+  fireEvent.click(screen.getByText("Clear"));
+  expect(screen.queryByText(/Searching retained/)).not.toBeInTheDocument();
+  await act(async () => finish(Response.json({ items: [], count: 0 })));
+  expect(screen.queryByText("Matches:")).not.toBeInTheDocument();
+  expect(window.location.search).toBe("?environment=prod");
 });

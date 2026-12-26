@@ -19,6 +19,7 @@ type ServicesContextValue = {
   loading: boolean;
   updatedAt: string | null;
   error: string | null;
+  mutationError: string | null;
   notice: string | null;
   emptyDraft: ServiceDraft;
   serviceToDraft: typeof serviceToDraft;
@@ -88,24 +89,24 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
   const [updatedAt, setUpdatedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const mountedRef = useRef(false);
-  const servicesRef = useRef<ServiceRecord[]>([]);
-  const hasLoadedServicesRef = useRef(false);
   const reloadInFlightRef = useRef<InFlightServicesRequest | null>(null);
   const latestRequestTokenRef = useRef(0);
 
-  function setMutationError(fetchError: unknown, fallback: string) {
+  function reportMutationError(fetchError: unknown, fallback: string) {
     setNotice(null);
-    setError(fetchError instanceof Error ? fetchError.message : fallback);
+    setMutationError(fetchError instanceof Error ? fetchError.message : fallback);
   }
 
-  const loadServices = useCallback(async ({ background = false, requireFresh = false }: { background?: boolean; requireFresh?: boolean } = {}) => {
+  const loadServices = useCallback(async (mode: "reload" | "poll" | "mutation" | "health" = "reload") => {
     const currentRequest = reloadInFlightRef.current;
-    if (currentRequest && !requireFresh) {
-      if (background || !currentRequest.background) {
-        return currentRequest.promise;
-      }
+    const background = mode === "poll";
+    if (currentRequest && (background || (mode === "reload" && !currentRequest.background))) {
+      // Only the health-check caller needs a rejected promise. The shared
+      // read already reports a registry error to ordinary reloads and polls.
+      return currentRequest.promise.catch(() => []);
     }
 
     const token = latestRequestTokenRef.current + 1;
@@ -117,19 +118,18 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
       }
       try {
         const payload = await listServices();
-        const nextServices = payload.services || [];
-        const isLatestRequest = latestRequestTokenRef.current === token;
-        if (isLatestRequest) {
-          servicesRef.current = nextServices;
-          hasLoadedServicesRef.current = true;
+        const nextServices = payload?.services;
+        if (!Array.isArray(nextServices) || nextServices.some((service) => typeof service?.service_id !== "string" || !service.service_id)) {
+          throw new Error("Invalid service list returned by the registry.");
         }
+        const isLatestRequest = latestRequestTokenRef.current === token;
         if (mountedRef.current && isLatestRequest) {
           setServices(nextServices);
           setUpdatedAt(new Date().toISOString());
           setError(null);
         }
-        if (requireFresh && !isLatestRequest) throw new Error("The health refresh was superseded. Please retry.");
-        return isLatestRequest ? nextServices : servicesRef.current;
+        if (mode === "health" && !isLatestRequest) throw new Error("The health refresh was superseded. Please retry.");
+        return nextServices;
       } catch (fetchError) {
         if (
           mountedRef.current &&
@@ -137,8 +137,8 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
         ) {
           setError(fetchError instanceof Error ? fetchError.message : "Unable to load services.");
         }
-        if (requireFresh) throw fetchError;
-        return servicesRef.current;
+        if (mode === "health") throw fetchError;
+        return [];
       } finally {
         const isCurrentRequest = reloadInFlightRef.current?.token === token;
         if (!background && mountedRef.current && isCurrentRequest) {
@@ -162,15 +162,11 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    servicesRef.current = services;
-  }, [services]);
-
-  useEffect(() => {
     mountedRef.current = true;
     void loadServices();
 
     const intervalId = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadServices({ background: true });
+      if (document.visibilityState === "visible") void loadServices("poll");
     }, SERVICE_REFRESH_INTERVAL_MS);
 
     return () => {
@@ -186,6 +182,7 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
       loading,
       updatedAt,
       error,
+      mutationError,
       notice,
       emptyDraft,
       serviceToDraft,
@@ -194,11 +191,11 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
         try {
           const saved = await createService(draft);
           setNotice(`Registered service '${saved.service_id}'.`);
-          setError(null);
-          await reload();
+          setMutationError(null);
+          await loadServices("mutation");
           return saved;
         } catch (fetchError) {
-          setMutationError(fetchError, "Unable to register service.");
+          reportMutationError(fetchError, "Unable to register service.");
           throw fetchError;
         }
       },
@@ -206,11 +203,11 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
         try {
           const saved = await updateService(serviceId, draft);
           setNotice(`Updated service '${saved.service_id}'.`);
-          setError(null);
-          await reload();
+          setMutationError(null);
+          await loadServices("mutation");
           return saved;
         } catch (fetchError) {
-          setMutationError(fetchError, `Unable to update service '${serviceId}'.`);
+          reportMutationError(fetchError, `Unable to update service '${serviceId}'.`);
           throw fetchError;
         }
       },
@@ -218,41 +215,41 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
         try {
           const saved = await refreshService(serviceId);
           setNotice(`Refreshed '${saved.service_id}'.`);
-          setError(null);
-          await reload();
+          setMutationError(null);
+          await loadServices("mutation");
           return saved;
         } catch (fetchError) {
-          setMutationError(fetchError, `Unable to refresh service '${serviceId}'.`);
+          reportMutationError(fetchError, `Unable to refresh service '${serviceId}'.`);
           throw fetchError;
         }
       },
       async runHealthCheck(serviceId) {
         try {
           await runHealthCheck(serviceId);
-          setNotice(`Ran health check for '${serviceId}'.`);
-          setError(null);
-          const updated = (await loadServices({ requireFresh: true })).find((service) => service.service_id === serviceId);
-          if (!updated) {
-            throw new Error(`Service '${serviceId}' was not found after health refresh.`);
-          }
-          setServices((current) =>
-            current.map((service) => (service.service_id === serviceId ? updated : service)),
-          );
-          return updated;
         } catch (fetchError) {
-          setMutationError(fetchError, `Unable to run health check for '${serviceId}'.`);
+          reportMutationError(fetchError, `Unable to run health check for '${serviceId}'.`);
           throw fetchError;
         }
+        setNotice(null);
+        setMutationError(null);
+        const updated = (await loadServices("health")).find((service) => service.service_id === serviceId);
+        if (!updated) {
+          const message = `Service '${serviceId}' was not found after health refresh.`;
+          setMutationError(message);
+          throw new Error(message);
+        }
+        setNotice(`Ran health check for '${serviceId}'.`);
+        return updated;
       },
       async updateStatus(serviceId, status) {
         try {
           const saved = await updateServiceStatus(serviceId, status);
           setNotice(`Marked '${serviceId}' as ${status}.`);
-          setError(null);
-          await reload();
+          setMutationError(null);
+          await loadServices("mutation");
           return saved;
         } catch (fetchError) {
-          setMutationError(fetchError, `Unable to update service '${serviceId}'.`);
+          reportMutationError(fetchError, `Unable to update service '${serviceId}'.`);
           throw fetchError;
         }
       },
@@ -260,19 +257,19 @@ export function StudioServicesProvider({ children }: { children: ReactNode }) {
         try {
           await deleteService(serviceId);
           setNotice(`Deleted service '${serviceId}'.`);
-          setError(null);
-          await reload();
+          setMutationError(null);
+          await loadServices("mutation");
         } catch (fetchError) {
-          setMutationError(fetchError, `Unable to delete service '${serviceId}'.`);
+          reportMutationError(fetchError, `Unable to delete service '${serviceId}'.`);
           throw fetchError;
         }
       },
       clearMessages() {
-        setError(null);
+        setMutationError(null);
         setNotice(null);
       },
     }),
-    [services, loading, updatedAt, error, notice, reload, loadServices],
+    [services, loading, updatedAt, error, mutationError, notice, reload, loadServices],
   );
 
   return <ServicesContext.Provider value={value}>{children}</ServicesContext.Provider>;

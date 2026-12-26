@@ -68,6 +68,80 @@ describe("scoped task reads", () => {
     expect(read.mock.calls).toEqual([["steady", null], ["flaky", "resume"]]);
   });
 
+  it("treats constructor as a service ID on fresh and resumed reads", async () => {
+    const read = async () => ({ items: ["9", "8"] });
+    const first = await scopedResults(["constructor"], null, 1, read, String);
+    expect(first.next_cursor).toBeTruthy();
+    const next = await scopedResults(["constructor"], first.next_cursor, 1, read, String);
+    expect(next.items).toEqual(["8"]);
+    const again = await scopedResults(["constructor"], null, 2, read, String);
+    expect(again.items).toEqual(["9", "8"]);
+    const resumed = await scopedResults(["constructor"], encodeURIComponent("{}"), 2, read, String);
+    expect(resumed.items).toEqual(again.items);
+  });
+
+  it.each([
+    { changed: [10, 9, 8] }, { changed: [8] },
+  ])("resumes at the unconsumed row after the first page changes to $changed", async ({ changed }) => {
+    const first = await scopedResults(["orders"], null, 1, async () => ({ items: [9, 8] }), String);
+    expect(first.items).toEqual([9]);
+    const second = await scopedResults(["orders"], first.next_cursor, 1, async () => ({ items: changed }), String);
+    expect(second.items).toEqual([8]);
+    expect(second.next_cursor).toBeNull();
+  });
+
+  it("finds a competing service head beyond filtered empty pages before merging", async () => {
+    const read = async (sid: string, cursor: string | null) => {
+      if (sid === "b") return { items: ["5"] };
+      if (cursor === "second") return { items: ["9"] };
+      return { items: [], next_cursor: cursor ? "second" : "first" };
+    };
+    const result = await scopedResults(["a", "b"], null, 2, read, String);
+    expect(result.items).toEqual(["9", "5"]);
+    expect(result.next_cursor).toBeNull();
+  });
+
+  it("bounds empty continuations without emitting an older competing row", async () => {
+    let count = 0;
+    const read = async (sid: string) => {
+      if (sid === "b") return { items: ["5"] };
+      if (++count > 20) throw new Error("Unbounded scan");
+      return { items: [], next_cursor: String(count) };
+    };
+    const first = await scopedResults(["a", "b"], null, 2, read, String);
+    expect(first.items).toEqual([]);
+    expect(first.next_cursor).toBeTruthy();
+    expect(first.errors).toEqual([]);
+    const next = await scopedResults(["a", "b"], first.next_cursor, 2, async (sid) => ({ items: [sid === "a" ? "9" : "5"] }), String);
+    expect(next.items).toEqual(["9", "5"]);
+  });
+
+  it("reads legacy offsets and continues past a removed head", async () => {
+    const cursor = encodeURIComponent(JSON.stringify({ a: { cursor: null, skip: 1 } }));
+    const first = await scopedResults(["a"], cursor, 1, async () => ({ items: ["9", "8", "7"] }), String);
+    expect(first.items).toEqual(["8"]);
+    const next = await scopedResults(["a"], first.next_cursor, 1, async () => ({ items: ["9", "8", "6"] }), String);
+    expect(next.items).toEqual(["6"]);
+  });
+
+  it("retains a lone failed continuation until a successful retry", async () => {
+    const read = vi.fn(async (_sid: string, cursor: string | null): Promise<{ items: string[]; next_cursor?: string }> => {
+      if (!cursor) return { items: ["4"], next_cursor: "resume" };
+      throw new Error("Unavailable");
+    });
+    const first = await scopedResults(["one"], null, 2, read, String);
+    expect(first.items).toEqual(["4"]);
+    expect(first.errors).toEqual([{ service_id: "one", detail: "Unavailable" }]);
+    expect(first.next_cursor).toBeTruthy();
+    const retry = await scopedResults(["one"], first.next_cursor, 2, read, String);
+    expect(retry.next_cursor).toBeTruthy();
+    read.mockResolvedValueOnce({ items: ["3"] });
+    const last = await scopedResults(["one"], retry.next_cursor, 2, read, String);
+    expect(read).toHaveBeenLastCalledWith("one", "resume");
+    expect(last.items).toEqual(["3"]);
+    expect(last.next_cursor).toBeNull();
+  });
+
   it("keeps successful results and identifies unavailable services", async () => {
     const response = await scopedResults(["available", "offline"], null, 10, async (sid) => {
       if (sid === "offline") throw new Error("Timed out");

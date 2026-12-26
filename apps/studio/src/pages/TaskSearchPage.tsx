@@ -1,6 +1,6 @@
 import type { FormEvent } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { Link } from "../scoped-link";
 
 import { scopedResults } from "../scoped-results";
@@ -53,6 +53,7 @@ function buildInitialQuery(searchParams: URLSearchParams): StudioTaskSearchQuery
 }
 
 export function TaskSearchPage() {
+  const { state } = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [query, setQuery] = useState<StudioTaskSearchQuery>(() => buildInitialQuery(searchParams));
   const [loading, setLoading] = useState(false);
@@ -95,10 +96,10 @@ export function TaskSearchPage() {
       setSearchParams(normalized, { replace: true });
       return;
     }
-    if (Object.entries(next).some(([key, value]) => !["limit", "cursor"].includes(key) && value)) void loadSearch(next);
+    if (state?.submittedSearch || Object.entries(next).some(([key, value]) => !["limit", "cursor"].includes(key) && value)) void loadSearch(next);
     else { requestVersion.current++; setResult(null); setLoading(false); }
     return () => { requestVersion.current++; };
-  }, [searchParams, environment ? services.loading : false]);
+  }, [searchParams, state?.submittedSearch, environment ? services.loading : false]);
 
   function writeQueryToUrl(nextQuery: StudioTaskSearchQuery) {
     const nextParams = new URLSearchParams();
@@ -111,7 +112,8 @@ export function TaskSearchPage() {
     const normalized = normalizeWindow(nextParams);
     if (!normalized) return;
     if (normalized.toString() === searchParams.toString()) void loadSearch(buildInitialQuery(normalized));
-    else setSearchParams(normalized);
+    // A submitted empty form and an idle search page share the same URL.
+    else setSearchParams(normalized, { state: { submittedSearch: true } });
   }
 
   async function loadSearch(nextQuery: StudioTaskSearchQuery) {
@@ -151,15 +153,14 @@ export function TaskSearchPage() {
     }
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const nextQuery = { ...query, cursor: null };
-    setQuery(nextQuery);
-    writeQueryToUrl(nextQuery);
-
+    writeQueryToUrl(query);
   }
 
   function clearSearch() {
+    requestVersion.current++;
+    setLoading(false);
     const nextQuery = buildInitialQuery(new URLSearchParams());
     setQuery(nextQuery);
     setSearchParams(environment ? new URLSearchParams({ environment }) : new URLSearchParams());
