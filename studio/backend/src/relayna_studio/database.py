@@ -1394,6 +1394,11 @@ class PostgresStudioSearchStore:
             return set()
         return await self._service_ids(predicate)
 
+    @staticmethod
+    def _ascii_service_name() -> Any:
+        name = service_projections.c.name
+        return and_(func.getdatabaseencoding() == "UTF8", func.octet_length(name) == func.length(name))
+
     async def _search_service_page(
         self, filters: dict[str, str], *, limit: int, cursor: str | None
     ) -> tuple[list[StudioServiceSearchDocument], str | None]:
@@ -1419,9 +1424,7 @@ class PostgresStudioSearchStore:
 
             # C ordering of UTF-8 matches Python code point order, but lower()
             # only agrees for ASCII. Merge just the other names' keys in Python.
-            ascii_name = and_(
-                func.getdatabaseencoding() == "UTF8", func.octet_length(table.name) == func.length(table.name)
-            )
+            ascii_name = self._ascii_service_name()
             order = (func.lower(table.name.collate("C")), table.service_id.collate("C"))
             candidates = keys.where(ascii_name)
             if boundary is not None:
@@ -1444,17 +1447,43 @@ class PostgresStudioSearchStore:
             next_cursor = _encode_cursor({"name": name, "service_id": service_id})
         return [by_id[service_id] for service_id in ids], next_cursor
 
-    async def list_service_document_ids_for_token(self, token: str) -> set[str]:
+    @staticmethod
+    def _service_token_filter(token: str) -> Any:
         pattern = f"%{token.lower()}%"
-        return await self._service_ids(
-            or_(
-                func.lower(service_projections.c.name).like(pattern),
-                func.lower(service_projections.c.service_id).like(pattern),
-                func.lower(service_projections.c.environment).like(pattern),
-                func.lower(service_projections.c.base_url).like(pattern),
-                func.lower(sql_cast(service_projections.c.tags, Text)).like(pattern),
-            )
+        table = service_projections.c
+        return or_(
+            func.lower(table.name).like(pattern),
+            func.lower(table.service_id).like(pattern),
+            func.lower(table.environment).like(pattern),
+            func.lower(table.base_url).like(pattern),
+            func.lower(sql_cast(table.tags, Text)).like(pattern),
         )
+
+    async def list_service_document_ids_for_token(self, token: str) -> set[str]:
+        return await self._service_ids(self._service_token_filter(token))
+
+    async def _first_service_text_candidates(
+        self, filters: dict[str, str], terms: list[str], *, limit: int
+    ) -> list[StudioServiceSearchDocument] | None:
+        # Bound the number of LIKE clauses. Longer queries use the per-token path.
+        if len(terms) > 8:
+            return None
+        table = service_projections.c
+        # Sort uncertain names first so LIMIT cannot hide an earlier Python
+        # lowercase key. Only trust a truncated window if every name is ASCII.
+        ascii_name = self._ascii_service_name()
+        statement = (
+            select(service_projections, ascii_name.label("ascii_name"))
+            .where(*(self._service_filter(field, value) for field, value in filters.items()))
+            .where(*(self._service_token_filter(term) for term in terms))
+            .order_by(ascii_name, func.lower(table.name.collate("C")), table.service_id.collate("C"))
+            .limit(limit + 1)
+        )
+        async with self.database.sessions() as session:
+            rows = (await session.execute(statement)).mappings().all()
+        if len(rows) > limit and not rows[0]["ascii_name"]:
+            return None
+        return [_service_projection_from_row(row) for row in rows]
 
     async def _service_ids(self, *filters: Any) -> set[str]:
         async with self.database.sessions() as session:
