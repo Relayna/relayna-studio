@@ -56,20 +56,17 @@ def _merge(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
 
 def _schema(document: dict[str, Any], value: Any, depth: int = 0, budget: list[int] | None = None) -> dict[str, Any]:
     budget = [0] if budget is None else budget
-    budget[0] += 1
-    if budget[0] > 1000:
-        raise ValueError("OpenAPI request schema exceeds 1000 fields")
-    if depth > 8:
-        raise ValueError("Recursive or deeply nested schemas need an explicit input_schema")
 
     def compose(value: Any, level: int) -> dict[str, Any]:
+        budget[0] += 1
+        if budget[0] > 1000:
+            raise ValueError("OpenAPI request schema exceeds 1000 fields")
+        if level == depth and depth > 8:
+            raise ValueError("Recursive or deeply nested schemas need an explicit input_schema")
         if level > 8:
             raise ValueError("Recursive or deeply nested composition needs an explicit input_schema")
         combined = _resolve(document, value)
         for part in combined.pop("allOf", []):
-            budget[0] += 1
-            if budget[0] > 1000:
-                raise ValueError("OpenAPI request schema exceeds 1000 fields")
             combined = _merge(combined, compose(part, level + 1))
         return combined
 
