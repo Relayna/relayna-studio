@@ -50,6 +50,11 @@ integration: ## Run real PostgreSQL and Redis integration tests
 	@test -n "$${RELAYNA_STUDIO_TEST_REDIS_URL}" || (echo "Set RELAYNA_STUDIO_TEST_REDIS_URL" >&2; exit 2)
 	$(PYTEST) tests/test_postgres_persistence_integration.py tests/test_studio_recovery.py
 
+.PHONY: test-db-upgrade
+test-db-upgrade: ## Prepare a disposable PostgreSQL test database without a downgrade
+	@test -n "$${RELAYNA_STUDIO_TEST_DATABASE_URL}" || (echo "Set RELAYNA_STUDIO_TEST_DATABASE_URL" >&2; exit 2)
+	@RELAYNA_STUDIO_DATABASE_URL="$${RELAYNA_STUDIO_TEST_DATABASE_URL}" $(ALEMBIC) upgrade head
+
 .PHONY: db-upgrade
 db-upgrade: ## Upgrade the configured Studio PostgreSQL database to head
 	@test -n "$${RELAYNA_STUDIO_DATABASE_URL}" || (echo "Set RELAYNA_STUDIO_DATABASE_URL" >&2; exit 2)

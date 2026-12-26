@@ -18,9 +18,12 @@ Run from the repository root. See [Contributing](CONTRIBUTING.md) for setup
 and [CI](.github/workflows/ci.yml) for the integration environment.
 
 - Backend uses Python 3.13+ and uv. Run `make -C studio/backend sync`, then
+  set `RELAYNA_STUDIO_TEST_DATABASE_URL` and `RELAYNA_STUDIO_TEST_REDIS_URL`
+  to disposable instances. Run `make -C studio/backend test-db-upgrade` before
+  the first integration run or after a schema change. Run
   `make -C studio/backend format-check lint typecheck test`. Run repository
   checks with `uv run --project studio/backend --extra dev pytest tests -q`.
-  Use disposable PostgreSQL and Redis. The migration cycle drops schema objects.
+  The migration cycle drops schema objects. Reserve it for disposable databases.
 - Frontend uses the Node version in `apps/studio/.nvmrc`. Run
   `make -C apps/studio sync` and `make -C apps/studio format-check lint coverage build`.
   Check affected screens on desktop and mobile with synthetic data.
