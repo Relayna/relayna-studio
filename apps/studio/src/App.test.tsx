@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildServicePayload, serviceToDraft } from "./api";
 import { App } from "./App";
+import { jsonResponse } from "./test/json-response";
 import type { ExecutionGraph, ServiceRecord } from "./types";
 
 vi.mock("@xyflow/react", async () => {
@@ -94,13 +95,6 @@ class MockEventSource {
     const event = { data } as MessageEvent<string>;
     listeners.forEach((listener) => listener(event));
   }
-}
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
 }
 
 function adminSessionResponse() {
