@@ -45,7 +45,6 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 _REPLAY_BATCH_SIZE = 128
 _PULL_WORKERS = 16
-_PULL_PER_ORIGIN = 4
 
 
 def _utcnow() -> datetime:
@@ -539,15 +538,13 @@ class StudioEventIngestService:
                 origin = None
             by_origin[origin].append(service)
 
-        # Each reference grants one worker a turn at this origin. Rotate turns
-        # so workers never wait behind a saturated gateway with other work ready.
-        pending = deque(queue for turn in range(_PULL_PER_ORIGIN) for queue in by_origin.values() if len(queue) > turn)
+        # A worker owns the origin until the service's entire cursor walk ends.
+        # Requeue it at the back so a large gateway cannot monopolize a worker.
+        pending = deque(by_origin.values())
 
         async def pull() -> None:
             while pending:
                 queue = pending.popleft()
-                if not queue:
-                    continue
                 service = queue.popleft()
                 try:
                     await self.sync_service(service)

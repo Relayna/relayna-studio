@@ -483,7 +483,7 @@ async def test_pull_sync_bounds_workers_and_continues_past_stalled_and_failed_fe
 
 
 @pytest.mark.asyncio
-async def test_pull_sync_limits_shared_gateway_without_blocking_other_origins() -> None:
+async def test_pull_sync_serializes_shared_gateway_without_blocking_other_origins() -> None:
     caps = make_capability_document(supported_routes=["events.feed"])
     paths = [f"https://gateway.test{':443' if i % 2 else ''}/svc{i}" for i in range(32)]
     paths.extend(["http://gateway.test/plain", "https://gateway.test:8443/other", "https://independent.test/api"])
@@ -491,35 +491,56 @@ async def test_pull_sync_limits_shared_gateway_without_blocking_other_origins() 
     registry.list_services.return_value = [
         make_record(service_id=f"feed{i}", capabilities=caps, base_url=url) for i, url in enumerate(paths)
     ]
-    active = peak = 0
+    store = RedisStudioEventStore(FakeRedis())
     requests = []
     others = set()
     release = asyncio.Event()
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal active, peak
         url = request.url
         requests.append(url.path)
-        if url.scheme == "https" and url.host == "gateway.test" and url.port is None:
-            active += 1
-            peak = max(peak, active)
+        if url.path == "/svc0/events/feed":
             await release.wait()
-            await asyncio.sleep(0)
-            active -= 1
-            if url.path in {f"/svc{i}/events/feed" for i in range(4)}:
-                return httpx.Response(429)
-        else:
+            requests.append("first failed")
+            return httpx.Response(429)
+        if not url.path.startswith("/svc"):
             others.add(url.path)
             if len(others) == 3:
                 release.set()
+        return feed_page(PROCESSING_EVENT)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ingest = StudioEventIngestService(registry, store, client)
+        await asyncio.wait_for(ingest.sync_registered_services(), timeout=2)
+
+    assert sorted(requests[:4]) == sorted(
+        ["/svc0/events/feed", "/plain/events/feed", "/other/events/feed", "/api/events/feed"]
+    )
+    assert requests[4] == "first failed"
+    assert requests[5:] == [f"/svc{i}/events/feed" for i in range(1, 32)]
+    assert await store.get_pull_cursor("feed0") is None
+    assert await store.get_pull_cursor("feed1") == "evt-1"
+
+
+@pytest.mark.asyncio
+async def test_pull_sync_rotates_ready_origins(monkeypatch) -> None:
+    monkeypatch.setattr("relayna_studio.events._PULL_WORKERS", 1)
+    caps = make_capability_document(supported_routes=["events.feed"])
+    registry = AsyncMock()
+    registry.list_services.return_value = [
+        make_record(service_id=sid, base_url=f"https://{sid[0]}.test/{sid}", capabilities=caps)
+        for sid in ("a1", "a2", "a3", "b1", "b2")
+    ]
+    order = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        order.append(request.url.path.split("/")[1])
         return feed_page()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         ingest = StudioEventIngestService(registry, RedisStudioEventStore(FakeRedis()), client)
-        await asyncio.wait_for(ingest.sync_registered_services(), timeout=2)
-
-    assert peak == 4
-    assert sorted(requests) == sorted(httpx.URL(url).path + "/events/feed" for url in paths)
+        await ingest.sync_registered_services()
+    assert order == ["a1", "b1", "a2", "b2", "a3"]
 
 
 @pytest.mark.asyncio
@@ -528,6 +549,9 @@ async def test_pull_cancellation_drains_workers_before_unlocking(cancel_feed: bo
     caps = make_capability_document(supported_routes=["events.feed"])
     registry = AsyncMock()
     registry.list_services.return_value = [make_record(service_id=sid, capabilities=caps) for sid in ("a", "b")]
+    registry.list_services.return_value.append(
+        make_record(service_id="queued", base_url="https://a.example.test/queued", capabilities=caps)
+    )
     started = asyncio.Event()
     actions = []
 
@@ -540,6 +564,9 @@ async def test_pull_cancellation_drains_workers_before_unlocking(cancel_feed: bo
                 actions.append("unlock")
 
     async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/queued/"):
+            actions.append("queued sibling started")
+            return feed_page()
         if request.url.host == "a.example.test":
             started.set()
             try:
