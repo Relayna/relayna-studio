@@ -15,7 +15,8 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, insert, select, true, update
+from sqlalchemy import func, insert, literal_column, select, true, update
+from sqlalchemy.dialects.postgresql import ARRAY, JSON
 from sqlalchemy.exc import IntegrityError
 
 from relayna.api import FAILED_TASK_RETRY_ROUTE_ID
@@ -116,14 +117,49 @@ def _progress_counts(items: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
+# Extract the required fields together so PostgreSQL only fetches and
+# decompresses the document once for projection. A non-null created_at
+# sort key implies an object, and p IS NOT NULL requires every field.
+# Pass malformed rows to the original Python checks instead of turning
+# missing dispatch evidence into a healthy zero. Outcomes are optional.
+_SUMMARY_PROJECTION = literal_column(
+    """
+    coalesce((
+        SELECT (
+            SELECT json_build_object(
+                'plan_id', p.plan_id, 'service_name', p.service_name,
+                'environment', p.environment, 'state', p.state, 'created_at', p.created_at,
+                'report', json_build_object(
+                    'selected', count(*),
+                    'observed_success', count(*) FILTER (WHERE item ->> 'outcome' = 'succeeded'),
+                    'unknown_acceptance', count(*) FILTER
+                        (WHERE item ->> 'dispatch_state' IN ('unknown', 'dispatching'))
+                )
+            )
+            FROM jsonb_array_elements(p.items) AS elements(item)
+            HAVING count(*) FILTER (
+                WHERE coalesce(jsonb_typeof(item -> 'dispatch_state'), 'missing') IN ('missing', 'object', 'array')
+            ) = 0
+        )
+        FROM jsonb_to_record(CASE WHEN page.created_at IS NOT NULL THEN page.document END) AS p(
+            plan_id jsonb, service_name jsonb, environment jsonb, state jsonb, created_at jsonb, items jsonb
+        )
+        WHERE p IS NOT NULL AND jsonb_typeof(p.items) = 'array'
+    ), json_build_object('invalid_plan', page.document))
+    """,
+    type_=JSON,
+)
+
+
+def _render_summary(row: dict[str, Any]) -> dict[str, Any]:
+    plan = row.get("invalid_plan", row)
     return {
         "plan_id": plan["plan_id"],
         "service_name": plan["service_name"],
         "environment": plan["environment"],
         "state": plan["state"],
         "created_at": plan["created_at"],
-        "report": _progress_counts(plan["items"]),
+        "report": _progress_counts(plan["items"]) if "invalid_plan" in row else plan["report"],
     }
 
 
@@ -177,19 +213,31 @@ class _RecoveryStore:
         return copy.deepcopy(doc)
 
     async def list(self, environment: str | None, offset: int, *, summary: bool = False) -> dict[str, Any]:
-        condition = _recovery_plans.c.document["environment"].as_string() == environment if environment else true()
+        document = _recovery_plans.c.document
+        condition = document["environment"].as_string() == environment if environment else true()
+        total = select(func.count()).select_from(_recovery_plans).where(condition)
+        created_at = document["created_at"].as_string()
+        query = (
+            select(document)
+            .where(condition)
+            .order_by(created_at.desc(), _recovery_plans.c.plan_id)
+            .offset(offset)
+            .limit(50)
+        )
         async with self.database.transaction() as session:
-            count = await session.scalar(select(func.count()).select_from(_recovery_plans).where(condition))
-            docs = (
-                await session.scalars(
-                    select(_recovery_plans.c.document)
-                    .where(condition)
-                    .order_by(_recovery_plans.c.document["created_at"].as_string().desc(), _recovery_plans.c.plan_id)
-                    .offset(offset)
-                    .limit(50)
+            if summary:
+                # Expand items only after pagination, including on later pages.
+                page = query.add_columns(created_at.label("created_at"), _recovery_plans.c.plan_id).subquery("page")
+                summaries = (
+                    select(_SUMMARY_PROJECTION).select_from(page).order_by(page.c.created_at.desc(), page.c.plan_id)
                 )
-            ).all()
-        render = _plan_summary if summary else _report
+                # ARRAY keeps the page ordered and returns [] alongside the total even past the last page.
+                statement = total.add_columns(func.array(summaries.scalar_subquery(), type_=ARRAY(JSON)))
+                count, docs = (await session.execute(statement)).one()
+            else:
+                count = await session.scalar(total)
+                docs = (await session.scalars(query)).all()
+        render = _render_summary if summary else _report
         return {"items": [render(doc) for doc in docs], "count": count, "offset": offset}
 
     async def create(self, document: dict[str, Any]) -> dict[str, Any]:
