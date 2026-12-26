@@ -299,7 +299,8 @@ describe("service detail helpers", () => {
     expect(merged.approximate).toBe(true);
     expect(merged.warnings).toEqual(["one", "two"]);
     expect(emptyMetricsResponse(serviceRecord(), { from: "from", to: "to" })).toMatchObject({ service_id: "payments-api", from: "from", to: "to" });
-    expect(podMetricLineColor(0)).toBe(podMetricLineColor(6));
+    expect(podMetricLineColor(0)).toBe("var(--rn-color-chart-1)");
+    expect(new Set(Array.from({ length: 150 }, (_, i) => podMetricLineColor(i))).size).toBe(150);
     expect(formatChartStartTime(Date.parse("2026-01-01T00:00:00Z"))).toContain("Start");
     expect(formatChartOffset(-1)).toBe("+0s");
     expect(formatChartOffset(30_000)).toBe("+30s");

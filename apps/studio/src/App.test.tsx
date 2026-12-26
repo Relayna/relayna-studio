@@ -492,6 +492,11 @@ function customPodLabelMetricsResponse() {
           { timestamp: "2026-04-08T10:05:00Z", value: 0.5 },
         ],
       },
+      ...Array.from({ length: 7 }, (_, index) => ({
+        metric: "pod_phase", unit: "boolean",
+        labels: { kubernetes_pod_name: `worker-${index}`, phase: "Running" },
+        points: [{ timestamp: "2026-04-08T10:05:00Z", value: 1 }],
+      })),
     ],
   };
 }
@@ -2220,6 +2225,7 @@ describe("App", () => {
     // Explicit null and an omitted step both break the line. Zero remains a visible sample.
     expect(path?.getAttribute("d")).toBe("M46.0,28.0l0,0 M160.0,158.0l0,0 M502.0,93.0l0,0 L616.0,28.0");
     expect(await screen.findByText("payments-worker-prometheus")).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Pod Phase legend")).getByText("worker-6 · Running")).toBeInTheDocument();
     const cpuLegend = screen.getByLabelText("Cpu Usage legend");
     expect(within(cpuLegend).getByText("payments-worker-prometheus")).toBeInTheDocument();
     expect(within(cpuLegend).queryByText("payments-worker-prometheus · Running")).not.toBeInTheDocument();

@@ -404,7 +404,8 @@ export function hasLoadedPodsForService(servicePods: ServicePodListResponse | nu
 }
 
 export function podMetricLineColor(index: number) {
-  return podMetricLineColors[index % podMetricLineColors.length];
+  // Keep the themed palette and spread additional series around the hue circle.
+  return podMetricLineColors[index] ?? `hsl(${(index * 137.508) % 360}, 65%, 45%)`;
 }
 
 export function formatChartStartTime(timestamp: number) {
@@ -448,18 +449,23 @@ export function MetricLineChart({
   const paddingLeft = 46;
   const unit = series[0]?.unit || "value";
   const yAxisLabel = unit === "boolean" ? "state" : unit || "value";
-  const points = series.flatMap((item) =>
-    item.points
-      .map((point) => ({ timestamp: new Date(point.timestamp).getTime(), value: point.value }))
-      .filter((point): point is { timestamp: number; value: number } => !Number.isNaN(point.timestamp) && point.value !== null),
-  );
-  if (!points.length) {
+  let minTime = Infinity;
+  let maxTime = -Infinity;
+  let minValue = 0;
+  let maxValue = -Infinity;
+  for (const item of series) {
+    for (const point of item.points) {
+      const timestamp = Date.parse(point.timestamp);
+      if (point.value === null || !Number.isFinite(timestamp)) continue;
+      minTime = Math.min(minTime, timestamp);
+      maxTime = Math.max(maxTime, timestamp);
+      minValue = Math.min(minValue, point.value);
+      maxValue = Math.max(maxValue, point.value);
+    }
+  }
+  if (minTime === Infinity) {
     return <p style={mutedTextStyle}>No graph points in this range.</p>;
   }
-  const minTime = Math.min(...points.map((point) => point.timestamp));
-  const maxTime = Math.max(...points.map((point) => point.timestamp));
-  const minValue = Math.min(0, ...points.map((point) => point.value));
-  const maxValue = Math.max(...points.map((point) => point.value));
   const valueSpan = maxValue - minValue || 1;
   const timeSpan = maxTime - minTime || 1;
   const xTicks = [0, 0.33, 0.66, 1].map((ratio) => {
@@ -549,6 +555,7 @@ export function MetricLineChart({
         return (
           <path
             key={`${item.metric}-${seriesLabel(item, podLabel)}-${index}`}
+            aria-label={seriesLabel(item, podLabel)}
             d={path.join(" ")}
             strokeLinecap="round"
             fill="none"
@@ -1466,8 +1473,8 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
                   </div>
                   <MetricLineChart series={series} stepSeconds={podMetrics.step_seconds} podLabel={service.metrics_config?.pod_label} />
                   {series.length ? (
-                    <div className="studio-chart-legend" aria-label={`${metricLabel(metric)} legend`}>
-                      {series.slice(0, 6).map((item, index) => (
+                    <div className="studio-chart-legend" style={{ maxHeight: 160, overflowY: "auto" }} aria-label={`${metricLabel(metric)} legend`}>
+                      {series.map((item, index) => (
                         <span key={`${item.metric}-${seriesLabel(item, service.metrics_config?.pod_label)}-${index}`} className="studio-chart-legend__item">
                           <span
                             className="studio-chart-legend__swatch"
