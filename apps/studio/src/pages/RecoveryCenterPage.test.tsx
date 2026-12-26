@@ -44,6 +44,22 @@ describe("Recovery Center", () => {
     await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "batch", 0, 5));
     expect(api.createRecoveryPlan).toHaveBeenCalledWith(expect.objectContaining({ service_id: "svc" }), preview.preview_digest, expect.any(String));
   });
+  it("preserves commas in opaque failure IDs and clears the draft on environment changes", async () => {
+    mount("/recovery", { recovery: { service_id: "svc", failure_ids: ["invoice,7", "invoice,8"] } });
+    fireEvent.change(screen.getByLabelText("Operator note"), { target: { value: "Staging only" } });
+    fireEvent.change(screen.getByLabelText("Overrides by failure ID (optional JSON)"), { target: { value: '{"invoice,7":{"target_queue":"staging"}}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
+    await screen.findByRole("button", { name: "Save pinned plan" });
+    expect(api.previewRecovery).toHaveBeenCalledWith(expect.objectContaining({
+      items: [{ failure_id: "invoice,7", target_queue: "staging" }, { failure_id: "invoice,8" }],
+    }));
+    fireEvent.click(screen.getByRole("link", { name: "Change test scope" }));
+    await screen.findByText("0 plans in production");
+    for (const field of ["Recovery service", "Operator note", "Failure IDs in batch order", "Overrides by failure ID (optional JSON)"]) {
+      expect(screen.getByLabelText(field)).toHaveValue("");
+    }
+    expect(screen.queryByRole("button", { name: "Save pinned plan" })).toBeNull();
+  });
   it("invalidates previews on edits and rejects duplicate IDs and invalid override JSON", async () => {
     mount("/recovery", { recovery: { service_id: "svc", failure_ids: ["f0"] } });
     fireEvent.change(screen.getByLabelText("Overrides by failure ID (optional JSON)"), { target: { value: "invalid" } });
@@ -86,7 +102,8 @@ describe("Recovery Center", () => {
     await screen.findByText("Acceptance unknown; never resent automatically.");
     fireEvent.click(screen.getByRole("button", { name: "Pause new dispatch" }));
     await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "pause", 2, 5));
-    fireEvent.click(await screen.findByRole("button", { name: "Stop new dispatch" }));
+    fireEvent.change(await screen.findByLabelText("Next batch size"), { target: { value: "201" } });
+    fireEvent.click(screen.getByRole("button", { name: "Stop new dispatch" }));
     expect(api.controlRecoveryPlan).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Confirm stop" }));
     await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenLastCalledWith("plan-1", "stop", 3, 5));
@@ -210,7 +227,7 @@ describe("Recovery operator workflows", () => {
     vi.mocked(api.previewRecovery).mockResolvedValue({ ...preview, items: [{ ...preview.items[0]!, override_payload: { task_id: "replacement" } }, preview.items[1]!] });
     fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
     await screen.findByText("Payload override");
-    expect(api.previewRecovery).toHaveBeenCalledWith(expect.objectContaining({ interval_seconds: 4, note: "Provider recovered" }));
+    expect(api.previewRecovery).toHaveBeenCalledWith(expect.objectContaining({ items: [{ failure_id: "f0", override_payload: { task_id: "replacement" } }, { failure_id: "f1" }], interval_seconds: 4, note: "Provider recovered" }));
     vi.mocked(api.createRecoveryPlan).mockRejectedValueOnce(new Error("Response lost"));
     fireEvent.click(screen.getByRole("button", { name: "Save pinned plan" }));
     await screen.findByText("Response lost");
@@ -240,8 +257,9 @@ describe("Recovery operator workflows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review next batch" }));
     expect(screen.getByText("Next failure IDs: f0")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.change(screen.getByLabelText("Next batch size"), { target: { value: "-1" } });
     fireEvent.click(screen.getByRole("button", { name: "Resume authorized batch" }));
-    await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "resume", 3, 1));
+    await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "resume", 3, 5));
   });
   it("retains action errors while polling and ignores double submits", async () => {
     vi.useFakeTimers();

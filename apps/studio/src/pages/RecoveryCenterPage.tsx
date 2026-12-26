@@ -40,7 +40,7 @@ export function RecoveryCenterPage() {
   const environment = params.get("environment") || "";
   const handoff = (location.state as { recovery?: Handoff } | null)?.recovery;
   const [serviceId, setServiceId] = useState(handoff?.service_id || "");
-  const [failureIds, setFailureIds] = useState(handoff?.failure_ids.join("\n") || "");
+  const [failureIds, setFailureIds] = useState<string[] | string>(handoff?.failure_ids ?? "");
   const [overrides, setOverrides] = useState("");
   const [interval, setIntervalSeconds] = useState("2");
   const [note, setNote] = useState("");
@@ -64,7 +64,14 @@ export function RecoveryCenterPage() {
   scope.current = `${planId || ""}:${environment}`;
 
   useEffect(() => { setPreview(null); setSelection(null); }, [serviceId, failureIds, overrides, interval, note, environment]);
-  useEffect(() => { setOffset(0); }, [environment]);
+  useEffect(() => {
+    setOffset(0);
+    setServiceId(handoff?.service_id || "");
+    setFailureIds(handoff?.failure_ids ?? "");
+    setOverrides("");
+    setIntervalSeconds("2");
+    setNote("");
+  }, [environment, handoff]);
   useEffect(() => {
     let active = true;
     const currentScope = `${planId || ""}:${environment}`;
@@ -114,7 +121,8 @@ export function RecoveryCenterPage() {
   async function inspect() {
     const service = services.servicesById.get(serviceId);
     if (!service || environment && service.environment !== environment) throw new Error("Choose a service in the current environment.");
-    const ids = failureIds.split(/[\n,]/).map((id) => id.trim()).filter(Boolean);
+    // The handoff contains opaque IDs. Separators apply only to manually entered text.
+    const ids = Array.isArray(failureIds) ? failureIds : failureIds.split(/[\n,]/).map((id) => id.trim()).filter(Boolean);
     if (!ids.length || ids.length > 200 || new Set(ids).size !== ids.length) throw new Error("Select 1–200 distinct failure IDs in batch order.");
     let custom: Record<string, { target_queue?: string; override_payload?: unknown }> = {};
     try { custom = overrides.trim() ? JSON.parse(overrides) : {}; }
@@ -134,9 +142,9 @@ export function RecoveryCenterPage() {
     if (!plan) return;
     const id = plan.plan_id;
     const currentScope = scope.current;
-    const count = Number(batchCount);
+    const count = action === "batch" ? Number(batchCount) : 5;
     if (action === "batch" && (!Number.isInteger(count) || count < 1 || count > 200)) throw new Error("Batch size must be 1–200.");
-    const updated = await controlRecoveryPlan(id, action, action === "batch" || action === "stop" ? confirmationVersion : plan.version, count || 5);
+    const updated = await controlRecoveryPlan(id, action, action === "batch" || action === "stop" ? confirmationVersion : plan.version, count);
     if (scope.current === currentScope) { setPlan(updated); setConfirmation(null); }
   }
 
@@ -157,7 +165,7 @@ export function RecoveryCenterPage() {
       <fieldset disabled={pending} className="recovery-fields">
         <label>Service<select aria-label="Recovery service" style={inputStyle} value={serviceId} onChange={(e) => setServiceId(e.target.value)}><option value="">Choose service</option>{services.services.filter((s) => !environment || s.environment === environment).map((s) => <option key={s.service_id} value={s.service_id}>{s.name} · {s.environment}</option>)}</select></label>
         <p>Pinned environment: <strong>{scopedService?.environment || "Choose service"}</strong></p>
-        <label>Failure IDs in batch order<textarea style={inputStyle} value={failureIds} rows={5} onChange={(e) => setFailureIds(e.target.value)} placeholder="One failure ID per line" /></label>
+        <label>Failure IDs in batch order<textarea style={inputStyle} value={Array.isArray(failureIds) ? failureIds.join("\n") : failureIds} rows={5} onChange={(e) => setFailureIds(e.target.value)} placeholder="One failure ID per line" /></label>
         <p className="studio-inline-meta">Put representative failures first. Each batch takes the next pending IDs in this exact order.</p>
         <label>Overrides by failure ID (optional JSON)<textarea style={inputStyle} rows={4} value={overrides} onChange={(e) => setOverrides(e.target.value)} placeholder={'{"failure-1":{"target_queue":"approved.stage","override_payload":{"task_id":"replacement-id"}}}'} /></label>
         <label>Seconds between dispatches<input type="number" min={1} max={60} style={inputStyle} value={interval} onChange={(e) => setIntervalSeconds(e.target.value)} /></label>
