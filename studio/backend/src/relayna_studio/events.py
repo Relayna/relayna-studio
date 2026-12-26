@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 _REPLAY_BATCH_SIZE = 128
+_PULL_WORKERS = 16
 
 
 def _utcnow() -> datetime:
@@ -460,6 +462,7 @@ class StudioEventIngestService:
     outbound_policy: StudioOutboundUrlPolicy | None = None
     pull_page_limit: int = 200
     pull_max_pages: int = 25
+    pull_storage_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
     _local_progress: dict[str, _PullProgress] = field(default_factory=dict, init=False, repr=False)
 
     async def ingest_request(self, request: StudioEventIngestRequest) -> StudioEventIngestResponse:
@@ -523,14 +526,39 @@ class StudioEventIngestService:
         return await self.event_store.list_task_events(service_id, task_id, before=before, limit=limit)
 
     async def sync_registered_services(self) -> None:
-        services = await self.registry_service.list_services()
-        for service in services:
+        by_origin: defaultdict[tuple[str, bytes] | None, deque[ServiceRecord]] = defaultdict(deque)
+        for service in await self.registry_service.list_services():
             if service.status != ServiceStatus.HEALTHY or not _supports_events_feed(service):
                 continue
             try:
-                await self.sync_service(service)
-            except Exception:
-                continue
+                url = httpx.URL(service.base_url)
+                origin = (url.scheme, url.netloc)
+            except (httpx.InvalidURL, ValueError):
+                # Let sync_service record the individual failure as usual.
+                origin = None
+            by_origin[origin].append(service)
+
+        # A worker owns the origin until the service's entire cursor walk ends.
+        # Requeue it at the back so a large gateway cannot monopolize a worker.
+        pending = deque(by_origin.values())
+
+        async def pull() -> None:
+            while pending:
+                queue = pending.popleft()
+                service = queue.popleft()
+                try:
+                    await self.sync_service(service)
+                except Exception:
+                    pass
+                if queue:
+                    pending.append(queue)
+
+        async with asyncio.TaskGroup() as group:
+            workers = [group.create_task(pull()) for _ in range(min(_PULL_WORKERS, len(pending)))]
+            # Surface individual cancellation, which TaskGroup otherwise ignores.
+            # Only the group cancels and drains siblings before coordinator unlock.
+            for completed in asyncio.as_completed(workers):
+                await completed
 
     async def sync_service(self, service: ServiceRecord) -> None:
         try:
@@ -552,7 +580,8 @@ class StudioEventIngestService:
 
     async def _sync_service(self, service: ServiceRecord) -> None:
         self._validate_service_base_url(service)
-        stored_cursor = await self.event_store.get_pull_cursor(service.service_id)
+        async with self.pull_storage_slots:
+            stored_cursor = await self.event_store.get_pull_cursor(service.service_id)
         # This continuation is disposable. Losing it restarts the walk from
         # the head without changing the authoritative (possibly PostgreSQL) cursor.
         redis = getattr(self.event_store, "redis", None)
@@ -600,11 +629,14 @@ class StudioEventIngestService:
                         event=item,
                     )
                 )
-            if batch and (await self.ingest_events(batch)).invalid:
-                raise RuntimeError("Service disappeared during event ingestion")
+            if batch:
+                async with self.pull_storage_slots:
+                    if (await self.ingest_events(batch)).invalid:
+                        raise RuntimeError("Service disappeared during event ingestion")
             if encountered_existing or payload.next_cursor is None:
                 if newest_cursor is not None:
-                    await self.event_store.set_pull_cursor(service.service_id, newest_cursor)
+                    async with self.pull_storage_slots:
+                        await self.event_store.set_pull_cursor(service.service_id, newest_cursor)
                 if progress is not None:
                     if redis is None:
                         self._local_progress.pop(service.service_id, None)

@@ -169,6 +169,64 @@ async def test_preview_validates_exact_pin_payload_and_target_permissions(upstre
 
 
 @pytest.mark.asyncio
+async def test_preview_shares_topology_only_for_rerouted_items(upstream):
+    service = _RecoveryService(None, upstream.federation)
+    topology = upstream.federation.get_service_workflow_topology
+    payload = selection(4)
+    payload.items[0].target_queue = "payments"
+    assert (await service.preview(payload))["eligible"]
+    topology.assert_not_awaited()
+
+    payload.items[1].target_queue = "alternate"
+    payload.items[2].target_queue = "forbidden"
+    upstream.federation._fetch_failed_task_detail.reset_mock()
+    result = await service.preview(payload)
+    topology.assert_awaited_once_with("svc")
+    assert upstream.federation._fetch_failed_task_detail.await_count == 4
+    assert [item["eligible"] for item in result["items"]] == [True, True, False, True]
+    assert result["items"][2]["errors"] == ["Target queue is not a current workflow stage queue of this service."]
+
+    topology.side_effect = StudioFederationError(status_code=504, detail="Timeout", code="upstream_timeout")
+    result = await service.preview(payload)
+    assert topology.await_count == 2
+    assert [item["errors"] for item in result["items"]] == [[], ["Timeout"], ["Timeout"], []]
+    topology.side_effect = None
+    topology.return_value = {"stages": [{"queue": "forbidden"}]}
+    result = await service.preview(payload)
+    assert topology.await_count == 3
+    assert [item["eligible"] for item in result["items"]] == [True, False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_preview_cancels_shared_topology_read(upstream):
+    service = _RecoveryService(None, upstream.federation)
+    payload = selection()
+    for item in payload.items:
+        item.target_queue = "alternate"
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_topology(service_id):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    topology = upstream.federation.get_service_workflow_topology
+    topology.side_effect = slow_topology
+    async with asyncio.timeout(5):
+        preview = asyncio.create_task(service.preview(payload))
+        await started.wait()
+        preview.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await preview
+    assert cancelled.is_set()
+    topology.assert_awaited_once_with("svc")
+
+
+@pytest.mark.asyncio
 async def test_preview_partial_read_failure_and_unavailable_runtime(upstream):
     service = _RecoveryService(None, upstream.federation)
     upstream.federation._fetch_failed_task_detail.side_effect = StudioFederationError(
@@ -188,6 +246,25 @@ def test_selection_rejects_duplicates_limits_and_unknown_configuration():
     for changes in ({"items": [{"failure_id": "same"}] * 2}, {"interval_seconds": 0}, {"items": []}, {"unknown": True}):
         with pytest.raises(ValidationError):
             _PreviewRequest.model_validate({**selection().model_dump(), **changes})
+
+
+@real_database
+@pytest.mark.asyncio
+async def test_save_rechecks_topology_after_preview(database, upstream):
+    service = _RecoveryService(database, upstream.federation)
+    payload = selection()
+    for item in payload.items:
+        item.target_queue = "alternate"
+    preview = await service.preview(payload)
+    assert preview["eligible"]
+    topology = upstream.federation.get_service_workflow_topology
+    topology.return_value = {"graph": {"stages": []}}
+    with pytest.raises(HTTPException, match="409"):
+        await service.create(
+            _CreateRequest(**payload.model_dump(), request_id=uuid4(), preview_digest=preview["preview_digest"]), None
+        )
+    assert topology.await_count == 2
+    assert not (await service.store.list("staging", 0))["items"]
 
 
 @real_database

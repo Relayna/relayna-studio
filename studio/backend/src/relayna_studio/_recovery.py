@@ -7,8 +7,9 @@ import copy
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from typing import Any, Literal
 from uuid import UUID
 
@@ -367,7 +368,18 @@ class _RecoveryService:
             raise HTTPException(409, "Service must advertise failed-task detail and retry support.")
         return service
 
-    async def _inspect(self, service: ServiceRecord, selection: _Selection) -> dict[str, Any]:
+    async def _workflow_queues(self, service: ServiceRecord) -> frozenset[str]:
+        topology = await self.federation.get_service_workflow_topology(service.service_id)
+        graph = topology.get("graph", topology)
+        return frozenset(stage.get("queue") for stage in graph.get("stages", []) if isinstance(stage, dict))
+
+    async def _inspect(
+        self,
+        service: ServiceRecord,
+        selection: _Selection,
+        *,
+        preview_queues: Callable[[], Awaitable[frozenset[str]]] | None = None,
+    ) -> dict[str, Any]:
         detail = await self.federation._fetch_failed_task_detail(service, selection.failure_id)
         aliases = (service.capabilities or {}).get("alias_config_summary", {}).get("payload_aliases", {})
         baseline = detail.get("latest_status") or {}
@@ -386,9 +398,7 @@ class _RecoveryService:
         if not target:
             errors.append("No target queue is available.")
         elif target != detail.get("source_queue_name"):
-            topology = await self.federation.get_service_workflow_topology(service.service_id)
-            graph = topology.get("graph", topology)
-            allowed = {stage.get("queue") for stage in graph.get("stages", []) if isinstance(stage, dict)}
+            allowed = await (preview_queues() if preview_queues is not None else self._workflow_queues(service))
             if target not in allowed:
                 errors.append("Target queue is not a current workflow stage queue of this service.")
         return {
@@ -408,10 +418,15 @@ class _RecoveryService:
         service = await self._service(payload.service_id, payload.environment)
         semaphore = asyncio.Semaphore(8)
 
+        # Share the in-flight read (including failures) only within this preview.
+        @cache
+        def preview_queues() -> asyncio.Task[frozenset[str]]:
+            return asyncio.create_task(self._workflow_queues(service))
+
         async def inspect(item: _Selection) -> dict[str, Any]:
             async with semaphore:
                 try:
-                    return await self._inspect(service, item)
+                    return await self._inspect(service, item, preview_queues=preview_queues)
                 except (StudioFederationError, HTTPException) as exc:
                     return {
                         "failure_id": item.failure_id,
