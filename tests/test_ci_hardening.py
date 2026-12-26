@@ -42,3 +42,13 @@ def test_ci_scans_studio_images_and_release_checks_precede_promotion() -> None:
     assert "imagetools create --prefer-index=false" in publish
     assert "id-token: write" in publish
     assert "attestations: write" in publish
+
+
+def test_ci_checks_prs_main_and_tags_and_only_supersedes_pr_revisions() -> None:
+    triggers = read_workflow("ci.yml").split("permissions:", 1)[0]
+
+    assert '  push:\n    branches: [main]\n    tags: ["**"]' in triggers
+    assert "  pull_request:\n" in triggers
+    assert "  workflow_dispatch:\n" in triggers
+    assert "group: ci-${{ github.event.pull_request.number || github.run_id }}" in triggers
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in triggers

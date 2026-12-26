@@ -24,3 +24,7 @@ For backend integration tests and `make -C studio/backend coverage`, configure
 disposable PostgreSQL 16 and Redis 7 using `RELAYNA_STUDIO_TEST_DATABASE_URL`
 and `RELAYNA_STUDIO_TEST_REDIS_URL`. See the
 [backend documentation](docs/studio-backend.md) for local setup.
+
+CI runs on pull requests, pushes to main, and tags. To check a branch before
+opening a PR, choose **Run workflow** on the CI workflow and select the branch.
+Pushing a new revision to an open PR cancels its superseded CI run.
