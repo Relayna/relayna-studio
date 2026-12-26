@@ -83,15 +83,24 @@ async function performRequest<T>(input: string, init?: RequestInit): Promise<T> 
   const timeout = window.setTimeout(() => controller.abort(new Error("Request timed out. Please retry.")), managedUpload ? 300_000 : 20_000);
   try {
     const response = await fetch(input, { ...resolvedInit, signal: controller.signal });
-    const payload = (await response.json().catch(() => null)) as { detail?: string; auth_mode?: string } | null;
     if (!response.ok) {
+      const payload = (await response.json().catch(() => null)) as { detail?: string; auth_mode?: string } | null;
       const message = payload?.detail || `Request failed with status ${response.status}.`;
       window.dispatchEvent(
         new CustomEvent("relayna:api-error", { detail: { status: response.status, input, message, authMode: payload?.auth_mode } }),
       );
       throw new StudioApiError(message, response.status, payload?.auth_mode);
     }
-    return payload as T;
+    if (response.status === 204 && (method === "DELETE" || (method === "POST" && input === "/studio/auth/logout"))) {
+      return null as T;
+    }
+    try {
+      return await response.json();
+    } catch (error) {
+      // Native syntax errors can include a fragment of the response body.
+      if (error instanceof SyntaxError) throw new Error("Studio returned invalid JSON.");
+      throw error;
+    }
   } finally {
     window.clearTimeout(timeout);
     init?.signal?.removeEventListener("abort", abort);
@@ -99,7 +108,7 @@ async function performRequest<T>(input: string, init?: RequestInit): Promise<T> 
 }
 
 export async function fetchStudioSession() {
-  return requestJson<StudioSession>("/studio/auth/session");
+  return requestJson<StudioSession>("/studio/auth/session", { cache: "no-store" });
 }
 
 export async function logoutStudio() {
@@ -208,7 +217,7 @@ export function serviceToDraft(service: ServiceRecord): ServiceDraft {
     metrics_pod_label: service.metrics_config?.pod_label || "pod",
     metrics_container_label: service.metrics_config?.container_label || "container",
     metrics_step_seconds: String(service.metrics_config?.step_seconds || 30),
-    metrics_task_window_padding_seconds: String(service.metrics_config?.task_window_padding_seconds || 120),
+    metrics_task_window_padding_seconds: String(service.metrics_config?.task_window_padding_seconds ?? 120),
     trace_profile_id: service.trace_config?.profile_id || "",
     trace_provider: service.trace_config?.provider || "",
     trace_base_url: service.trace_config?.base_url || "",
@@ -253,6 +262,7 @@ export function buildServicePayload(draft: ServiceDraft) {
       draft.metrics_service_selector_labels.trim() ||
       draft.metrics_runtime_service_label_value.trim(),
   );
+  const padding = Number(draft.metrics_task_window_padding_seconds.trim() || 120);
   const hasTraceConfig = Boolean(
     draft.trace_provider === "tempo" &&
       (draft.trace_base_url.trim() ||
@@ -301,7 +311,7 @@ export function buildServicePayload(draft: ServiceDraft) {
           pod_label: draft.metrics_pod_label.trim() || "pod",
           container_label: draft.metrics_container_label.trim() || "container",
           step_seconds: Number(draft.metrics_step_seconds) || 30,
-          task_window_padding_seconds: Number(draft.metrics_task_window_padding_seconds) || 120,
+          task_window_padding_seconds: Number.isFinite(padding) ? padding : 120,
         }
       : null,
     trace_config: hasTraceConfig
@@ -344,8 +354,9 @@ export async function updateService(serviceId: string, draft: ServiceDraft) {
       environment: payload.environment,
       tags: payload.tags,
       auth_mode: payload.auth_mode,
-      log_config: payload.log_config,
-      metrics_config: payload.metrics_config,
+      // Creation infers providers from form fields. On edit an empty selection means Disabled.
+      log_config: draft.log_provider ? payload.log_config : null,
+      metrics_config: draft.metrics_provider ? payload.metrics_config : null,
       trace_config: payload.trace_config,
     }),
   });

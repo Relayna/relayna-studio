@@ -130,6 +130,71 @@ describe("StudioAuthProvider", () => {
     expect(new Headers(logoutCall?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-1");
   });
 
+  it.each([200, 503])("ignores a late %i session refresh after successful logout", async (status) => {
+    vi.stubGlobal("fetch", fetchMock);
+    let finish!: (value: Response) => void;
+    fetchMock.mockResolvedValueOnce(response(session()))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+    const signOut = await screen.findByRole("button", { name: "Admin session" });
+    act(() => window.dispatchEvent(new CustomEvent("relayna:api-error", { detail: { status: 403 } })));
+    fireEvent.click(signOut);
+    await screen.findByRole("heading", { name: "Sign in to Studio" });
+
+    await act(async () => finish(response(session(), status)));
+    expect(screen.getByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
+    fetchMock.mockResolvedValueOnce(response({ detail: "Signed out" }, 401));
+    await act(async () => {
+      await expect(updateStudioUser("user-1", { role: "readonly" })).rejects.toThrow("Signed out");
+    });
+    expect(new Headers(fetchMock.mock.calls[3][1]?.headers).has("X-CSRF-Token")).toBe(false);
+  });
+
+  it("starts a fresh operator session while a previous permission refresh is still pending", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    let finish!: (value: Response) => void;
+    const operator = { ...session(), auth_mode: "operator" };
+    const next = { ...session("active", "readonly"), auth_mode: "operator", csrf_token: "csrf-2" };
+    fetchMock.mockResolvedValueOnce(response(operator))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(response(next))
+      .mockResolvedValueOnce(response(next))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+    const signOut = await screen.findByRole("button", { name: "Admin session" });
+    act(() => window.dispatchEvent(new CustomEvent("relayna:api-error", { detail: { status: 403 } })));
+    fireEvent.click(signOut);
+    fireEvent.change(await screen.findByLabelText("Operator token"), { target: { value: "new-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("button", { name: "Read-only session" });
+    await act(async () => finish(response({ detail: "Expired" }, 401)));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Read-only session" }));
+    await screen.findByLabelText("Operator token");
+    expect(new Headers(fetchMock.mock.calls[5][1]?.headers).get("X-CSRF-Token")).toBe("csrf-2");
+  });
+
+  it("keeps the session and CSRF token when logout fails", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce(response(session()))
+      .mockResolvedValueOnce(response({ detail: "Logout failed" }, 503))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    let signOut!: () => Promise<void>;
+    function Workspace() {
+      signOut = useStudioAuth().signOut;
+      return <p>Workspace</p>;
+    }
+    render(<StudioAuthProvider><Workspace /></StudioAuthProvider>);
+    await screen.findByText("Workspace");
+    await expect(signOut()).rejects.toThrow("Logout failed");
+    expect(screen.getByText("Workspace")).toBeInTheDocument();
+    await act(async () => signOut());
+    expect(new Headers(fetchMock.mock.calls[2][1]?.headers).get("X-CSRF-Token")).toBe("csrf-1");
+    expect(screen.getByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
+  });
+
   it("shows server permission feedback and refreshes the member state", async () => {
     vi.stubGlobal("fetch", fetchMock);
     fetchMock.mockResolvedValueOnce(response(session())).mockResolvedValueOnce(response(session()));
