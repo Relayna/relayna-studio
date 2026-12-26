@@ -1874,6 +1874,9 @@ class PostgresFailedTaskEmailSettingsStore:
             value = await session.scalar(
                 select(operator_settings.c.value).where(operator_settings.c.setting_key == self.KEY)
             )
+        return self._settings(value)
+
+    def _settings(self, value: Any) -> FailedTaskEmailRuntimeSettings:
         if not isinstance(value, dict):
             return FailedTaskEmailRuntimeSettings(
                 enabled=self.default_enabled, batch_wait_seconds=self.default_batch_wait_seconds
@@ -1888,27 +1891,25 @@ class PostgresFailedTaskEmailSettingsStore:
     async def update(
         self, *, enabled: bool | None = None, batch_wait_seconds: int | None = None
     ) -> FailedTaskEmailRuntimeSettings:
-        current = await self.get()
-        next_settings = FailedTaskEmailRuntimeSettings(
-            enabled=current.enabled if enabled is None else enabled,
-            batch_wait_seconds=current.batch_wait_seconds
-            if batch_wait_seconds is None
-            else _normalize_batch_wait_seconds(batch_wait_seconds),
-        )
-        value = {"enabled": next_settings.enabled, "batch_wait_seconds": next_settings.batch_wait_seconds}
         async with self.database.transaction() as session:
+            # Ensure even concurrent first writes have a row to lock before merging.
             await session.execute(
-                pg_insert(operator_settings)
-                .values(
-                    setting_key=self.KEY,
-                    value=value,
-                    updated_at=_utcnow(),
-                    updated_by=current_actor_user_id(),
-                )
-                .on_conflict_do_update(
-                    index_elements=[operator_settings.c.setting_key],
-                    set_={"value": value, "updated_at": _utcnow(), "updated_by": current_actor_user_id()},
-                )
+                pg_insert(operator_settings).values(setting_key=self.KEY, value={}).on_conflict_do_nothing()
+            )
+            key = operator_settings.c.setting_key == self.KEY
+            current = self._settings(
+                await session.scalar(select(operator_settings.c.value).where(key).with_for_update())
+            )
+            value = {
+                "enabled": current.enabled if enabled is None else enabled,
+                "batch_wait_seconds": current.batch_wait_seconds
+                if batch_wait_seconds is None
+                else _normalize_batch_wait_seconds(batch_wait_seconds),
+            }
+            await session.execute(
+                update(operator_settings)
+                .where(key)
+                .values(value=value, updated_at=_utcnow(), updated_by=current_actor_user_id())
             )
             await _append_audit(
                 session,
@@ -1917,7 +1918,7 @@ class PostgresFailedTaskEmailSettingsStore:
                 target_id=self.KEY,
                 details=value,
             )
-        return next_settings
+        return self._settings(value)
 
 
 class PostgresNotificationHistoryStore:

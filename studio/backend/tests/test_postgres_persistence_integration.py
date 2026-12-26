@@ -799,6 +799,33 @@ async def test_search_health_members_settings_notifications_and_coordination(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_concurrent_email_patches_preserve_omitted_fields(database, monkeypatch, existing):
+    from contextlib import asynccontextmanager
+
+    settings = PostgresFailedTaskEmailSettingsStore(database, default_enabled=True)
+    if existing:
+        await settings.update(enabled=True, batch_wait_seconds=5)
+    # Both callers must reach the write transaction before either can commit.
+    ready = asyncio.Barrier(2)
+    transaction = database.transaction
+
+    @asynccontextmanager
+    async def simultaneous_writes():
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        async with transaction() as session:
+            yield session
+
+    monkeypatch.setattr(database, "transaction", simultaneous_writes)
+    await asyncio.gather(settings.update(enabled=False), settings.update(batch_wait_seconds=30))
+    saved = await settings.get()
+    assert not saved.enabled and saved.batch_wait_seconds == 30
+    async with database.sessions() as session:
+        latest = await session.scalar(select(audit_log.c.details).order_by(audit_log.c.id.desc()).limit(1))
+    assert latest == {"enabled": False, "batch_wait_seconds": 30}
+
+
+@pytest.mark.asyncio
 async def test_outbox_failure_recovery_and_audit_immutability(database: StudioDatabase, redis: Redis) -> None:
     await PostgresServiceRegistryStore(database).create(service_record())
     store = PostgresStudioEventStore(database, redis)
