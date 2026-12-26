@@ -44,22 +44,23 @@ class _ProfileStore:
             )
             return list(rows.scalars())
 
-    async def save(self, service_id: str, environment: str, profile: dict[str, Any]) -> None:
+    async def save(self, service_id: str, environment: str, profile: dict[str, Any], *, expected_base_url: str) -> None:
         async with self.required().transaction() as session:
-            # Serialize with service deletion so an in-flight import cannot
-            # recreate profile rows after the soft-delete transaction clears them.
+            # A deletion or target change can commit while the schema is being resolved.
+            # Recheck the reviewed target under the same lock as registry writes.
             active = await session.scalar(
                 select(services.c.service_id)
                 .where(
                     services.c.service_id == service_id,
                     services.c.deleted_at.is_(None),
                     services.c.environment == environment,
+                    services.c.base_url == expected_base_url,
                     services.c.status != "disabled",
                 )
                 .with_for_update()
             )
             if active is None:
-                raise HTTPException(409, "The service was removed, disabled or changed environment. Preview again.")
+                raise HTTPException(409, "The service was removed, disabled or its target changed. Preview again.")
             await session.execute(
                 insert(_load_profiles)
                 .values(
@@ -116,6 +117,15 @@ def _admin(request: Request) -> None:
         raise HTTPException(403, "Studio administrator access is required.")
 
 
+def _service_relative_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and path.startswith("/")
+        and not path.startswith("//")
+        and not any(c in path for c in ("?", "#", "\\"))
+    )
+
+
 def _config(original: dict[str, Any], index: int) -> dict[str, Any]:
     """Copy supported execution fields; discard source inputs, credentials and faults."""
     runtime = original["runtime"]
@@ -137,20 +147,10 @@ def _config(original: dict[str, Any], index: int) -> dict[str, Any]:
     if journey.get("adapter") == "relayna":
         lifecycle = journey.get("relayna", {})
         events = lifecycle.get("eventsPath", "")
-        if (
-            not isinstance(events, str)
-            or not events.startswith("/")
-            or events.startswith("//")
-            or any(c in events for c in ("?", "#", "\\"))
-        ):
+        if not _service_relative_path(events):
             raise ValueError("Task events must use a service-relative path.")
     path = journey["path"]
-    if (
-        not isinstance(path, str)
-        or not path.startswith("/")
-        or path.startswith("//")
-        or any(c in path for c in ("?", "#", "\\"))
-    ):
+    if not _service_relative_path(path):
         raise ValueError("The operation must use a service-relative path without query or fragment.")
     from ._openapi import _is_sdk_operation
 
@@ -325,9 +325,7 @@ def _import_router(bridge: _Chamber) -> APIRouter:
             "workloads": [w["name"] for w in config["deployment"]["workloads"]],
             "files": bridge.files(journey),
             "input_schema": schema["input_schema"],
-            "max_vus": 4,
-            "max_iterations": 20,
-            "max_duration_seconds": 300,
+            **{key: profile[key] for key in ("max_vus", "max_iterations", "max_duration_seconds")},
         }
 
     @router.post("/preview")
@@ -358,7 +356,9 @@ def _import_router(bridge: _Chamber) -> APIRouter:
             raise HTTPException(409, "The request schema changed or is unavailable. Preview again.")
         if any(p["id"] == profile["id"] for p in bridge.profiles.get(service_id, {}).get("profiles", [])):
             raise HTTPException(409, "This ID is reserved by a deployment profile.")
-        await bridge.profile_store.save(service_id, service.environment, profile)
+        await bridge.profile_store.save(
+            service_id, snapshot["environment"], profile, expected_base_url=snapshot["base_url"]
+        )
         return {"id": profile["id"], "name": profile["name"]}
 
     @router.post("", status_code=201)

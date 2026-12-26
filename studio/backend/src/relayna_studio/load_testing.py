@@ -103,7 +103,9 @@ def _form_size(schema: dict[str, Any]) -> int:
     return 1
 
 
-def _check_schema(schema: dict[str, Any], depth: int = 0) -> None:
+def _check_schema(schema: dict[str, Any] | bool, depth: int = 0) -> None:
+    if isinstance(schema, bool):
+        raise ValueError("Each request field needs a concrete type")
     Draft202012Validator.check_schema(schema)
     if depth > 8 or set(schema) - _SCHEMA_KEYS:
         raise ValueError("Request schema uses unsupported form keywords")
@@ -230,10 +232,10 @@ class _Chamber:
         self.registry = registry
         self.redis = redis
         self.client = client
-        self.url = os.getenv("RELAYNA_STUDIO_CHAMBER_URL", "").rstrip("/")
-        self.token = os.getenv("RELAYNA_STUDIO_CHAMBER_TOKEN", "").strip()
-        if self.url:
-            parts = urlsplit(self.url)
+        url = os.getenv("RELAYNA_STUDIO_CHAMBER_URL", "").rstrip("/")
+        token = os.getenv("RELAYNA_STUDIO_CHAMBER_TOKEN", "").strip()
+        if url:
+            parts = urlsplit(url)
             if (
                 parts.scheme not in {"http", "https"}
                 or not parts.hostname
@@ -243,9 +245,9 @@ class _Chamber:
                 or parts.fragment
             ):
                 raise ValueError("Chamber URL must be an HTTP origin without credentials, query or fragment")
-            if not self.token:
+            if not token:
                 raise ValueError("RELAYNA_STUDIO_CHAMBER_TOKEN is required when Chamber is enabled")
-        self.connections = _ConnectionStore(database, self.url, self.token, self.url_policy)
+        self.connections = _ConnectionStore(database, url, token, self.url_policy)
         self.profiles = _load_profiles()
         from ._profile_import import _ProfileStore
 
@@ -270,8 +272,6 @@ class _Chamber:
         *,
         connection: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self.connections.deployment_url = self.url
-        self.connections.deployment_token = self.token
         current = connection if connection is not None else await self.connections.current()
         return await _chamber_json(self.client, self.connections, current, method, path, payload, key)
 
@@ -393,11 +393,7 @@ class _Chamber:
         service = await self.service(service_id)
         configured = await self.settings(service_id, service.environment)
         connection = await self.connections.current()
-        enabled = bool(
-            connection.get("url")
-            and configured.get("environment") == service.environment
-            and service.status != "disabled"
-        )
+        enabled = bool(connection.get("url") and service.status != "disabled")
         profiles = []
         resolved, errors = await self.resolved_profiles(service_id, service, configured) if enabled else ([], [])
         for profile in resolved:
@@ -438,7 +434,7 @@ class _Chamber:
         service = await self.service(service_id, mutate=True)
         settings = await self.settings(service_id, service.environment)
         connection = await self.connections.current()
-        if not connection.get("url") or settings.get("environment") != service.environment:
+        if not connection.get("url"):
             raise HTTPException(409, "Load testing is not configured for this environment.")
         profiles, errors = await self.resolved_profiles(service_id, service, settings)
         if not any(item["id"] == payload.profile_id for item in profiles):
@@ -650,15 +646,13 @@ class _Chamber:
                         )
                     }
                 )
-                record["task_count"] = (run.get("relayna") or {}).get(
-                    "total_task_count", len((run.get("relayna") or {}).get("tasks", []))
-                )
-                record["tasks_truncated"] = (
-                    bool((run.get("relayna") or {}).get("tasks_truncated")) or record["task_count"] > 200
-                )
+                relayna = run.get("relayna") or {}
+                tasks = relayna.get("tasks", [])
+                record["task_count"] = relayna.get("total_task_count", len(tasks))
+                record["tasks_truncated"] = bool(relayna.get("tasks_truncated")) or record["task_count"] > 200
                 record["tasks"] = [
                     {key: task.get(key) for key in ("task_id", "terminal_status", "success", "total_duration_ms")}
-                    for task in (run.get("relayna") or {}).get("tasks", [])[:200]
+                    for task in tasks[:200]
                 ]
                 record["evidence_error"] = ""
             except HTTPException:

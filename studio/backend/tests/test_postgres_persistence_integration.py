@@ -1549,20 +1549,42 @@ async def test_imported_profiles_are_durable_scoped_and_idempotent(database):
     from fastapi import HTTPException
     from relayna_studio._profile_import import _ProfileStore
 
-    await PostgresServiceRegistryStore(database).create(service_record())
+    service = service_record()
+    await PostgresServiceRegistryStore(database).create(service)
     store = _ProfileStore(database)
     profile = {"id": "chamber-test", "name": "Imported", "max_vus": 8}
-    await store.save("payments-api", "production", profile)
-    await store.save("payments-api", "production", profile)
+    await store.save("payments-api", "production", profile, expected_base_url=service.base_url)
+    await store.save("payments-api", "production", profile, expected_base_url=service.base_url)
     assert await _ProfileStore(database).get_profiles("payments-api", "production") == [profile]
     assert await store.get_profiles("payments-api", "staging") == []
     with pytest.raises(HTTPException) as error:
-        await store.save("payments-api", "production", {**profile, "max_vus": 9})
+        await store.save("payments-api", "production", {**profile, "max_vus": 9}, expected_base_url=service.base_url)
     assert error.value.status_code == 409
     await store.remove("payments-api", "staging", "chamber-test")
     assert await store.get_profiles("payments-api", "production") == [profile]
     await store.remove("payments-api", "production", "chamber-test")
     assert await store.get_profiles("payments-api", "production") == []
+
+
+@pytest.mark.asyncio
+async def test_profile_import_checks_preview_url_under_service_lock(database):
+    from fastapi import HTTPException
+    from relayna_studio._profile_import import _ProfileStore
+
+    registry = PostgresServiceRegistryStore(database)
+    reviewed = service_record()
+    await registry.create(reviewed)
+    replacement = service_record(base_url="https://replacement.example.test")
+    await registry.update(reviewed.service_id, replacement)
+
+    store = _ProfileStore(database)
+    profile = {"id": "chamber-test"}
+    with pytest.raises(HTTPException) as stale:
+        await store.save(reviewed.service_id, reviewed.environment, profile, expected_base_url=reviewed.base_url)
+    assert stale.value.status_code == 409
+    assert await store.get_profiles(reviewed.service_id, reviewed.environment) == []
+    await store.save(reviewed.service_id, reviewed.environment, profile, expected_base_url=replacement.base_url)
+    assert await store.get_profiles(reviewed.service_id, reviewed.environment) == [profile]
 
 
 @pytest.mark.asyncio
@@ -1612,18 +1634,18 @@ async def test_service_deletion_revokes_profiles_before_id_reuse(database):
     await registry.create(other)
     store = _ProfileStore(database)
     profile = {"id": "chamber-old-target", "name": "Old approved target"}
-    await store.save(original.service_id, original.environment, profile)
-    await store.save(other.service_id, other.environment, profile)
+    await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
+    await store.save(other.service_id, other.environment, profile, expected_base_url=other.base_url)
     await registry.delete(original.service_id)
     assert await store.get_profiles(original.service_id, original.environment) == []
     with pytest.raises(HTTPException) as stale:
-        await store.save(original.service_id, original.environment, profile)
+        await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
     assert stale.value.status_code == 409
     await registry.create(original)
     assert await store.get_profiles(original.service_id, original.environment) == []
     assert await store.get_profiles(other.service_id, other.environment) == [profile]
     # A new explicit import after registration is supported.
-    await store.save(original.service_id, original.environment, profile)
+    await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
     assert await store.get_profiles(original.service_id, original.environment) == [profile]
 
 

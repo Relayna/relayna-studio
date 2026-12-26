@@ -440,5 +440,7 @@ def test_nested_allof_references_are_flattened_without_closing_each_branch():
 
 
 def test_composition_work_is_bounded():
+    parts = [{"type": "object"} for _ in range(999)]
+    assert _request_schema(document({"allOf": parts}), JOURNEY)["type"] == "object"
     with pytest.raises(ValueError, match="1000 fields"):
-        _request_schema(document({"allOf": [{"type": "object"} for _ in range(1001)]}), JOURNEY)
+        _request_schema(document({"allOf": [*parts, {"type": "object"}]}), JOURNEY)

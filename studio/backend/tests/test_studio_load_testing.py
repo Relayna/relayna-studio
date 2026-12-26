@@ -122,6 +122,7 @@ def test_plan_start_retry_status_cancel_and_history(harness):
     assert len([request for request in calls if request.url.path == "/api/v1/runs"]) == 2
     status = client.get(f"{BASE}/{identity}").json()
     assert status["tasks"][0]["task_id"] == "task-1"
+    assert status["task_count"] == 1 and status["tasks_truncated"] is False
     assert len(status["output"]) == 65536
     assert "private" not in json.dumps(status) and "never-forward" not in json.dumps(status)
     assert status["result"]["readiness_score"] is None
@@ -199,6 +200,15 @@ def test_invalid_operator_profiles_fail_at_startup(configured, change):
     change(document["translation-staging"]["profiles"][0])
     path.write_text(json.dumps(document))
     with pytest.raises(ValueError):
+        _load_profiles()
+
+
+@pytest.mark.parametrize("child", [True, {"type": "array", "maxItems": 3, "items": False}])
+def test_boolean_subschemas_fail_at_startup_with_a_form_error(configured, child):
+    document, path = configured
+    document["translation-staging"]["profiles"][0]["input_schema"]["properties"]["text"] = child
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="concrete type"):
         _load_profiles()
 
 
