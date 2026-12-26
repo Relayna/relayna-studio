@@ -161,7 +161,6 @@ class _StudioLifespan:
         event_store_prefix: str,
         event_store_ttl_seconds: int | None,
         event_history_maxlen: int,
-        push_ingest_enabled: bool,
         pull_sync_interval_seconds: float | None,
         health_store_prefix: str,
         health_refresh_interval_seconds: float | None,
@@ -197,7 +196,6 @@ class _StudioLifespan:
         self._event_store_prefix = event_store_prefix
         self._event_store_ttl_seconds = event_store_ttl_seconds
         self._event_history_maxlen = event_history_maxlen
-        self._push_ingest_enabled = push_ingest_enabled
         self._pull_sync_interval_seconds = pull_sync_interval_seconds
         self._health_store_prefix = health_store_prefix
         self._health_refresh_interval_seconds = health_refresh_interval_seconds
@@ -218,10 +216,6 @@ class _StudioLifespan:
         self._failed_task_email_batch_wait_seconds = failed_task_email_batch_wait_seconds
         self._entra_config = entra_config
         self._runtime: StudioRuntime | None = None
-
-    @property
-    def app_state_key(self) -> str:
-        return self._app_state_key
 
     def ensure_runtime(self) -> StudioRuntime:
         if self._runtime is None:
@@ -439,7 +433,6 @@ class _StudioLifespan:
                 if database is not None
                 else None
             )
-            failed_task_email_configured = self._failed_task_email_configured()
             failed_task_email_worker = self._build_failed_task_email_worker(
                 redis=redis,
                 http_client=http_client,
@@ -481,7 +474,7 @@ class _StudioLifespan:
                 health_refresh_worker=health_refresh_worker,
                 retention_worker=retention_worker,
                 failed_task_email_settings_store=failed_task_email_settings_store,
-                failed_task_email_configured=failed_task_email_configured,
+                failed_task_email_configured=failed_task_email_worker is not None,
                 failed_task_email_receivers=self._failed_task_email_receivers,
                 failed_task_email_worker=failed_task_email_worker,
                 database=database,
@@ -703,7 +696,6 @@ def create_studio_app(
         event_store_prefix=event_store_prefix,
         event_store_ttl_seconds=event_store_ttl_seconds,
         event_history_maxlen=event_history_maxlen,
-        push_ingest_enabled=push_ingest_enabled,
         pull_sync_interval_seconds=pull_sync_interval_seconds,
         health_store_prefix=health_store_prefix,
         health_refresh_interval_seconds=health_refresh_interval_seconds,
@@ -762,9 +754,7 @@ def create_studio_app(
             runtime.registry_service,
             runtime.redis,
             runtime.http_client,
-            StudioOutboundUrlPolicy(
-                allowed_hosts=capability_refresh_allowed_hosts, allowed_networks=capability_refresh_allowed_networks
-            ),
+            runtime.outbound_policy,
             database=runtime.database,
         )
     )
