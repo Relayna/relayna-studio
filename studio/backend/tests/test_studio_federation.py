@@ -149,18 +149,17 @@ def make_capability_document(
 def make_record(
     *,
     service_id: str,
-    base_url: str,
+    base_url: str | None = None,
     status: ServiceStatus = ServiceStatus.HEALTHY,
     capabilities: dict[str, object] | None = None,
-    auth_mode: str = "internal_network",
 ) -> ServiceRecord:
     return ServiceRecord(
         service_id=service_id,
         name=service_id.replace("-", " ").title(),
-        base_url=base_url,
+        base_url=f"https://{service_id}.example.test" if base_url is None else base_url,
         environment="prod",
         tags=["core"],
-        auth_mode=auth_mode,
+        auth_mode="internal_network",
         status=status,
         capabilities=capabilities,
         last_seen_at=None,

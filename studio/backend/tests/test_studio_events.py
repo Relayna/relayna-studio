@@ -9,10 +9,10 @@ import redis_test_support
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
 from redis_transactions import FakeTransactions
-from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
+from relayna_studio import ServiceStatus, create_studio_app, get_studio_runtime
 from relayna_studio.events import RedisStudioEventStore, StudioEventEnvelope, StudioEventStream, StudioPullSyncWorker
+from test_studio_federation import install_service, make_capability_document, make_record
 
-from relayna.api import AliasConfigSummary, CapabilityDocument, CapabilityServiceMetadata
 from relayna.observability import RelaynaServiceEvent, ServiceEventSourceKind, StudioEventIngestMethod
 
 
@@ -41,15 +41,12 @@ class FakePubSub:
         await asyncio.sleep(0)
         return None
 
-    def listen(self) -> AsyncIterator[dict[str, object]]:
-        async def _iterator() -> AsyncIterator[dict[str, object]]:
-            while True:
-                message = await self.get_message()
-                if message is not None:
-                    yield message
-                await asyncio.sleep(0)
-
-        return _iterator()
+    async def listen(self) -> AsyncIterator[dict[str, object]]:
+        while True:
+            message = await self.get_message()
+            if message is not None:
+                yield message
+            await asyncio.sleep(0)
 
     def push(self, channel: str, payload: str) -> None:
         if channel in self._channels:
@@ -105,23 +102,18 @@ class FakePipeline:
 
 
 class FakeRedis(FakeTransactions):
-    instances: list[FakeRedis] = []
-
-    def __init__(self, url: str = "redis://test") -> None:
-        self.url = url
+    def __init__(self) -> None:
         self.values: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.sets: dict[str, set[str]] = {}
         self.expirations: dict[str, int] = {}
         self.pubsubs: list[FakePubSub] = []
-        self.close_calls = 0
         self.get_calls = 0
         self.mget_calls: list[list[str]] = []
-        FakeRedis.instances.append(self)
 
     @classmethod
     def from_url(cls, url: str) -> FakeRedis:
-        return cls(url)
+        return cls()
 
     async def get(self, key: str) -> str | None:
         self.get_calls += 1
@@ -155,48 +147,7 @@ class FakeRedis(FakeTransactions):
         return FakePubSub(self)
 
     async def aclose(self) -> None:
-        self.close_calls += 1
-
-
-def make_capability_document(*, supported_routes: list[str]) -> dict[str, object]:
-    return CapabilityDocument(
-        relayna_version="1.3.4",
-        topology_kind="shared_tasks_shared_status",
-        alias_config_summary=AliasConfigSummary(),
-        supported_routes=supported_routes,
-        feature_flags=[],
-        service_metadata=CapabilityServiceMetadata(
-            service_title="Payments API",
-            capability_path="/relayna/capabilities",
-            discovery_source="live",
-            compatibility="capabilities_v1",
-        ),
-    ).model_dump(mode="json")
-
-
-def make_record(
-    *,
-    service_id: str,
-    base_url: str | None = None,
-    status: ServiceStatus = ServiceStatus.HEALTHY,
-    capabilities=None,
-) -> ServiceRecord:
-    return ServiceRecord(
-        service_id=service_id,
-        name=service_id.replace("-", " ").title(),
-        base_url=base_url or f"https://{service_id}.example.test",
-        environment="prod",
-        tags=["core"],
-        auth_mode="internal_network",
-        status=status,
-        capabilities=capabilities,
-        last_seen_at=None,
-    )
-
-
-def install_service(app, record: ServiceRecord) -> None:
-    runtime = get_studio_runtime(app)
-    asyncio.run(runtime.registry_store.create(record))
+        pass
 
 
 def test_studio_ingest_route_dedupes_and_marks_out_of_order(monkeypatch) -> None:
@@ -210,54 +161,37 @@ def test_studio_ingest_route_dedupes_and_marks_out_of_order(monkeypatch) -> None
     with TestClient(app) as client:
         install_service(app, make_record(service_id="payments-api"))
 
+        completed = {
+            "service_id": "payments-api",
+            "ingest_method": "push",
+            "event": {
+                "cursor": "evt-2",
+                "task_id": "task-123",
+                "event_type": "status.completed",
+                "source_kind": "status",
+                "component": "status",
+                "timestamp": "2026-04-10T01:00:00Z",
+                "event_id": "evt-2",
+                "payload": {"status": "completed"},
+            },
+        }
+        received = {
+            "service_id": "payments-api",
+            "ingest_method": "push",
+            "event": {
+                "cursor": "obs-1",
+                "task_id": "task-123",
+                "event_type": "TaskMessageReceived",
+                "source_kind": "observation",
+                "component": "consumer",
+                "timestamp": "2026-04-10T00:30:00Z",
+                "event_id": "obs-1",
+                "payload": {"detail": "received"},
+            },
+        }
         response = client.post(
             "/studio/ingest/events",
-            json={
-                "events": [
-                    {
-                        "service_id": "payments-api",
-                        "ingest_method": "push",
-                        "event": {
-                            "cursor": "evt-2",
-                            "task_id": "task-123",
-                            "event_type": "status.completed",
-                            "source_kind": "status",
-                            "component": "status",
-                            "timestamp": "2026-04-10T01:00:00Z",
-                            "event_id": "evt-2",
-                            "payload": {"status": "completed"},
-                        },
-                    },
-                    {
-                        "service_id": "payments-api",
-                        "ingest_method": "push",
-                        "event": {
-                            "cursor": "obs-1",
-                            "task_id": "task-123",
-                            "event_type": "TaskMessageReceived",
-                            "source_kind": "observation",
-                            "component": "consumer",
-                            "timestamp": "2026-04-10T00:30:00Z",
-                            "event_id": "obs-1",
-                            "payload": {"detail": "received"},
-                        },
-                    },
-                    {
-                        "service_id": "payments-api",
-                        "ingest_method": "push",
-                        "event": {
-                            "cursor": "evt-2",
-                            "task_id": "task-123",
-                            "event_type": "status.completed",
-                            "source_kind": "status",
-                            "component": "status",
-                            "timestamp": "2026-04-10T01:00:00Z",
-                            "event_id": "evt-2",
-                            "payload": {"status": "completed"},
-                        },
-                    },
-                ]
-            },
+            json={"events": [completed, received, completed]},
         )
 
         assert response.status_code == 200
@@ -295,98 +229,93 @@ def test_studio_ingest_route_is_disabled_by_default(monkeypatch) -> None:
     assert response.json()["detail"] == "Push event ingest is disabled."
 
 
-def test_event_store_compares_mixed_offset_timestamps_chronologically() -> None:
-    async def scenario() -> None:
-        store = RedisStudioEventStore(FakeRedis(), prefix="studio-events", ttl_seconds=60, history_maxlen=10)
+@pytest.mark.parametrize(
+    ("first_timestamp", "expected_latest"),
+    [
+        pytest.param("2026-04-10T01:00:00+02:00", "2026-04-09T23:30:00Z", id="chronological"),
+        pytest.param("2026-04-10T01:30:00+02:00", "2026-04-10T01:30:00+02:00", id="equal-instants"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_event_store_compares_mixed_offsets(first_timestamp: str, expected_latest: str) -> None:
+    store = RedisStudioEventStore(FakeRedis(), prefix="studio-events", ttl_seconds=60, history_maxlen=10)
 
-        first = StudioEventEnvelope(
-            service_id="payments-api",
-            ingest_method=StudioEventIngestMethod.PUSH,
-            event=RelaynaServiceEvent(
-                cursor="evt-1",
-                task_id="task-123",
-                event_type="status.processing",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-10T01:00:00+02:00",
-                event_id="evt-1",
-                payload={"status": "processing"},
-            ),
-        )
-        second = StudioEventEnvelope(
-            service_id="payments-api",
-            ingest_method=StudioEventIngestMethod.PUSH,
-            event=RelaynaServiceEvent(
-                cursor="evt-2",
-                task_id="task-123",
-                event_type="status.completed",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-09T23:30:00Z",
-                event_id="evt-2",
-                payload={"status": "completed"},
-            ),
-        )
+    first = StudioEventEnvelope(
+        service_id="payments-api",
+        ingest_method=StudioEventIngestMethod.PUSH,
+        event=RelaynaServiceEvent(
+            cursor="evt-1",
+            task_id="task-123",
+            event_type="status.processing",
+            source_kind=ServiceEventSourceKind.STATUS,
+            component="status",
+            timestamp=first_timestamp,
+            event_id="evt-1",
+            payload={"status": "processing"},
+        ),
+    )
+    second = StudioEventEnvelope(
+        service_id="payments-api",
+        ingest_method=StudioEventIngestMethod.PUSH,
+        event=RelaynaServiceEvent(
+            cursor="evt-2",
+            task_id="task-123",
+            event_type="status.completed",
+            source_kind=ServiceEventSourceKind.STATUS,
+            component="status",
+            timestamp="2026-04-09T23:30:00Z",
+            event_id="evt-2",
+            payload={"status": "completed"},
+        ),
+    )
 
-        assert await store.insert_event(first) is True
-        assert await store.insert_event(second) is True
+    assert await store.insert_event(first) is True
+    assert await store.insert_event(second) is True
 
-        snapshot = await store.get_service_activity_snapshot("payments-api")
-        events = await store.list_task_events("payments-api", "task-123")
+    snapshot = await store.get_service_activity_snapshot("payments-api")
+    events = await store.list_task_events("payments-api", "task-123")
 
-        assert snapshot.latest_status_event_at == "2026-04-09T23:30:00Z"
-        assert events.items[0].event_id == "evt-2"
-        assert events.items[0].out_of_order is False
-        assert events.items[1].event_id == "evt-1"
-
-    asyncio.run(scenario())
+    assert snapshot.latest_status_event_at == expected_latest
+    assert events.items[0].event_id == "evt-2"
+    assert events.items[0].out_of_order is False
+    assert events.items[1].event_id == "evt-1"
 
 
-def test_event_store_treats_equal_instants_with_different_offsets_as_equal() -> None:
-    async def scenario() -> None:
-        store = RedisStudioEventStore(FakeRedis(), prefix="studio-events", ttl_seconds=60, history_maxlen=10)
+PROCESSING_EVENT = {
+    "cursor": "evt-1",
+    "task_id": "task-123",
+    "event_type": "status.processing",
+    "source_kind": "status",
+    "component": "status",
+    "timestamp": "2026-04-10T01:00:00Z",
+    "event_id": "evt-1",
+    "payload": {"status": "processing"},
+}
+COMPLETED_EVENT = {
+    "cursor": "evt-2",
+    "task_id": "task-123",
+    "event_type": "status.completed",
+    "source_kind": "status",
+    "component": "status",
+    "timestamp": "2026-04-10T02:00:00Z",
+    "event_id": "evt-2",
+    "payload": {"status": "completed"},
+}
 
-        first = StudioEventEnvelope(
-            service_id="payments-api",
-            ingest_method=StudioEventIngestMethod.PUSH,
-            event=RelaynaServiceEvent(
-                cursor="evt-1",
-                task_id="task-123",
-                event_type="status.processing",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-10T01:30:00+02:00",
-                event_id="evt-1",
-                payload={"status": "processing"},
-            ),
-        )
-        second = StudioEventEnvelope(
-            service_id="payments-api",
-            ingest_method=StudioEventIngestMethod.PUSH,
-            event=RelaynaServiceEvent(
-                cursor="evt-2",
-                task_id="task-123",
-                event_type="status.completed",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-09T23:30:00Z",
-                event_id="evt-2",
-                payload={"status": "completed"},
-            ),
-        )
 
-        assert await store.insert_event(first) is True
-        assert await store.insert_event(second) is True
+def feed_page(*items: dict, next_cursor: str | None = None) -> httpx.Response:
+    return httpx.Response(200, json={"count": len(items), "items": items, "next_cursor": next_cursor})
 
-        snapshot = await store.get_service_activity_snapshot("payments-api")
-        events = await store.list_task_events("payments-api", "task-123")
 
-        assert snapshot.latest_status_event_at == "2026-04-10T01:30:00+02:00"
-        assert events.items[0].event_id == "evt-2"
-        assert events.items[0].out_of_order is False
-        assert events.items[1].event_id == "evt-1"
-
-    asyncio.run(scenario())
+def make_pull_app(handler):
+    return create_studio_app(
+        redis_url="redis://studio-test/0",
+        pull_sync_interval_seconds=None,
+        federation_client_factory=lambda timeout: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=timeout,
+        ),
+    )
 
 
 def test_studio_pull_sync_ingests_service_feed(monkeypatch) -> None:
@@ -395,34 +324,9 @@ def test_studio_pull_sync_ingests_service_feed(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/events/feed"
         assert request.url.params["limit"] == "200"
-        return httpx.Response(
-            200,
-            json={
-                "count": 1,
-                "items": [
-                    {
-                        "cursor": "evt-1",
-                        "task_id": "task-123",
-                        "event_type": "status.processing",
-                        "source_kind": "status",
-                        "component": "status",
-                        "timestamp": "2026-04-10T01:00:00Z",
-                        "event_id": "evt-1",
-                        "payload": {"status": "processing"},
-                    }
-                ],
-                "next_cursor": None,
-            },
-        )
+        return feed_page(PROCESSING_EVENT)
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        federation_client_factory=lambda timeout: httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_pull_app(handler)
 
     with TestClient(app) as client:
         install_service(
@@ -451,14 +355,7 @@ def test_studio_pull_sync_refuses_stored_disallowed_base_url_before_request(monk
         requests.append(str(request.url))
         return httpx.Response(200, json={"items": [], "next_cursor": None})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        federation_client_factory=lambda timeout: httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_pull_app(handler)
 
     with TestClient(app):
         runtime = get_studio_runtime(app)
@@ -468,104 +365,26 @@ def test_studio_pull_sync_refuses_stored_disallowed_base_url_before_request(monk
             status=ServiceStatus.HEALTHY,
             capabilities=make_capability_document(supported_routes=["events.feed"]),
         )
-        try:
+        with pytest.raises(RuntimeError, match="allowlist"):
             asyncio.run(runtime.event_ingest_service.sync_service(service))
-        except RuntimeError as exc:
-            assert "allowlist" in str(exc)
-        else:
-            raise AssertionError("Expected outbound policy failure")
 
     assert requests == []
 
 
 def test_studio_pull_sync_advances_existing_cursor(monkeypatch) -> None:
     monkeypatch.setattr(studio_app, "Redis", FakeRedis)
-    request_count = 0
     request_limits: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal request_count
-        request_count += 1
         assert request.url.path == "/events/feed"
         request_limits.append(request.url.params["limit"])
-        if request_count == 1:
-            return httpx.Response(
-                200,
-                json={
-                    "count": 1,
-                    "items": [
-                        {
-                            "cursor": "evt-1",
-                            "task_id": "task-123",
-                            "event_type": "status.processing",
-                            "source_kind": "status",
-                            "component": "status",
-                            "timestamp": "2026-04-10T01:00:00Z",
-                            "event_id": "evt-1",
-                            "payload": {"status": "processing"},
-                        }
-                    ],
-                    "next_cursor": None,
-                },
-            )
-        if request_count in {2, 4}:
-            return httpx.Response(
-                200,
-                json={
-                    "count": 1,
-                    "items": [
-                        {
-                            "cursor": "evt-2",
-                            "task_id": "task-123",
-                            "event_type": "status.completed",
-                            "source_kind": "status",
-                            "component": "status",
-                            "timestamp": "2026-04-10T02:00:00Z",
-                            "event_id": "evt-2",
-                            "payload": {"status": "completed"},
-                        }
-                    ],
-                    "next_cursor": "evt-2",
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "count": 2,
-                "items": [
-                    {
-                        "cursor": "evt-2",
-                        "task_id": "task-123",
-                        "event_type": "status.completed",
-                        "source_kind": "status",
-                        "component": "status",
-                        "timestamp": "2026-04-10T02:00:00Z",
-                        "event_id": "evt-2",
-                        "payload": {"status": "completed"},
-                    },
-                    {
-                        "cursor": "evt-1",
-                        "task_id": "task-123",
-                        "event_type": "status.processing",
-                        "source_kind": "status",
-                        "component": "status",
-                        "timestamp": "2026-04-10T01:00:00Z",
-                        "event_id": "evt-1",
-                        "payload": {"status": "processing"},
-                    },
-                ],
-                "next_cursor": None,
-            },
-        )
+        if len(request_limits) == 1:
+            return feed_page(PROCESSING_EVENT)
+        if len(request_limits) in {2, 4}:
+            return feed_page(COMPLETED_EVENT, next_cursor="evt-2")
+        return feed_page(COMPLETED_EVENT, PROCESSING_EVENT)
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        federation_client_factory=lambda timeout: httpx.AsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_pull_app(handler)
 
     with TestClient(app) as client:
         install_service(
