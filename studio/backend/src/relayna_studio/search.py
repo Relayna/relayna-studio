@@ -9,6 +9,7 @@ import re
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from fastapi import APIRouter, HTTPException, Query
@@ -26,6 +27,7 @@ from .registry import ServiceNotFoundError, ServiceRecord, ServiceRegistryServic
 if TYPE_CHECKING:
     from .events import StudioControlPlaneEvent, StudioEventStore
 
+_TASK_METADATA_BATCH_SIZE = 500
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -280,6 +282,24 @@ class RedisStudioSearchStore:
         if document.stage:
             await self._redis.sadd(self._task_filter_key("stage", document.stage), document_id)
         await self._redis.sadd(self._task_filter_key("task_id", document.task_id), document_id)
+
+    async def _update_task_service_metadata(self, document: StudioTaskSearchDocument, changes: dict[str, str]) -> None:
+        # None of these fields participate in task indexes. Watch the document so a
+        # concurrent event or retention pass cannot be undone by the batch snapshot.
+        key = self._task_doc_key(document.document_id)
+
+        async def update_metadata(pipe: Any) -> None:
+            payload = await pipe.get(key)
+            if payload is None:
+                return
+            current = StudioTaskSearchDocument.model_validate_json(payload)
+            if current.document_id != document.document_id:
+                return
+            updated = current.model_copy(update=changes)
+            pipe.multi()
+            pipe.set(key, updated.model_dump_json(), keepttl=True)
+
+        await self._redis.transaction(update_metadata, key)
 
     async def delete_task_document(self, document_id: str) -> None:
         existing = await self.get_task_document(document_id)
@@ -744,19 +764,27 @@ class StudioSearchService(StudioSearchIndexer):
             return None
 
     async def _refresh_task_service_metadata(self, service: ServiceRecord) -> None:
-        for document_id in await self.store.list_task_document_ids_for_service(service.service_id):
-            existing = await self.store.get_task_document(document_id)
-            if existing is None:
-                continue
-            await self.store.set_task_document(
-                existing.model_copy(
-                    update={
-                        "service_name": service.name,
-                        "environment": service.environment,
-                        "detail_path": f"/studio/tasks/{service.service_id}/{existing.task_id}",
-                    }
-                )
-            )
+        document_ids = await self.store.list_task_document_ids_for_service(service.service_id)
+        update_metadata = getattr(self.store, "_update_task_service_metadata", None)
+        for batch in batched(document_ids, _TASK_METADATA_BATCH_SIZE):
+            documents = await self.store.get_task_documents(list(batch))
+            for document_id, existing in documents.items():
+                if existing.service_id != service.service_id or existing.document_id != document_id:
+                    continue
+                detail_path = f"/studio/tasks/{service.service_id}/{existing.task_id}"
+                if (
+                    existing.service_name == service.name
+                    and existing.environment == service.environment
+                    and existing.detail_path == detail_path
+                ):
+                    continue
+                changes = {"service_name": service.name, "environment": service.environment, "detail_path": detail_path}
+                if callable(update_metadata):
+                    await update_metadata(existing, changes)
+                else:
+                    current = await self.store.get_task_document(document_id)
+                    if current is not None:
+                        await self.store.set_task_document(current.model_copy(update=changes))
 
 
 @dataclass(slots=True)

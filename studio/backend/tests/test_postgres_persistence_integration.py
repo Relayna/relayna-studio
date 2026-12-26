@@ -87,6 +87,7 @@ from relayna_studio.registry import (
     create_service_registry_router,
 )
 from relayna_studio.search import (
+    RedisStudioSearchStore,
     StudioRetentionWorker,
     StudioSearchService,
     StudioServiceSearchDocument,
@@ -1659,6 +1660,50 @@ async def _contention_versions(database: StudioDatabase) -> dict[str, str]:
     async with database.sessions() as session:
         rows = (await session.execute(text("SELECT task_id, xmin::text FROM studio_task_search_projections"))).all()
     return dict(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["postgres", "redis"])
+async def test_task_metadata_refresh_retries_without_overwriting_events_or_reviving_tasks(
+    database: StudioDatabase, redis: Redis, backend: str
+) -> None:
+    _, postgres, search = await _contention_search(database, redis)
+    store = RedisStudioSearchStore(redis) if backend == "redis" else postgres
+    search.store = store
+    record = service_record()
+    task = _contention_task("live").model_copy(update={"expires_at": "2099-01-01T00:00:00Z"})
+    deleted = _contention_task("deleted")
+    await store.set_task_document(task)
+    await store.set_task_document(deleted)
+    renamed = record.model_copy(update={"name": "Cards", "environment": "staging"})
+    with patch.object(store, "get_task_documents", side_effect=ConnectionError), pytest.raises(ConnectionError):
+        await search.upsert_service_document(renamed)
+    saved = await store.get_service_document(record.service_id)
+    assert saved is not None and saved.name == renamed.name
+
+    load = store.get_task_documents
+    newer = task.model_copy(update={"status": "completed", "stage": "sent", "correlation_id": "c1"})
+
+    async def load_then_ingest(ids: list[str]) -> dict[str, StudioTaskSearchDocument]:
+        snapshot = await load(ids)
+        await store.set_task_document(newer)
+        await store.delete_task_document(deleted.document_id)
+        return snapshot
+
+    with patch.object(store, "get_task_documents", side_effect=load_then_ingest):
+        await search.upsert_service_document(renamed)
+    assert await store.list_task_document_ids_for_service(record.service_id) == {task.document_id}
+    assert await store.get_task_document(deleted.document_id) is None
+    assert await store.list_task_document_ids_for_filter("status", "completed") == {task.document_id}
+    updated = await store.get_task_document(task.document_id)
+    assert updated is not None
+    assert updated == newer.model_copy(update={"service_name": renamed.name, "environment": renamed.environment})
+
+    stale = updated.model_copy(update={"detail_path": "/old", "expires_at": "2020-01-01T00:00:00Z"})
+    await store.set_task_document(stale)
+    await search.upsert_service_document(renamed)
+    assert await store.get_task_document(task.document_id) == stale.model_copy(update={"detail_path": task.detail_path})
+    assert await search.prune_expired_task_documents() == 1
 
 
 @pytest.mark.asyncio

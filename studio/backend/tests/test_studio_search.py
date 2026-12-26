@@ -4,6 +4,7 @@ import asyncio
 import os
 import time
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -29,7 +30,9 @@ from relayna_studio.events import StudioControlPlaneEvent, StudioEventEnvelope, 
 from relayna_studio.search import (
     RedisStudioSearchStore,
     StudioSearchService,
+    StudioSearchStore,
     StudioServiceSearchQuery,
+    StudioTaskSearchDocument,
     StudioTaskSearchQuery,
     _later_iso,
     create_studio_search_router,
@@ -377,6 +380,59 @@ def test_search_service_indexes_events_and_filters_tasks() -> None:
         await ingest_service.http_client.aclose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_service_refresh_batches_task_reads_and_skips_current_or_missing_tasks() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    await _create_service(registry, "payments-api")
+    record = await registry.get_service("payments-api")
+    store = RedisStudioSearchStore(redis)
+    search = StudioSearchService(registry, cast(Any, None), store)
+    for index in range(1000):
+        await store.set_task_document(
+            StudioTaskSearchDocument(
+                service_id=record.service_id,
+                task_id=str(index),
+                service_name=record.name,
+                environment=record.environment,
+                detail_path=f"/studio/tasks/payments-api/{index}",
+            )
+        )
+    await redis.sadd(store._task_service_members_key(record.service_id), "missing")
+    redis.get_calls = 0
+    redis.mget_calls.clear()
+    await search.upsert_service_document(record, health_status="healthy")
+
+    assert redis.get_calls == 2  # Only the service document
+    assert sorted(map(len, redis.mget_calls)) == [1, 500, 500]
+    assert store._task_doc_key("missing") not in redis.values
+
+
+@pytest.mark.asyncio
+async def test_refresh_only_repairs_stale_tasks_owned_by_the_service_with_a_basic_store() -> None:
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(FakeRedis()))
+    await _create_service(registry, "payments-api")
+    record = await registry.get_service("payments-api")
+    task = StudioTaskSearchDocument(
+        service_id=record.service_id,
+        service_name=record.name,
+        environment="previous",
+        task_id="task",
+        detail_path="/studio/tasks/payments-api/task",
+    )
+    other = task.model_copy(update={"service_id": "another-service"})
+    store = AsyncMock(spec=StudioSearchStore)
+    store.list_task_document_ids_for_service.return_value = {task.document_id, other.document_id}
+    store.get_task_documents.return_value = {task.document_id: task, other.document_id: other}
+    latest = task.model_copy(update={"status": "completed"})
+    store.get_task_document.return_value = latest
+
+    await StudioSearchService(registry, cast(Any, None), store)._refresh_task_service_metadata(record)
+
+    store.get_task_document.assert_awaited_once_with(task.document_id)
+    store.set_task_document.assert_awaited_once_with(latest.model_copy(update={"environment": record.environment}))
 
 
 def test_search_service_prunes_expired_tasks_and_cascades_service_delete() -> None:
