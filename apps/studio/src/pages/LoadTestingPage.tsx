@@ -28,7 +28,16 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
   const { isAdmin } = useStudioAuth();
   const { servicesById, loading, error: servicesError } = useStudioServices();
   const service = servicesById.get(serviceId);
-  const [params, setParams] = useSearchParams();
+  const [params, setSearchParams] = useSearchParams();
+  function setParams(update: (old: URLSearchParams) => URLSearchParams) {
+    setSearchParams((old) => {
+      const next = update(old);
+      if (next.get("run") !== params.get("run") || next.get("chamber_run") !== params.get("chamber_run")) {
+        next.delete("finding");
+      }
+      return next;
+    });
+  }
   const selected = params.get("run") || "";
   const tab = ["configure", "monitor", "results", "profiles", "connection"].includes(params.get("tab") || "") ? params.get("tab")! : "configure";
   const [builder, setBuilder] = useState(false);
