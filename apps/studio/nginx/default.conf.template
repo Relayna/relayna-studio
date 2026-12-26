@@ -34,6 +34,13 @@ server {
     }
 
     location / {
+        # Keep compression local to public files, away from proxied session data.
+        gzip on;
+        gzip_vary on;
+        gzip_min_length 1024;
+        gzip_comp_level 4;
+        gzip_types application/javascript text/css image/svg+xml;
+
         try_files $uri $uri/ /index.html;
     }
 }
