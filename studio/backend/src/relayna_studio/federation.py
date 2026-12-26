@@ -74,6 +74,7 @@ SERVICE_DLQ_MESSAGES_PATH = "/dlq/messages"
 SERVICE_FAILED_TASKS_PATH = "/failed-tasks"
 _FAILED_TASK_PAGE_SIZE = 50
 _FAILED_TASK_PAGE_MAX_AGE_SECONDS = 10
+_FAILED_TASK_READ_TIMEOUT_SECONDS = 10
 SERVICE_FAILED_TASK_PATH = "/failed-tasks/{failure_id}"
 SERVICE_FAILED_TASK_INVESTIGATE_PATH = "/failed-tasks/{failure_id}/mark-investigated"
 SERVICE_FAILED_TASK_UNINVESTIGATE_PATH = "/failed-tasks/{failure_id}/mark-uninvestigated"
@@ -208,6 +209,18 @@ class _FailedTaskPage:
     items: list[dict[str, Any]]
     next_cursor: str | None
     expires_at: float
+    reused: bool = False
+
+
+class _ReusedFailure(dict[str, Any]):
+    """Keep the source of a reused candidate out of its payload and delivery history."""
+
+    __slots__ = ("cursor", "service")
+
+    def __init__(self, item: dict[str, Any], source: _FailedTaskPage):
+        super().__init__(item)
+        self.service = source.service
+        self.cursor = source.cursor
 
 
 def _failed_task_scan(federation: StudioFederationService) -> Callable[..., Awaitable[dict[str, Any]]]:
@@ -387,6 +400,7 @@ class StudioFederationService:
                     and saved.service == service
                     and monotonic() < saved.expires_at
                 ):
+                    saved.reused = True
                     rows, next_cursor = saved.items, saved.next_cursor
                 else:
                     # Snapshot the revision and mutable capabilities before awaiting the upstream read.
@@ -431,7 +445,7 @@ class StudioFederationService:
                 return
             async with semaphore:
                 try:
-                    async with asyncio.timeout(10):
+                    async with asyncio.timeout(_FAILED_TASK_READ_TIMEOUT_SECONDS):
                         await read_until_item(service, position)
                 except (StudioFederationError, TimeoutError) as exc:
                     error = (
@@ -468,7 +482,8 @@ class StudioFederationService:
             if legacy_offset:
                 legacy_offset -= 1
             else:
-                page.append(item)
+                source = scan_pages.get(sid) if scan_pages else None
+                page.append(_ReusedFailure(item, source) if source and source.reused else item)
             if not pages[sid]:
                 if scan_pages is not None:
                     scan_pages.pop(sid, None)
