@@ -57,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from ._coerce_text import _normalize_string as _optional_text
 from .audit_context import current_actor_user_id
 from .auth import (
     StudioEntraConfig,
@@ -2156,13 +2157,6 @@ def create_studio_probe_router(database: StudioDatabase | None, redis: Redis) ->
         return {"status": "ready"}
 
     return router
-
-
-def _optional_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
 
 
 __all__ = [

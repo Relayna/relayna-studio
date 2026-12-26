@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from ._coerce_text import _normalize_string
 from .events import _parse_timestamp
 from .identity import _task_detail_path
 from .logs import (
@@ -946,10 +947,7 @@ def _task_document_id(service_id: str, task_id: str) -> str:
 
 
 def _normalize_optional_string(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
+    return _normalize_string(value)
 
 
 def _project_task_field(current: str | None, incoming: str | None, is_latest: bool) -> str | None:

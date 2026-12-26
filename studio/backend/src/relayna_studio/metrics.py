@@ -14,6 +14,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from ._coerce_text import _normalize_string as _normalize_optional_string
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
 from ._provider_http import _provider_errors, _query_validation_error
 from .federation import StudioFederationError, StudioFederationService, StudioTaskDetailResponse
@@ -73,13 +74,6 @@ _POD_CGROUP = (
 _PROMETHEUS_DIAGNOSTIC_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 _PROMETHEUS_DIAGNOSTIC_LIMIT = 1_000
 LOGGER = logging.getLogger(__name__)
-
-
-def _normalize_optional_string(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
 
 
 def _parse_iso_timestamp(value: str) -> datetime:

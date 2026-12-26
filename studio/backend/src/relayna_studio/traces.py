@@ -11,6 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ._coerce_text import _normalize_string as _string
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
 from .events import StudioEventIngestService, _parse_timestamp
 from .federation import _TASK_HISTORY_FEATURES, StudioFederationError, StudioFederationService
@@ -1136,13 +1137,6 @@ def _float_or_none(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
-
-
-def _string(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
 
 
 def _first_string(*values: Any) -> str | None:

@@ -26,6 +26,7 @@ from relayna.observability import (
     StudioEventIngestMethod,
 )
 
+from ._coerce_text import _normalize_string as _normalize_string
 from ._diagnostic_observations import _record
 from .registry import OutboundUrlPolicyError as OutboundUrlPolicyError
 from .registry import (
@@ -46,13 +47,6 @@ _REPLAY_BATCH_SIZE = 128
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def _normalize_string(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
 
 
 def _parse_timestamp(value: str | None) -> datetime | None:
