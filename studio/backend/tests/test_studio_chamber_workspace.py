@@ -406,6 +406,27 @@ def test_mutations_are_admin_only(workspace, method, path, payload):
     assert client.get(API + "/connection").status_code == 403
 
 
+def test_rerun_checks_service_and_reference_before_creating_upstream_plan(workspace):
+    client, _, _, _, calls, _, config, service = workspace
+    reference = client.post(API + "/plans", json={"config": config}).json()["id"]
+    client.post(BASE + f"/{reference}/start", json={"confirmed_target": True})
+    run = API + "/runs/execution-1"
+    bound = f"{run}/rerun?reference={reference}"
+    service.status = "disabled"
+    calls.clear()
+    assert client.post(run + "/rerun", json={}).status_code == 409
+    assert client.post(bound, json={}).status_code == 409
+    assert not calls
+
+    service.status = "healthy"
+    service.environment = "production"
+    assert client.post(bound, json={}).status_code == 409
+    assert not calls
+    assert client.get(f"{run}?reference={reference}").status_code == 200
+    service.environment = "staging"
+    assert client.post(bound, json={}).status_code == 200
+
+
 def test_upload_download_recovery_and_rerun_are_native_and_bounded(workspace):
     client, _, _, _, calls, state, *_ = workspace
     upload = client.post(

@@ -130,9 +130,7 @@ async def _advanced_plan(
     )
     if not isinstance(reply.get("run_id"), str) or not reply["run_id"]:
         raise HTTPException(502, "Chamber did not return a plan identity.")
-    journeys = config["traffic"].get("journeys", [])
-    first = journeys[0] if journeys else {}
-    load = config["traffic"].get("load", {})
+    first = journeys[0]
     requires_faults = bool(
         runtime.get("faults") or config.get("experiment", {}).get("family") not in {None, "queue_drain"}
     )
@@ -182,13 +180,13 @@ async def _advanced_plan(
 def _workspace_router(bridge: Any) -> APIRouter:
     router = APIRouter(prefix="/chamber", dependencies=[Depends(_reader)])
 
-    async def connection_for(service_id: str, reference: str = "", run_id: str = ""):
-        await bridge.service(service_id)
+    async def connection_for(service_id: str, reference: str = "", run_id: str = "", *, mutate: bool = False):
         if reference:
-            record = await bridge.bound(service_id, reference)
+            record = await bridge.bound(service_id, reference, mutate=mutate)
             if run_id and run_id not in {record.get("run_id"), record.get("chamber_plan_id")}:
                 raise HTTPException(404, "This Chamber run does not belong to the selected Studio reference.")
             return record.get("connection") or await bridge.connections.current()
+        await bridge.service(service_id, mutate=mutate)
         return await bridge.connections.current()
 
     async def call(service_id: str, method: str, path: str, payload: Any = None, reference: str = "", run_id: str = ""):
@@ -426,7 +424,7 @@ def _workspace_router(bridge: Any) -> APIRouter:
         reference: str = "",
     ) -> dict[str, Any]:
         if operation == "rerun":
-            connection = await connection_for(service_id, reference, run_id)
+            connection = await connection_for(service_id, reference, run_id, mutate=True)
             reply = await bridge.call("POST", f"runs/{_identity(run_id)}/rerun", payload, connection=connection)
             planned = await bridge.call("GET", f"runs/{_identity(reply['run_id'])}", connection=connection)
             config = planned.get("config", {})
