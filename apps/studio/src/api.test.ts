@@ -45,14 +45,10 @@ import {
   updateService,
   updateServiceStatus,
 } from "./api";
+import { jsonResponse } from "./test/json-response";
 import type { ServiceDraft, ServiceRecord } from "./types";
 
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
+afterEach(() => vi.unstubAllGlobals());
 
 function emptyDraft(): ServiceDraft {
   return {
@@ -99,10 +95,6 @@ function emptyDraft(): ServiceDraft {
 }
 
 describe("Studio API helpers", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   it("requests summaries only for recovery lists and keeps the environment and offset", async () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ items: [], count: 0 }));
     vi.stubGlobal("fetch", fetcher);
@@ -283,7 +275,7 @@ describe("Studio API helpers", () => {
 
     const selectorWithoutPreferredKey = serviceToDraft({
       ...minimalService,
-      log_config: { ...configuredDraftToLogConfig(configuredDraft), service_selector_labels: { app: "payments" } },
+      log_config: { provider: "loki", base_url: configuredDraft.log_base_url, service_selector_labels: { app: "payments" } },
     });
     expect(selectorWithoutPreferredKey.log_service_label_key).toBe("app");
   });
@@ -551,24 +543,6 @@ describe("Studio API helpers", () => {
   });
 });
 
-function configuredDraftToLogConfig(draft: ServiceDraft) {
-  return {
-    provider: "loki" as const,
-    base_url: draft.log_base_url,
-    tenant_id: draft.log_tenant_id,
-    service_selector_labels: { service: draft.log_service_label_value },
-    source_label: draft.log_source_label,
-    pod_label: draft.log_pod_label,
-    pod_match_mode: draft.log_pod_match_mode,
-    pod_value_template: draft.log_pod_value_template,
-    task_id_label: draft.log_task_id_label,
-    correlation_id_label: draft.log_correlation_id_label,
-    level_label: draft.log_level_label,
-    task_match_mode: draft.log_task_match_mode,
-    task_match_template: draft.log_task_match_template,
-  };
-}
-
 it("sends pinned recovery requests with CSRF and a version, and preserves ambiguous transport errors", async () => {
   const recovery = await import("./api");
   recovery.setStudioCsrfToken("recovery-csrf");
@@ -623,7 +597,6 @@ it("scopes reliability reads and encodes goal mutations through the shared reque
 });
 
 describe("Integration Doctor API contracts", () => {
-  afterEach(() => vi.unstubAllGlobals());
   it("encodes scope, bounds audit reads and uses existing CSRF for live checks", async () => {
     const api = await import("./api");
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ checks: [], items: [] }));
