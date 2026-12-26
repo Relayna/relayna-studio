@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from heapq import nsmallest
 from typing import Any, cast
 
 from fastapi import APIRouter, Query, Request, Response
@@ -30,6 +31,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    and_,
     any_,
     delete,
     func,
@@ -1396,20 +1398,73 @@ class PostgresStudioSearchStore:
     async def list_service_document_ids(self) -> set[str]:
         return await self._service_ids()
 
-    async def list_service_document_ids_for_filter(self, field: str, value: str) -> set[str]:
+    @staticmethod
+    def _service_filter(field: str, value: str) -> Any:
+        if field == "tag":
+            return service_projections.c.tags.op("@>")(sql_cast([value], JSONB))
         allowed = {
             "environment": service_projections.c.environment,
             "status": service_projections.c.status,
             "health": service_projections.c.health_status,
         }
-        if field == "tag":
-            predicate = service_projections.c.tags.op("@>")(sql_cast([value], JSONB))
-        else:
-            column = allowed.get(field)
-            if column is None:
-                return set()
-            predicate = column == value
+        return allowed[field] == value
+
+    async def list_service_document_ids_for_filter(self, field: str, value: str) -> set[str]:
+        try:
+            predicate = self._service_filter(field, value)
+        except KeyError:
+            return set()
         return await self._service_ids(predicate)
+
+    async def _search_service_page(
+        self, filters: dict[str, str], *, limit: int, cursor: str | None
+    ) -> tuple[list[StudioServiceSearchDocument], str | None]:
+        from .search import _decode_cursor, _encode_cursor
+
+        limit = max(1, limit)
+        decoded = _decode_cursor(cursor) if cursor else {}
+        table = service_projections.c
+        keys = select(table.name, table.service_id).where(
+            *(self._service_filter(field, value) for field, value in filters.items())
+        )
+        async with self.database.sessions() as session:
+            # Keep cursor validation, page selection and hydration on one snapshot.
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            boundary = None
+            if set(decoded) == {"name", "service_id"}:
+                service_id = decoded["service_id"]
+                # A decoded cursor can contain characters PostgreSQL text cannot store.
+                if not re.search(r"[\x00\ud800-\udfff]", service_id):
+                    name = await session.scalar(keys.where(table.service_id == service_id))
+                    if name is not None and name.lower() == decoded["name"]:
+                        boundary = (decoded["name"], service_id)
+
+            # C ordering of UTF-8 matches Python code point order, but lower()
+            # only agrees for ASCII. Merge just the other names' keys in Python.
+            ascii_name = and_(
+                func.getdatabaseencoding() == "UTF8", func.octet_length(table.name) == func.length(table.name)
+            )
+            order = (func.lower(table.name.collate("C")), table.service_id.collate("C"))
+            candidates = keys.where(ascii_name)
+            if boundary is not None:
+                candidates = candidates.where(tuple_(*order) > boundary)
+            statement = candidates.order_by(*order).limit(limit + 1).union_all(keys.where(~ascii_name))
+            rows = await session.execute(statement)
+            matches = ((name.lower(), service_id) for name, service_id in rows)
+            page = nsmallest(limit + 1, (key for key in matches if boundary is None or key > boundary))
+            if not page:
+                return [], None
+            ids = [service_id for _, service_id in page[:limit]]
+            documents = select(service_projections).where(table.service_id == any_(sql_cast(ids, ARRAY(Text))))
+            by_id = {
+                row["service_id"]: _service_projection_from_row(row)
+                for row in (await session.execute(documents)).mappings()
+            }
+        next_cursor = None
+        if len(page) > limit:
+            name, service_id = page[limit - 1]
+            next_cursor = _encode_cursor({"name": name, "service_id": service_id})
+        return [by_id[service_id] for service_id in ids], next_cursor
 
     async def list_service_document_ids_for_token(self, token: str) -> set[str]:
         pattern = f"%{token.lower()}%"
