@@ -29,6 +29,24 @@ function AuthSurface({ title, body, action }: { title: string; body: string; act
   );
 }
 
+export function SignOutButton({ signOut, className }: { signOut: () => Promise<void>; className?: string }) {
+  const [state, setState] = useState<"idle" | "busy" | "failed">("idle");
+  async function submit() {
+    setState("busy");
+    try {
+      await signOut();
+    } catch {
+      setState("failed");
+    }
+  }
+  return (
+    <div>
+      <button type="button" className={className} disabled={state === "busy"} onClick={() => void submit()}>Sign out</button>
+      {state === "failed" && <div role="alert">Sign out failed. Try again.</div>}
+    </div>
+  );
+}
+
 function OperatorLogin({ onSignedIn }: { onSignedIn: () => Promise<void> }) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -74,7 +92,10 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
     const request = fetchStudioSession();
     pendingSession.current = request;
     // Permission refreshes must preserve the mounted workspace and its inputs.
-    if (!background) setLoading(true);
+    if (!background) {
+      setLoading(true);
+      setPermissionMessage(null);
+    }
     setError(null);
     try {
       const session = await request;
@@ -153,11 +174,20 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
     [user],
   );
 
+  function retrySession() {
+    if (callbackError) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("auth_error");
+      window.history.replaceState(window.history.state, "", url);
+    }
+    void loadSession();
+  }
+
   let content: ReactNode;
   if (loading) {
     content = <AuthSurface title="Signing you in" body="Checking your secure Studio session…" />;
   } else if ((error || callbackError) && !user) {
-    content = <AuthSurface title="Authorization error" body={error || callbackError || "Unable to authorize Studio."} action={<button className="studio-auth-button" onClick={() => void loadSession()}>Try again</button>} />;
+    content = <AuthSurface title="Authorization error" body={error || callbackError || "Unable to authorize Studio."} action={<button className="studio-auth-button" onClick={retrySession}>Try again</button>} />;
   } else if (signedOut || !user) {
     content = (
       <AuthSurface
@@ -167,9 +197,9 @@ export function StudioAuthProvider({ children }: { children: ReactNode }) {
       />
     );
   } else if (user.status === "pending") {
-    content = <AuthSurface title="Access pending" body="A Studio administrator must approve your account before you can continue." action={<button className="studio-auth-button" onClick={() => void value?.signOut()}>Sign out</button>} />;
+    content = <AuthSurface title="Access pending" body="A Studio administrator must approve your account before you can continue." action={value && <SignOutButton className="studio-auth-button" signOut={value.signOut} />} />;
   } else if (user.status === "blocked") {
-    content = <AuthSurface title="Access blocked" body="Your Studio account has been blocked. Contact a Studio administrator." action={<button className="studio-auth-button" onClick={() => void value?.signOut()}>Sign out</button>} />;
+    content = <AuthSurface title="Access blocked" body="Your Studio account has been blocked. Contact a Studio administrator." action={value && <SignOutButton className="studio-auth-button" signOut={value.signOut} />} />;
   } else {
     content = (
       <AuthContext.Provider value={value}>
