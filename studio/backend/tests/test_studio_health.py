@@ -356,7 +356,14 @@ def test_studio_health_service_reports_unsupported_heartbeat_and_healthy_state()
     asyncio.run(scenario())
 
 
-def test_studio_health_service_reports_stale_heartbeat() -> None:
+@pytest.mark.parametrize(
+    ("heartbeat_ages", "expected"),
+    [([300], "stale"), ([0, None], "stale"), ([91, 0], "stale"), ([0, 90], "healthy")],
+)
+def test_studio_health_service_checks_each_worker_heartbeat(monkeypatch, heartbeat_ages, expected) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr("relayna_studio.health._utcnow", lambda: now)
+
     async def scenario() -> None:
         redis = FakeRedis()
         store = RedisServiceRegistryStore(redis)
@@ -375,19 +382,16 @@ def test_studio_health_service_reports_stale_heartbeat() -> None:
             timestamp=datetime.now(UTC).isoformat(),
         )
 
-        stale_heartbeat = (datetime.now(UTC) - timedelta(seconds=300)).isoformat()
+        workers = []
+        for index, age in enumerate(heartbeat_ages):
+            worker = {"worker_name": f"aggregation-{index}", "running": True}
+            if age is not None:
+                worker["last_heartbeat_at"] = (now - timedelta(seconds=age)).isoformat()
+            workers.append(worker)
 
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.url.path == "/relayna/health/workers"
-            return httpx.Response(
-                200,
-                json={
-                    "reported_at": datetime.now(UTC).isoformat(),
-                    "workers": [
-                        {"worker_name": "aggregation-1", "running": True, "last_heartbeat_at": stale_heartbeat}
-                    ],
-                },
-            )
+            return httpx.Response(200, json={"reported_at": now.isoformat(), "workers": workers})
 
         health = StudioHealthRefreshService(
             registry_service=registry,
@@ -397,8 +401,15 @@ def test_studio_health_service_reports_stale_heartbeat() -> None:
         )
 
         document = await health.refresh_health("payments-api")
-        assert document.worker_health.state == "stale"
-        assert document.overall_status == "stale"
+        assert document.worker_health.state == expected
+        assert document.overall_status == expected
+        newest_age = min(age for age in heartbeat_ages if age is not None)
+        assert document.worker_health.latest_heartbeat_at == now - timedelta(seconds=newest_age)
+
+        monkeypatch.setattr("relayna_studio.health._utcnow", lambda: now + timedelta(seconds=1))
+        cached = await health.get_health("payments-api")
+        assert cached.worker_health.state == "stale"
+        assert cached.overall_status == "stale"
 
     asyncio.run(scenario())
 
