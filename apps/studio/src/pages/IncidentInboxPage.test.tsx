@@ -328,7 +328,6 @@ describe("Incident Inbox", () => {
         0,
       ),
     );
-    mocks.fetchIncidentInbox.mockResolvedValue({ ...inbox, items: [] });
     await act(async () =>
       resolveFirst({
         ...inbox,
@@ -399,6 +398,10 @@ describe("Incident Inbox retained state and navigation", () => {
         0,
       ),
     );
+    await screen.findByRole("button", { name: /TimeoutError.*380/ });
+    fireEvent.click(screen.getByRole("button", { name: "Next cohorts" }));
+    await screen.findByRole("button", { name: /ConnectionError.*8/ });
+    expect(mocks.fetchIncidentInbox).toHaveBeenLastCalledWith("prod", "active", 100);
     fireEvent.change(screen.getByLabelText("Incident status filter"), {
       target: { value: "resolved" },
     });

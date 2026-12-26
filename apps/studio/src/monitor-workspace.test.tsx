@@ -124,7 +124,6 @@ beforeEach(() => {
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => stored.set(key, value),
-    clear: () => stored.clear(),
   });
   vi.mocked(api.fetchTaskDetail).mockImplementation(async (_, id) =>
     detail(id),
@@ -143,7 +142,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
-  localStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -335,15 +333,15 @@ it("pages service tasks and switches scope without losing selected task", async 
     target: { value: "service" },
   });
   await screen.findByText("Service log");
+  vi.mocked(api.fetchTaskLogs).mockClear().mockResolvedValueOnce(logs("Restored task log"));
   fireEvent.change(screen.getByLabelText("Scope"), {
     target: { value: "task" },
   });
-  await waitFor(() =>
-    expect(api.fetchTaskLogs).toHaveBeenLastCalledWith(
-      "orders",
-      "order-next",
-      expect.any(Object),
-    ),
+  expect(await screen.findByText("Restored task log")).toBeVisible();
+  expect(api.fetchTaskLogs).toHaveBeenLastCalledWith(
+    "orders",
+    "order-next",
+    expect.any(Object),
   );
 });
 
@@ -702,7 +700,10 @@ it("navigates legacy configuration hashes through Monitor and Overview while ret
 it("applies exact task and log filters, sorts evidence and pages back without losing selection", async () => {
   vi.mocked(api.searchTasks).mockImplementation(async (query) => ({ count: 1, items: [task], next_cursor: query.cursor ? null : "page2" }));
   vi.mocked(api.fetchTaskEvents).mockResolvedValue({ count: 2, items: [event, { ...event, dedupe_key: "earlier", timestamp: "2026-10-02T07:32:03Z", event_type: "task_started" }] });
-  vi.mocked(api.fetchTaskLogs).mockResolvedValue({ count: 2, items: [logs().items[0], { ...logs("Earlier").items[0], timestamp: "2026-10-02T07:32:03Z" }] });
+  vi.mocked(api.fetchTaskLogs).mockImplementation(async (_, __, query) => {
+    if (query.level !== "ERROR" || query.source !== "worker") return logs();
+    return { count: 2, items: [logs().items[0], { ...logs("Earlier").items[0], timestamp: "2026-10-02T07:32:03Z" }] };
+  });
   mount(); await screen.findByText("Payment timed out");
   fireEvent.change(screen.getByLabelText("Find service task"), { target: { value: "order-7842" } }); fireEvent.click(screen.getByRole("button", { name: "Find" }));
   await waitFor(() => expect(api.searchTasks).toHaveBeenLastCalledWith(expect.objectContaining({ task_id: "order-7842", cursor: null })));
@@ -711,7 +712,11 @@ it("applies exact task and log filters, sorts evidence and pages back without lo
   fireEvent.click(screen.getByRole("button", { name: "Next" })); await screen.findByText("Page 2"); fireEvent.click(screen.getByRole("button", { name: "Previous" })); await screen.findByText("Page 1");
   fireEvent.change(screen.getByLabelText("Log level"), { target: { value: "ERROR" } }); fireEvent.change(screen.getByLabelText("Log source"), { target: { value: "worker" } });
   await waitFor(() => expect(api.fetchTaskLogs).toHaveBeenLastCalledWith("orders", task.task_id, expect.objectContaining({ level: "ERROR", source: "worker" })));
-  expect(document.body.textContent!.indexOf("Earlier")).toBeLessThan(document.body.textContent!.indexOf("Payment timed out"));
+  const entries = within(screen.getByLabelText("Log entries"));
+  const table = within(entries.getByRole("table"));
+  const earlier = await table.findByText("Earlier");
+  const later = await table.findByText("Payment timed out");
+  expect(earlier).toAppearBefore(later);
 });
 
 it("keeps scroll position for new logs and jumps only when the operator requests it", async () => {
