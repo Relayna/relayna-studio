@@ -218,6 +218,8 @@ async def test_observations_preserve_last_success_and_never_fail_primary_operati
     redis = fakeredis.aioredis.FakeRedis()
     await _record(redis, "prefix", "pull:payments", succeeded=True)
     before = await _observation(redis, "prefix", "pull:payments", "payments", 60)
+    assert "pull may be empty" in before.detail and "email" not in before.detail
+    assert "7 days" in before.detail
     await _record(redis, "prefix", "pull:payments", succeeded=False)
     after = await _observation(redis, "prefix", "pull:payments", "payments", 60)
     assert after.state == "unavailable" and after.last_successful_at == before.last_successful_at
@@ -293,6 +295,8 @@ async def test_email_delivery_observes_acceptance_and_failure():
         await service._send_email(title="test", body="test")
     check = await _observation(redis, "email", "delivery", "email", 60)
     assert check.state == "unavailable" and check.last_successful_at
+    assert "provider accepted" in check.detail and "pull" not in check.detail
+    assert "7 days" in check.detail
     await redis.aclose()
 
 
