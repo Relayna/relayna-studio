@@ -230,8 +230,36 @@ jobs:
         with:
           subject-path: studio-dist/*.whl
 
+      # Reruns retain the original checkout. Check live tags inside the publication lock.
+      - name: Select current Studio aliases
+        id: aliases
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import os
+          import re
+          import subprocess
+
+          tags = subprocess.check_output([
+              "gh", "api", "--paginate", f"repos/{os.environ['GITHUB_REPOSITORY']}/tags?per_page=100", "--jq", ".[].name"
+          ], text=True).splitlines()
+          def version(tag):
+              return tuple(map(int, tag.removeprefix("studio-v").split(".")))
+
+          current = version(os.environ["RELEASE_TAG"])
+          versions = {version(tag) for tag in tags if re.fullmatch(r"studio-v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", tag)}
+          if current not in versions:
+              raise SystemExit("Release tag missing from the repository")
+          minor = max(v for v in versions if v[:2] == current[:2])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"minor={str(current == minor).lower()}", file=output)
+              print(f"latest={str(current == max(versions)).lower()}", file=output)
+
       - name: Promote both checked images
         env:
+          PROMOTE_MINOR: ${{ steps.aliases.outputs.minor }}
+          PROMOTE_LATEST: ${{ steps.aliases.outputs.latest }}
           VERSION: ${{ needs.prepare.outputs.version }}
           BACKEND_DIGEST: ${{ steps.stage.outputs.backend_digest }}
           FRONTEND_DIGEST: ${{ steps.stage.outputs.frontend_digest }}
@@ -240,8 +268,10 @@ jobs:
           for component in backend frontend; do
             image="$IMAGE_PREFIX-$component"
             if [ "$component" = backend ]; then digest="$BACKEND_DIGEST"; else digest="$FRONTEND_DIGEST"; fi
-            docker buildx imagetools create --prefer-index=false \
-              -t "$image:$VERSION" -t "$image:$minor" -t "$image:latest" "$image@$digest"
+            tags=(-t "$image:$VERSION")
+            if [[ "$PROMOTE_MINOR" == true ]]; then tags+=(-t "$image:$minor"); fi
+            if [[ "$PROMOTE_LATEST" == true ]]; then tags+=(-t "$image:latest"); fi
+            docker buildx imagetools create --prefer-index=false "${tags[@]}" "$image@$digest"
             published=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$VERSION")
             test "$published" = "$digest"
             printf '%s@%s\n' "$image" "$digest" >> studio-images.txt
@@ -257,4 +287,4 @@ jobs:
             studio-images.txt
             SHA256SUMS
           fail_on_unmatched_files: true
-          make_latest: true
+          make_latest: ${{ steps.aliases.outputs.latest }}
