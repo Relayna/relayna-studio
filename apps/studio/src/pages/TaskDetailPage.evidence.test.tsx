@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 
 import type { StudioTaskDetail } from "../types";
@@ -73,6 +73,86 @@ it("does not offer a trace log filter without a log provider", async () => {
   await screen.findByText("trace_id=trace");
   expect(screen.queryByText("Filter Logs")).toBeNull();
   expect(requests.some(url => url.includes("/logs"))).toBe(false);
+});
+
+function largePath(task_id = "one") {
+  const nodes = Array.from({ length: 53 }, (_, index) => ({
+    id: String(index), kind: "stage", label: `Step ${index}`, evidence: [],
+    trace_id: index === 51 ? "a" : index === 52 ? "b" : null,
+  }));
+  const spans = Array.from({ length: 52 }, (_, index) => ({
+    span_id: String(index), name: `Work ${index}`, trace_id: index === 0 ? "b" : "a",
+  }));
+  return {
+    ...identity, task_id, summary: { trace_ids: ["a", "b"], span_count: spans.length }, log_metadata: {},
+    // The path must follow edges even when the API supplies nodes in reverse order.
+    nodes: nodes.reverse(),
+    edges: Array.from({ length: nodes.length - 1 }, (_, i) => ({ source: String(i), target: String(i + 1) })),
+    spans, warnings: [],
+  };
+}
+
+it("previews ordered nodes and recorded spans independently and resets both lists on navigation", async () => {
+  const service = { ...detail.service, capabilities: { feature_flags: ["spooltail.task_history.v1"] } };
+  vi.stubGlobal("fetch", async (url: string) => {
+    const task_id = url.includes("/two") ? "two" : "one";
+    return response(url.endsWith("/trace-path") ? largePath(task_id) : {
+      ...detail, task_id, service, task_ref: { ...detail.task_ref, task_id },
+    });
+  });
+  render(
+    <MemoryRouter initialEntries={["/tasks/orders/one"]}>
+      <Link to="/tasks/orders/two">Next task</Link>
+      <Routes><Route path="/tasks/:serviceId/:taskId" element={<TaskDetailPage />} /></Routes>
+    </MemoryRouter>,
+  );
+
+  const nodeToggle = await screen.findByRole("button", { name: "Show all nodes", expanded: false });
+  const spanToggle = screen.getByRole("button", { name: "Show all spans", expanded: false });
+  const labels = (toggle: HTMLElement) => Array.from(
+    document.getElementById(toggle.getAttribute("aria-controls")!)!.querySelectorAll("strong"), item => item.textContent,
+  );
+  const steps = Array.from({ length: 53 }, (_, index) => `Step ${index}`);
+  const work = Array.from({ length: 52 }, (_, index) => `Work ${index}`);
+  expect(screen.getByText(/Showing 50 of 53 nodes/)).toHaveTextContent("selected node 52");
+  expect(labels(nodeToggle)).toEqual([...steps.slice(0, 49), "Step 51"]);
+  expect(labels(spanToggle)).toEqual(work.slice(0, 50));
+  fireEvent.click(nodeToggle);
+  expect(labels(nodeToggle)).toEqual(steps);
+  expect(labels(spanToggle)).toHaveLength(50);
+  fireEvent.click(screen.getByRole("button", { name: /Step 52/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Show fewer nodes", expanded: true }));
+  expect(screen.getByRole("button", { name: /Step 52/, pressed: true })).toBeVisible();
+  fireEvent.click(spanToggle);
+  expect(labels(spanToggle)).toEqual(work);
+  fireEvent.click(screen.getAllByText("View Span")[51]);
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByText("Work 51")).toBeVisible();
+  fireEvent.click(within(dialog).getByText("Close"));
+  fireEvent.click(nodeToggle);
+  fireEvent.click(screen.getByText("Next task"));
+  expect(await screen.findByText(/Showing 50 of 53 nodes/)).toBeVisible();
+  expect(screen.getByText(/Showing 50 of 52 spans/)).toBeVisible();
+});
+
+it("filters related spans before counting and previewing and keeps log filtering on the selected trace", async () => {
+  const payload = { ...detail, service: { ...detail.service, log_config: { source_label: "pod" } } };
+  const requests = mount(payload, url => url.endsWith("/trace-path") ? response(largePath()) : response({ count: 0, items: [] }));
+  fireEvent.click(await screen.findByText("Trace path"));
+  expect(await screen.findByText(/Showing 50 of 51 spans/)).toBeVisible();
+  expect(screen.queryByText("Work 0")).toBeNull();
+  expect(screen.getByText("Work 50")).toBeVisible();
+  fireEvent.click(screen.getByText("Show all spans"));
+  expect(screen.getByText("Work 51")).toBeVisible();
+  fireEvent.click(screen.getByText("Show fewer spans"));
+  expect(screen.queryByText("Work 51")).toBeNull();
+  fireEvent.click(screen.getByText("Show all nodes"));
+  fireEvent.click(screen.getByText("Step 52"));
+  expect(screen.getByText("Work 0")).toBeVisible();
+  expect(screen.queryByText("Show all spans")).toBeNull();
+  expect(screen.queryByText("Work 1")).toBeNull();
+  fireEvent.click(screen.getByText("Filter Logs"));
+  await waitFor(() => expect(requests.some(url => url.includes("/logs?") && url.includes("query=b"))).toBe(true));
 });
 
 it("keeps telemetry selections on join and requests only displayed metrics", async () => {

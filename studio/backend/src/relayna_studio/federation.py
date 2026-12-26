@@ -621,11 +621,7 @@ class StudioFederationService:
         joined_refs: list[StudioTaskJoin] = []
         join_warnings: list[StudioJoinWarning] = []
         if join != JoinMode.NONE:
-            joined_refs, join_warnings = await self._build_detail_joins(
-                bundle,
-                await self._list_queryable_services(),
-                join=join,
-            )
+            joined_refs, join_warnings = await self._build_detail_joins(bundle, join=join)
         return StudioTaskDetailResponse(
             service=service,
             service_id=service.service_id,
@@ -782,11 +778,10 @@ class StudioFederationService:
     async def _build_detail_joins(
         self,
         bundle: _TaskDetailBundle,
-        services: list[ServiceRecord],
         *,
         join: JoinMode,
     ) -> tuple[list[StudioTaskJoin], list[StudioJoinWarning]]:
-        items, warnings = await self._resolve_joins([bundle], services, join=join)
+        items, warnings = await self._resolve_joins([bundle], join=join)
         return [
             StudioTaskJoin(task_ref=item.task_ref, join_kind=item.join_kind, matched_value=item.matched_value)
             for item in items
@@ -807,7 +802,7 @@ class StudioFederationService:
     async def _resolve_joins(
         self,
         bundles: Iterable[_TaskDetailBundle],
-        services: list[ServiceRecord],
+        services: list[ServiceRecord] | None = None,
         *,
         join: JoinMode,
     ) -> tuple[list[StudioJoinedTaskSearchItem], list[StudioJoinWarning]]:
@@ -819,6 +814,8 @@ class StudioFederationService:
             for join_kind, matched_value in self._collect_join_candidates(
                 bundle.task_ref, bundle.execution_graph, join=join
             ):
+                if services is None:
+                    services = await self._list_queryable_services()
                 match, warning = await self._resolve_join_candidate(
                     services,
                     source_task_ref=bundle.task_ref,
