@@ -27,12 +27,14 @@ def configured(monkeypatch, tmp_path):
     return document, path
 
 
+def _staging_registry():
+    return SimpleNamespace(get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy")))
+
+
 @pytest.fixture
 def harness(configured):
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     calls = []
     state = {"status": "running", "fail_start_once": False, "bad_response": False}
 
@@ -122,6 +124,7 @@ def test_plan_start_retry_status_cancel_and_history(harness):
     assert len([request for request in calls if request.url.path == "/api/v1/runs"]) == 2
     status = client.get(f"{BASE}/{identity}").json()
     assert status["tasks"][0]["task_id"] == "task-1"
+    assert status["task_count"] == 1 and status["tasks_truncated"] is False
     assert len(status["output"]) == 65536
     assert "private" not in json.dumps(status) and "never-forward" not in json.dumps(status)
     assert status["result"]["readiness_score"] is None
@@ -192,6 +195,20 @@ def test_missing_profile_and_malformed_upstream(harness):
         lambda p: p["input_schema"].update(additionalProperties=True),
         lambda p: p["input_schema"]["properties"]["text"].update(default=""),
         lambda p: p["input_schema"]["properties"]["text"].update(oneOf=[{"type": "string"}]),
+        lambda p: p.update(id=""),
+        lambda p: p.update(input_schema={"type": "string"}),
+        lambda p: p["config"]["runtime"].pop("namespace"),
+        lambda p: p["config"]["traffic"].update(journeys=[]),
+        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="multipart"),
+        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="raw"),
+        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="form"),
+        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="none", adapter="http"),
+        lambda p: p["config"]["traffic"]["journeys"][0].update(adapter="other"),
+        lambda p: p.update(max_duration_seconds=0),
+        lambda p: p["input_schema"]["properties"].update(
+            nested={"type": "object", "properties": {}, "additionalProperties": False}
+        )
+        or p["config"]["traffic"]["journeys"][0].update(requestEncoding="form"),
     ],
 )
 def test_invalid_operator_profiles_fail_at_startup(configured, change):
@@ -199,6 +216,15 @@ def test_invalid_operator_profiles_fail_at_startup(configured, change):
     change(document["translation-staging"]["profiles"][0])
     path.write_text(json.dumps(document))
     with pytest.raises(ValueError):
+        _load_profiles()
+
+
+@pytest.mark.parametrize("child", [True, {"type": "array", "maxItems": 3, "items": False}])
+def test_boolean_subschemas_fail_at_startup_with_a_form_error(configured, child):
+    document, path = configured
+    document["translation-staging"]["profiles"][0]["input_schema"]["properties"]["text"] = child
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="concrete type"):
         _load_profiles()
 
 
@@ -223,29 +249,34 @@ def test_invalid_upstream_url(configured, monkeypatch, url):
         _Chamber(SimpleNamespace(), fakeredis.aioredis.FakeRedis(), httpx.AsyncClient())
 
 
+def _plan_http_journey(payload):
+    captured = []
+
+    def upstream(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"run_id": "plan-1"})
+
+    app = FastAPI()
+    app.include_router(
+        _create_load_testing_router(
+            _staging_registry(),
+            fakeredis.aioredis.FakeRedis(),
+            httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
+        )
+    )
+    client = TestClient(app)
+    response = client.post(f"{BASE}/plans", json=payload)
+    assert response.status_code == 201, response.text
+    return client, response, captured[0]["config"]["traffic"]["journeys"][0]
+
+
 def test_http_profile_pins_reviewed_load(configured):
     document, path = configured
     profile = document["translation-staging"]["profiles"][0]
     journey = profile["config"]["traffic"]["journeys"][0]
     journey.update(adapter="http", iterations=999, vus=100, durationSeconds=1000)
     path.write_text(json.dumps(document))
-    captured = []
-
-    def upstream(request):
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, json={"run_id": "http-plan"})
-
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
-    app = FastAPI()
-    app.include_router(
-        _create_load_testing_router(
-            registry, fakeredis.aioredis.FakeRedis(), httpx.AsyncClient(transport=httpx.MockTransport(upstream))
-        )
-    )
-    assert TestClient(app).post(f"{BASE}/plans", json=PAYLOAD).status_code == 201
-    actual = captured[0]["config"]["traffic"]["journeys"][0]
+    _, _, actual = _plan_http_journey(PAYLOAD)
     assert actual["stages"] == [{"duration": "30s", "targetVus": 2}]
     assert "iterations" not in actual and "vus" not in actual
 
@@ -256,9 +287,7 @@ def test_http_profile_pins_reviewed_load(configured):
 def test_studio_auth_middleware_protects_load_test_mutations(configured, role, csrf, expected):
     from relayna_studio.auth import StudioAuthMiddleware, StudioMemberStatus, StudioRole
 
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     member = SimpleNamespace(role=StudioRole(role), status=StudioMemberStatus.ACTIVE, user_id="actor-1")
     auth = SimpleNamespace(session_context=AsyncMock(return_value=(SimpleNamespace(csrf_token="valid"), member)))
     app = FastAPI()
@@ -308,25 +337,7 @@ def test_request_encodings_keep_fields_typed_and_paths_server_side(configured, e
             ]
         }
     path.write_text(json.dumps(document))
-    captured = []
-
-    def upstream(request):
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, json={"run_id": "plan-1"})
-
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
-    app = FastAPI()
-    app.include_router(
-        _create_load_testing_router(
-            registry, fakeredis.aioredis.FakeRedis(), httpx.AsyncClient(transport=httpx.MockTransport(upstream))
-        )
-    )
-    client = TestClient(app)
-    response = client.post(f"{BASE}/plans", json=payload)
-    assert response.status_code == 201
-    actual = captured[0]["config"]["traffic"]["journeys"][0]
+    client, response, actual = _plan_http_journey(payload)
     if encoding == "form":
         assert actual["form"] == PAYLOAD["inputs"]
     elif encoding == "raw":
@@ -360,33 +371,6 @@ def test_disabling_service_still_allows_cancellation(harness):
     assert client.post(f"{BASE}/{identity}/start").status_code == 202
     registry.get_service.return_value.status = "disabled"
     assert client.post(f"{BASE}/{identity}/cancel").status_code == 200
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        lambda p: p.update(id=""),
-        lambda p: p.update(input_schema={"type": "string"}),
-        lambda p: p["config"]["runtime"].pop("namespace"),
-        lambda p: p["config"]["traffic"].update(journeys=[]),
-        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="multipart"),
-        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="raw"),
-        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="form"),
-        lambda p: p["config"]["traffic"]["journeys"][0].update(requestEncoding="none", adapter="http"),
-        lambda p: p["config"]["traffic"]["journeys"][0].update(adapter="other"),
-        lambda p: p.update(max_duration_seconds=0),
-        lambda p: p["input_schema"]["properties"].update(
-            nested={"type": "object", "properties": {}, "additionalProperties": False}
-        )
-        or p["config"]["traffic"]["journeys"][0].update(requestEncoding="form"),
-    ],
-)
-def test_misconfigured_profiles_cannot_enable_execution(configured, change):
-    document, path = configured
-    change(document["translation-staging"]["profiles"][0])
-    path.write_text(json.dumps(document))
-    with pytest.raises(ValueError):
-        _load_profiles()
 
 
 @pytest.mark.parametrize(
@@ -434,9 +418,7 @@ async def test_missing_token_and_disabled_upstream(configured, monkeypatch):
     ],
 )
 def test_upstream_rejections_and_missing_plan_do_not_create_history(configured, response, expected):
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     app = FastAPI()
     app.include_router(
         _create_load_testing_router(
@@ -463,9 +445,7 @@ async def test_nonfinite_payload_and_unconfigured_environment(configured):
     from fastapi import HTTPException
     from relayna_studio.load_testing import _LoadRequest
 
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     bridge = _Chamber(registry, fakeredis.aioredis.FakeRedis(), httpx.AsyncClient())
     payload = _LoadRequest(**{**PAYLOAD, "inputs": {"value": float("nan")}})
     with pytest.raises(HTTPException) as caught:
@@ -482,9 +462,7 @@ async def test_missing_job_and_unavailable_evidence_keep_plan_recoverable(config
     from fastapi import HTTPException
     from relayna_studio.load_testing import _LoadRequest
 
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     bridge = _Chamber(registry, fakeredis.aioredis.FakeRedis(), httpx.AsyncClient())
     bridge.call = AsyncMock(return_value={"run_id": "plan"})
     identity = (await bridge.plan("translation-staging", _LoadRequest(**PAYLOAD)))["id"]
@@ -532,9 +510,7 @@ async def test_active_and_terminal_snapshots_survive_outage_but_cancel_errors_su
     from fastapi import HTTPException
     from relayna_studio.load_testing import _LoadRequest
 
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     bridge = _Chamber(registry, fakeredis.aioredis.FakeRedis(), httpx.AsyncClient())
     bridge.call = AsyncMock(return_value={"run_id": "plan"})
     identity = (await bridge.plan("translation-staging", _LoadRequest(**PAYLOAD)))["id"]
@@ -632,9 +608,7 @@ def test_plan_deadline_cancels_slow_work_before_browser_timeout(configured, monk
             raise
         return httpx.Response(200, json={"run_id": "late-plan"})
 
-    registry = SimpleNamespace(
-        get_service=AsyncMock(return_value=SimpleNamespace(environment="staging", status="healthy"))
-    )
+    registry = _staging_registry()
     app = FastAPI()
     app.include_router(
         _create_load_testing_router(

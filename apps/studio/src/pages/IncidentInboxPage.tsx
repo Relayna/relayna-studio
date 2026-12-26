@@ -34,10 +34,12 @@ function Coverage({
   coverage,
   complete,
   scannedAt,
+  incidentService,
 }: {
   coverage: IncidentCoverage[];
   complete: boolean;
   scannedAt: string;
+  incidentService?: string;
 }) {
   const completed = coverage.filter(
     (item) => item.status === "complete",
@@ -74,6 +76,8 @@ function Coverage({
               </li>
             ))}
           </ul>
+        ) : incidentService ? (
+          <p>No scan coverage for {incidentService}.</p>
         ) : (
           <p>No enabled services in this environment.</p>
         )}
@@ -102,7 +106,11 @@ export function IncidentInboxPage() {
   const environment = params.get("environment") || "";
   const status = params.get("status") || "active";
   const selectedId = params.get("incident") || "";
-  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState({ environment, status, offset: 0 });
+  const offset = page.environment === environment && page.status === status ? page.offset : 0;
+  function setOffset(offset: number) {
+    setPage({ environment, status, offset });
+  }
   const [inboxData, setInbox] = useState<IncidentInboxResponse | null>(null);
   const [detailData, setDetail] = useState<IncidentDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -130,17 +138,21 @@ export function IncidentInboxPage() {
 
   useEffect(() => {
     let cancelled = false;
-    const savedScope = scope;
     setLoading(true);
     setError(null);
     setInbox((previous) =>
-      savedScope === loadedScope.current ? previous : null,
+      scope === loadedScope.current ? previous : null,
     );
     void fetchIncidentInbox(environment, status, offset)
       .then((payload) => {
         if (cancelled) return;
+        if (offset > 0 && offset >= payload.total_incidents) {
+          // The last cohort on this page may have left the current status.
+          setOffset(Math.max(0, Math.ceil(payload.total_incidents / 100) - 1) * 100);
+          return;
+        }
         setInbox(payload);
-        loadedScope.current = savedScope;
+        loadedScope.current = scope;
       })
       .catch((failure) => {
         if (!cancelled)
@@ -160,7 +172,7 @@ export function IncidentInboxPage() {
   useEffect(() => {
     setOffset(0);
     setNotice(null);
-  }, [environment]);
+  }, [environment, status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -298,7 +310,6 @@ export function IncidentInboxPage() {
             onChange={(event) => {
               const next = new URLSearchParams(params);
               next.set("status", event.target.value);
-              setOffset(0);
               setParams(next);
             }}
           >
@@ -509,6 +520,7 @@ export function IncidentInboxPage() {
                   </NoticeBanner>
                 ) : null}
                 <Coverage
+                  incidentService={detail.service_id}
                   coverage={detail.coverage}
                   complete={detail.complete}
                   scannedAt={detail.scanned_at}

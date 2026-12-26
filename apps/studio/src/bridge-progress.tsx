@@ -1,4 +1,4 @@
-import { displayText, scopedTaskEvents } from "./task-history";
+import { displayText, scopedTaskEvents, TASK_TERMINAL_STATUSES } from "./task-history";
 import type { StudioTaskDetail } from "./types";
 import { NoticeBanner, SectionCard } from "./ui";
 
@@ -37,9 +37,18 @@ function fields(value: unknown) {
 export function bridgeProgress(detail: StudioTaskDetail) {
   const { history, current } = scopedTaskEvents(detail);
   const events = current ? [...history, current] : history;
+  // History and the status snapshot are independent reads. Only a strictly
+  // newer terminal timestamp establishes a boundary for a reused task ID.
+  const terminal = events.filter(event => TASK_TERMINAL_STATUSES.has(String(event.status)));
+  const time = (event: Record<string, unknown>) =>
+    typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+  const times = terminal.map(time).filter(Number.isFinite);
+  const latest = Math.max(...times);
+  const previous = Math.max(...times.filter(value => value < latest));
   const deltas = new Map<number, string>();
   const steps: string[] = [];
   const seen = new Set<string>();
+  let observedBridge = false;
   let failure: string | undefined;
   let final: string | undefined;
   let progress: number | undefined;
@@ -49,8 +58,12 @@ export function bridgeProgress(detail: StudioTaskDetail) {
   for (const event of events) {
     const meta = fields(event.meta);
     gated ||= event.status === "waiting_for_approval" || !!meta?.interaction || !!meta?.conversation;
-    if (event.status === "completed") final = displayText(fields(event.result)?.text, 131072);
     const bridge = fields(meta?.bridge);
+    if (event.status === "failed" && bridge) observedBridge = true;
+    if (time(event) <= previous) continue;
+    if (event.status === "completed" && (!times.length || time(event) === latest)) {
+      final = displayText(fields(event.result)?.text, 131072);
+    }
     if (!bridge) continue;
     if (event.status === "failed") {
       const code = typeof bridge.code === "string" ? bridge.code : "";
@@ -80,12 +93,12 @@ export function bridgeProgress(detail: StudioTaskDetail) {
       progress = typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100 ? value : undefined;
     }
   }
-  if (!steps.length && !failure) return null;
+  if (!steps.length && !failure && !(observedBridge && final)) return null;
   const ordered = Array.from(deltas.entries()).sort(([a], [b]) => a - b);
   gap ||= ordered.some(([sequence], index) => sequence !== index + 1);
   // Check the assembled value as credentials may span multiple frames.
-  const partial = !gap && !gated && !failure && !final ? displayText(ordered.map(([, delta]) => delta).join(""), 131072) : undefined;
-  return { steps, progress, failure, gap, count: deltas.size, partial, final: failure ? undefined : final };
+  const partial = !gap && !gated && !terminal.length ? displayText(ordered.map(([, delta]) => delta).join(""), 131072) : undefined;
+  return { steps, progress, failure, gap, count: terminal.length ? 0 : deltas.size, partial, final: failure ? undefined : final };
 }
 
 export function BridgeProgress({ progress }: { progress: NonNullable<ReturnType<typeof bridgeProgress>> }) {

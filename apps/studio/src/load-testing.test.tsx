@@ -3,22 +3,27 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { initialInput, RequestField, type InputSchema } from "./load-testing";
 
+function ControlledField({ schema, label }: { schema: InputSchema; label: string }) {
+  const [value, setValue] = useState(() => initialInput(schema));
+  return <><RequestField schema={schema} value={value} onChange={setValue} label={label} /><output>{JSON.stringify(value)}</output></>;
+}
+
 describe("structured service inputs", () => {
   it("initializes nullable fields from their non-null type and removes excluded optional values", () => {
     expect(initialInput({ type: ["null", "integer"], minimum: 2 })).toBe(2);
-    function Form() { const schema: InputSchema = { type: "object", properties: { note: { type: "string" } } }; const [value, setValue] = useState(initialInput(schema)); return <><RequestField schema={schema} value={value} onChange={setValue} label="Inputs" /><output>{JSON.stringify(value)}</output></>; }
-    render(<Form />); fireEvent.click(screen.getByLabelText("Include note")); fireEvent.change(screen.getByLabelText("note *"), { target: { value: "temporary" } }); fireEvent.click(screen.getByLabelText("Include note")); expect(screen.getByText("{}")).toBeInTheDocument();
+    const schema: InputSchema = { type: "object", properties: { note: { type: "string" } } };
+    render(<ControlledField schema={schema} label="Inputs" />);
+    fireEvent.click(screen.getByLabelText("Include note"));
+    fireEvent.change(screen.getByLabelText("note *"), { target: { value: "temporary" } });
+    fireEvent.click(screen.getByLabelText("Include note"));
+    expect(screen.getByText("{}")).toBeInTheDocument();
   });
   it("handles nested arrays, numeric and boolean fields without a JSON editor", () => {
     const schema: InputSchema = { type: "object", required: ["enabled", "weights"], properties: {
       enabled: { type: "boolean" },
       weights: { type: "array", minItems: 1, maxItems: 2, items: { type: "number", minimum: 0, maximum: 1 } },
     } };
-    function Form() {
-      const [value, setValue] = useState(initialInput(schema));
-      return <><RequestField schema={schema} value={value} onChange={setValue} label="Inputs" /><output>{JSON.stringify(value)}</output></>;
-    }
-    render(<Form />);
+    render(<ControlledField schema={schema} label="Inputs" />);
     fireEvent.change(screen.getByLabelText("enabled *"), { target: { value: "true" } });
     fireEvent.change(screen.getByLabelText("weights 1 *"), { target: { value: "0.5" } });
     fireEvent.click(screen.getByRole("button", { name: "Add weights item" }));
@@ -31,8 +36,7 @@ describe("structured service inputs", () => {
 
 it("lets users supply null or a typed value for OpenAPI nullable fields", () => {
   const schema: InputSchema = { type: ["integer", "null"], minimum: 1, default: null };
-  function Form() { const [value, setValue] = useState(initialInput(schema)); return <><RequestField schema={schema} value={value} onChange={setValue} label="Priority" /><output>{JSON.stringify(value)}</output></>; }
-  render(<Form />);
+  render(<ControlledField schema={schema} label="Priority" />);
   expect(screen.getByLabelText("Send null for Priority")).toBeChecked();
   fireEvent.click(screen.getByLabelText("Send null for Priority"));
   fireEvent.change(screen.getByLabelText("Priority *"), { target: { value: "5" } });
@@ -41,11 +45,7 @@ it("lets users supply null or a typed value for OpenAPI nullable fields", () => 
 
 it("can leave null and select a concrete nullable enum value", () => {
   const schema: InputSchema = { type: ["string", "null"], enum: [null, "fast", "safe"] };
-  function Form() {
-    const [value, setValue] = useState(initialInput(schema));
-    return <RequestField schema={schema} value={value} onChange={setValue} label="Mode" />;
-  }
-  render(<Form />);
+  render(<ControlledField schema={schema} label="Mode" />);
   expect(screen.getByLabelText("Send null for Mode")).toBeChecked();
   fireEvent.click(screen.getByLabelText("Send null for Mode"));
   expect(screen.getByLabelText("Mode *")).toHaveValue('"fast"');
@@ -57,11 +57,7 @@ it("can leave null and select a concrete nullable enum value", () => {
 
 it("shows and enforces exclusive bounds and starts inside them", () => {
   const schema: InputSchema = { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 0.5 };
-  function Form() {
-    const [value, setValue] = useState(initialInput(schema));
-    return <RequestField schema={schema} value={value} onChange={setValue} label="Ratio" />;
-  }
-  render(<Form />);
+  render(<ControlledField schema={schema} label="Ratio" />);
   const field = screen.getByLabelText("Ratio *");
   expect(field).toHaveValue(0.25);
   expect(screen.getByText("Must be greater than 0.")).toBeInTheDocument();
@@ -86,11 +82,7 @@ it("does not add items to a zero-capacity array", () => {
 
 it("validates numeric multiples from zero rather than the HTML minimum", () => {
   const schema: InputSchema = { type: "number", minimum: 0.1, multipleOf: 0.2 };
-  function Form() {
-    const [value, setValue] = useState(initialInput(schema));
-    return <RequestField schema={schema} value={value} onChange={setValue} label="Weight" />;
-  }
-  render(<Form />);
+  render(<ControlledField schema={schema} label="Weight" />);
   const field = screen.getByLabelText("Weight *");
   expect(field).toHaveValue(0.2);
   expect(field).toBeValid();
@@ -101,20 +93,21 @@ it("validates numeric multiples from zero rather than the HTML minimum", () => {
 });
 
 it("rejects nonmatching patterns and clears validity when the schema changes", () => {
-  const schema: InputSchema = { type: "string", pattern: "^[A-Z]{3}$" };
-  function Form() {
+  function Form({ schema }: { schema: InputSchema }) {
     const [value, setValue] = useState<unknown>("bad");
     return <RequestField schema={schema} value={value} onChange={setValue} label="Code" />;
   }
-  const { rerender } = render(<Form />);
+  const { rerender } = render(<Form schema={{ type: "string", pattern: "^[A-Z]{3}$" }} />);
   const field = screen.getByLabelText("Code *");
   expect(field).toBeInvalid();
   fireEvent.change(field, { target: { value: "ABC" } });
   expect(field).toBeValid();
   fireEvent.change(field, { target: { value: "a" } });
   expect(field).toBeInvalid();
-  rerender(<RequestField schema={{ type: "string" }} value="a" onChange={() => {}} label="Code" />);
-  expect(screen.getByLabelText("Code *")).toBeValid();
+  rerender(<Form schema={{ type: "string" }} />);
+  expect(screen.getByLabelText("Code *")).toBe(field);
+  expect(field).toHaveValue("a");
+  expect(field).toBeValid();
 });
 
 it("enforces integer values even with a fractional lower bound", () => {
@@ -139,11 +132,7 @@ it("allows empty required strings and raw bodies when minLength permits them", (
 
 it("selects complete structured enum alternatives", () => {
   const schema: InputSchema = { type: "object", enum: [{ mode: "fast" }, { mode: "safe" }], properties: { mode: { type: "string" } } };
-  function Form() {
-    const [value, setValue] = useState(initialInput(schema));
-    return <RequestField schema={schema} value={value} onChange={setValue} label="Config" />;
-  }
-  render(<Form />);
+  render(<ControlledField schema={schema} label="Config" />);
   const field = screen.getByLabelText("Config *");
   expect(field).toHaveValue('{"mode":"fast"}');
   fireEvent.change(field, { target: { value: '{"mode":"safe"}' } });
@@ -183,4 +172,27 @@ it("validates decimal multiples exactly at large and fractional magnitudes", () 
   rerender(<Form multiple={1e-20} />);
   fireEvent.change(field, { target: { value: "3e-20" } });
   expect(field).toBeValid();
+});
+
+it.each<[InputSchema, number]>([
+  [{ type: "number", minimum: 0.3, maximum: 0.3, multipleOf: 0.1 }, 0.3],
+  [{ type: "number", exclusiveMinimum: 0.2, multipleOf: 0.1 }, 0.3],
+  [{ type: "number", maximum: -0.3, multipleOf: 0.1 }, -0.3],
+  [{ type: "number", exclusiveMaximum: -2e-20, multipleOf: 1e-20 }, -3e-20],
+  [{ type: "integer", minimum: 0.1, multipleOf: 0.5 }, 1],
+  [{ type: "integer", exclusiveMaximum: -3, multipleOf: 1.5 }, -6],
+])("initializes a valid multiple for %j", (schema, expected) => {
+  render(<RequestField schema={schema} value={initialInput(schema)} onChange={() => {}} label="Amount" />);
+  const field = screen.getByLabelText("Amount *");
+  expect(field).toHaveValue(expected);
+  expect(field).toBeValid();
+});
+
+it("keeps a null-only enum on its only allowed value", () => {
+  const schema: InputSchema = { type: ["string", "null"], enum: [null] };
+  render(<RequestField schema={schema} value={initialInput(schema)} onChange={() => {}} label="Mode" />);
+  const toggle = screen.getByLabelText("Send null for Mode");
+  expect(toggle).toBeChecked();
+  expect(toggle).toBeDisabled();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
 });

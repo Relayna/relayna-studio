@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import importlib
+import os
 import runpy
 import sys
 from types import SimpleNamespace
 
 import pytest
 import relayna_studio.__main__ as studio_main
-from cryptography.hazmat.primitives.asymmetric import rsa
 from relayna_studio.app import create_studio_app, get_studio_runtime
 from relayna_studio.auth import StudioAuthService
 from relayna_studio.config import StudioBackendSettings
@@ -16,7 +16,11 @@ from relayna_studio.factory import create_app
 
 @pytest.fixture(autouse=True)
 def studio_entra_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in tuple(os.environ):
+        if name.startswith("RELAYNA_STUDIO_"):
+            monkeypatch.delenv(name)
     values = {
+        "RELAYNA_STUDIO_AUTH_MODE": "entra",
         "RELAYNA_STUDIO_REDIS_URL": "redis://studio-test/0",
         "RELAYNA_STUDIO_DATABASE_URL": "postgresql+asyncpg://studio:studio@database/studio",
         "RELAYNA_STUDIO_ENTRA_APPLICATION_ID": "studio-client",
@@ -32,8 +36,7 @@ def studio_entra_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    monkeypatch.setattr(StudioAuthService, "_load_credentials", lambda *_args: (private_key, "test-thumbprint"))
+    monkeypatch.setattr(StudioAuthService, "_load_credentials", lambda *_args: (object(), "test-thumbprint"))
 
 
 def test_settings_require_redis_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -72,7 +75,6 @@ def test_settings_require_entra_configuration(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_settings_parse_optional_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RELAYNA_STUDIO_REDIS_URL", "redis://studio-test/0")
     monkeypatch.setenv("RELAYNA_STUDIO_EVENT_STORE_TTL_SECONDS", "none")
     monkeypatch.setenv("RELAYNA_STUDIO_PULL_SYNC_INTERVAL_SECONDS", "15")
     monkeypatch.setenv("RELAYNA_STUDIO_PUSH_INGEST_ENABLED", "yes")
@@ -91,7 +93,6 @@ def test_settings_parse_optional_values(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_settings_parse_numeric_optional_and_empty_boolean_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RELAYNA_STUDIO_REDIS_URL", "redis://studio-test/0")
     monkeypatch.setenv("RELAYNA_STUDIO_EVENT_STORE_TTL_SECONDS", "45")
     monkeypatch.setenv("RELAYNA_STUDIO_PULL_SYNC_INTERVAL_SECONDS", "off")
     monkeypatch.setenv("RELAYNA_STUDIO_HEALTH_REFRESH_INTERVAL_SECONDS", "12.5")
@@ -106,7 +107,6 @@ def test_settings_parse_numeric_optional_and_empty_boolean_values(monkeypatch: p
 
 
 def test_settings_parse_failed_task_email_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RELAYNA_STUDIO_REDIS_URL", "redis://studio-test/0")
     monkeypatch.setenv("RELAYNA_STUDIO_FAILED_TASK_EMAIL_ENABLED", "true")
     monkeypatch.setenv("RELAYNA_STUDIO_FAILED_TASK_EMAIL_SERVICE_URL", "https://email.example.test/send")
     monkeypatch.setenv("RELAYNA_STUDIO_FAILED_TASK_EMAIL_API_KEY", "secret-key")
@@ -131,7 +131,6 @@ def test_settings_parse_failed_task_email_values(monkeypatch: pytest.MonkeyPatch
 
 
 def test_settings_require_failed_task_email_configuration_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RELAYNA_STUDIO_REDIS_URL", "redis://studio-test/0")
     monkeypatch.setenv("RELAYNA_STUDIO_FAILED_TASK_EMAIL_ENABLED", "true")
 
     with pytest.raises(RuntimeError, match="FAILED_TASK_EMAIL_SERVICE_URL"):
@@ -157,8 +156,7 @@ def test_create_app_uses_env_backed_settings() -> None:
     assert any(route.path == "/studio/services" for route in app.routes)
 
 
-def test_asgi_module_exposes_module_level_app(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RELAYNA_STUDIO_REDIS_URL", "redis://studio-test/0")
+def test_asgi_module_exposes_module_level_app() -> None:
     sys.modules.pop("relayna_studio.asgi", None)
 
     module = importlib.import_module("relayna_studio.asgi")
@@ -178,7 +176,6 @@ def test_module_main_runs_uvicorn_from_environment_settings(monkeypatch: pytest.
 
 
 def test_module_script_guard_invokes_main(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RELAYNA_STUDIO_REDIS_URL", "redis://studio-test/0")
     calls: list[str] = []
     monkeypatch.setattr(studio_main.uvicorn, "run", lambda target, **_: calls.append(target))
 

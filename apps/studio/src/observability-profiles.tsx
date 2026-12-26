@@ -91,7 +91,9 @@ export function ObservabilityProfileManager({ state }: { state: ProfileState }) 
           let defaults: Record<string, unknown>;
           try { const parsed = JSON.parse(draft.defaults); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(); defaults = parsed; }
           catch { throw new Error("Provider defaults must be a valid JSON object."); }
-          const payload = { ...draft, defaults, revision: editing?.revision, token: draft.token || undefined, username: draft.username || undefined, password: draft.password || undefined };
+          // Existing credentials may be bound to the stored tenant on update.
+          const tenant_id = draft.provider === "prometheus" ? editing?.tenant_id : draft.tenant_id;
+          const payload = { ...draft, defaults, tenant_id, revision: editing?.revision, token: draft.token || undefined, username: draft.username || undefined, password: draft.password || undefined };
           await requestJson(editing ? `${base}/${editing.id}` : base, { method: editing ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
           setNotice("Observability profile saved."); reset(); await state.reload();
         });

@@ -9,11 +9,15 @@ from enum import StrEnum
 from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
+from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Response, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
+from starlette.routing import Match
+from starlette.types import Scope
 
 from relayna.api import CapabilityDocument, build_legacy_fallback_capability_document
 
@@ -42,13 +46,44 @@ def _normalize_optional_string(value: Any) -> str | None:
     return normalized or None
 
 
+_UNSUPPORTED_METRIC_SELECTOR_LABELS = {"task_id", "correlation_id", "request_id", "worker_id"}
+
+
+def _required_string(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("value must be a string")
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("value must not be empty")
+    return normalized
+
+
+def _normalize_selector_labels(value: Any, *, metrics: bool) -> dict[str, str]:
+    if value is None:
+        raise ValueError("service_selector_labels must not be empty")
+    if not isinstance(value, dict):
+        raise ValueError("service_selector_labels must be an object")
+    normalized: dict[str, str] = {}
+    for raw_key, raw_value in value.items():
+        key = _normalize_optional_string(raw_key)
+        field_value = _normalize_optional_string(raw_value)
+        if key is None or field_value is None:
+            raise ValueError("service_selector_labels must contain non-empty string keys and values")
+        if metrics and key in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
+            raise ValueError(f"metrics_config must not use high-cardinality selector label '{key}'")
+        normalized[key] = field_value
+    if not normalized:
+        raise ValueError("service_selector_labels must not be empty")
+    return normalized
+
+
 class LokiLogConfig(BaseModel):
     _profile_revision: int | None = PrivateAttr(default=None)
     profile_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     provider: Literal["loki"] = "loki"
     base_url: str
     tenant_id: str | None = None
-    service_selector_labels: dict[str, str] = Field(default_factory=dict)
+    service_selector_labels: dict[str, str]
     source_label: str | None = None
     pod_label: str = "pod"
     pod_match_mode: Literal["exact", "regex"] = "exact"
@@ -67,12 +102,7 @@ class LokiLogConfig(BaseModel):
     @field_validator("pod_label", "pod_value_template", mode="before")
     @classmethod
     def _normalize_required_strings(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
-        return normalized
+        return _required_string(value)
 
     @field_validator(
         "tenant_id",
@@ -90,23 +120,7 @@ class LokiLogConfig(BaseModel):
     @field_validator("service_selector_labels", mode="before")
     @classmethod
     def _normalize_service_selector_labels(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            raise ValueError("service_selector_labels must not be empty")
-        if not isinstance(value, dict):
-            raise ValueError("service_selector_labels must be an object")
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
-            key = _normalize_optional_string(raw_key)
-            field_value = _normalize_optional_string(raw_value)
-            if key is None or field_value is None:
-                raise ValueError("service_selector_labels must contain non-empty string keys and values")
-            normalized[key] = field_value
-        if not normalized:
-            raise ValueError("service_selector_labels must not be empty")
-        return normalized
-
-
-_UNSUPPORTED_METRIC_SELECTOR_LABELS = {"task_id", "correlation_id", "request_id", "worker_id"}
+        return _normalize_selector_labels(value, metrics=False)
 
 
 class PrometheusMetricsConfig(BaseModel):
@@ -115,7 +129,7 @@ class PrometheusMetricsConfig(BaseModel):
     provider: Literal["prometheus"] = "prometheus"
     base_url: str
     namespace: str
-    service_selector_labels: dict[str, str] = Field(default_factory=dict)
+    service_selector_labels: dict[str, str]
     runtime_service_label_value: str | None = None
     namespace_label: str = "namespace"
     pod_label: str = "pod"
@@ -131,11 +145,7 @@ class PrometheusMetricsConfig(BaseModel):
     @field_validator("namespace", "namespace_label", "pod_label", "container_label", mode="before")
     @classmethod
     def _normalize_required_string(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
+        normalized = _required_string(value)
         if normalized in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
             raise ValueError(f"metrics_config must not use high-cardinality selector label '{normalized}'")
         return normalized
@@ -148,22 +158,7 @@ class PrometheusMetricsConfig(BaseModel):
     @field_validator("service_selector_labels", mode="before")
     @classmethod
     def _normalize_service_selector_labels(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            raise ValueError("service_selector_labels must not be empty")
-        if not isinstance(value, dict):
-            raise ValueError("service_selector_labels must be an object")
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
-            key = _normalize_optional_string(raw_key)
-            field_value = _normalize_optional_string(raw_value)
-            if key is None or field_value is None:
-                raise ValueError("service_selector_labels must contain non-empty string keys and values")
-            if key in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
-                raise ValueError(f"metrics_config must not use high-cardinality selector label '{key}'")
-            normalized[key] = field_value
-        if not normalized:
-            raise ValueError("service_selector_labels must not be empty")
-        return normalized
+        return _normalize_selector_labels(value, metrics=True)
 
 
 class TempoTraceConfig(BaseModel):
@@ -207,6 +202,9 @@ class TempoTraceConfig(BaseModel):
 
 
 class ServiceRecord(BaseModel):
+    # Internal optimistic concurrency token, never accepted from API input.
+    _revision: datetime | str | None = PrivateAttr(default=None)
+
     service_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     base_url: str
@@ -221,21 +219,23 @@ class ServiceRecord(BaseModel):
     trace_config: TempoTraceConfig | None = None
     health: dict[str, Any] | None = None
 
+    @property
+    def _binding(self) -> tuple[str, str, str]:
+        return self.base_url, self.environment, self.auth_mode
+
+    def _check_revision(self, revision: datetime | str | None, binding: tuple[str, str, str]) -> None:
+        # Legacy Redis payloads have no revision. Always verify the target too.
+        if self._revision != revision or self._binding != binding:
+            raise _ServiceChangedError("The service changed during this request. Reload and retry.")
+
     @field_validator("service_id", "name", "environment", "auth_mode", mode="before")
     @classmethod
     def _strip_required_strings(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
-        return normalized
+        return _required_string(value)
 
     @field_validator("base_url", mode="before")
     @classmethod
     def _normalize_base_url(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("base_url must be a string")
         return normalize_base_url(value)
 
     @field_validator("tags", mode="before")
@@ -268,11 +268,11 @@ class ServiceRecord(BaseModel):
 
 class CreateServiceRequest(BaseModel):
     service_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=255)
     base_url: str
-    environment: str = Field(min_length=1)
+    environment: str = Field(min_length=1, max_length=128)
     tags: list[str] = Field(default_factory=list)
-    auth_mode: str = Field(min_length=1)
+    auth_mode: str = Field(min_length=1, max_length=64)
     log_config: LokiLogConfig | None = None
     metrics_config: PrometheusMetricsConfig | None = None
     trace_config: TempoTraceConfig | None = None
@@ -302,11 +302,11 @@ class CreateServiceRequest(BaseModel):
 
 
 class UpdateServiceRequest(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=255)
     base_url: str | None = None
-    environment: str | None = None
+    environment: str | None = Field(default=None, max_length=128)
     tags: list[str] | None = None
-    auth_mode: str | None = None
+    auth_mode: str | None = Field(default=None, max_length=64)
     status: ServiceStatus | None = None
     log_config: LokiLogConfig | None = None
     metrics_config: PrometheusMetricsConfig | None = None
@@ -374,16 +374,21 @@ def _gateway_service_name_fingerprint(value: str) -> str:
 
 
 def _gateway_unique_service_names(records: list[ServiceRecord]) -> dict[str, str]:
-    base_names = {record.service_id: _gateway_safe_service_name(record.service_id) or "service" for record in records}
-    name_counts = Counter(base_names.values())
-    return {
-        service_id: (
-            base_name
-            if name_counts[base_name] == 1 and _gateway_safe_service_name(service_id)
-            else f"{base_name}-{_gateway_service_name_fingerprint(service_id)}"
-        )
-        for service_id, base_name in base_names.items()
-    }
+    slugs = {record.service_id: _gateway_safe_service_name(record.service_id) for record in records}
+    counts = Counter(slug or "service" for slug in slugs.values())
+    # Reserve unambiguous slugs first, even when they look like generated names.
+    names = {key: slug for key, slug in slugs.items() if slug and counts[slug] == 1}
+    used = set(names.values())
+    for service_id in sorted(slugs.keys() - names.keys()):
+        candidate = f"{slugs[service_id] or 'service'}-{_gateway_service_name_fingerprint(service_id)}"
+        name = candidate
+        suffix = 2
+        while name in used:
+            name = f"{candidate}-{suffix}"
+            suffix += 1
+        names[service_id] = name
+        used.add(name)
+    return names
 
 
 def _gateway_service_status(record: ServiceRecord) -> str:
@@ -425,6 +430,8 @@ def gateway_service_exports_from_records(records: list[ServiceRecord]) -> list[G
 
 
 def normalize_base_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise ValueError("base_url must be a string")
     stripped = url.strip()
     if not stripped:
         raise ValueError("base_url must not be empty")
@@ -461,6 +468,10 @@ class DuplicateServiceError(Exception):
     pass
 
 
+class _ServiceChangedError(Exception):
+    pass
+
+
 class ServiceNotFoundError(Exception):
     pass
 
@@ -483,12 +494,10 @@ def _default_async_client_factory(timeout_seconds: float) -> httpx.AsyncClient:
 
 DEFAULT_CAPABILITY_REFRESH_ALLOWED_HOSTS = (
     ".svc.local",
-    ".svc.cluster.local",
     ".cluster.local",
     ".example.com",
     ".example.net",
     ".example.org",
-    ".example.test",
     ".invalid",
     ".test",
 )
@@ -543,6 +552,13 @@ class StudioOutboundUrlPolicy:
         if pattern.startswith("."):
             return hostname.endswith(pattern)
         return hostname == pattern
+
+
+def _validate_service_url(service: ServiceRecord, policy: StudioOutboundUrlPolicy) -> None:
+    try:
+        policy.validate_url(service.base_url, label=f"Service '{service.service_id}' base_url")
+    except OutboundUrlPolicyError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 class HttpCapabilityFetcher:
@@ -616,96 +632,119 @@ class ServiceRegistryStore(Protocol):
 
     async def get(self, service_id: str) -> ServiceRecord | None: ...
 
-    async def update(self, service_id: str, record: ServiceRecord) -> ServiceRecord: ...
+    async def update(
+        self, service_id: str, record: ServiceRecord, *, expected: ServiceRecord | None = None
+    ) -> ServiceRecord: ...
 
     async def delete(self, service_id: str) -> None: ...
 
 
+def _decode_members(values: set[Any]) -> set[str]:
+    return {value.decode() if isinstance(value, bytes) else str(value) for value in values}
+
+
 class RedisServiceRegistryStore:
-    def __init__(self, redis: Any, *, prefix: str = "studio:services") -> None:
+    def __init__(self, redis: Any, *, prefix: str = "studio:services", health_prefix: str = "studio:health") -> None:
         self._redis = redis
         self._prefix = prefix
+        self._health_prefix = health_prefix
 
-    async def create(self, record: ServiceRecord) -> ServiceRecord:
-        await self._create_record(record)
+    @staticmethod
+    def _decode_record(raw: str | bytes) -> ServiceRecord:
+        payload = json.loads(raw)
+        record = ServiceRecord.model_validate(payload)
+        record._revision = payload.get("_revision")
         return record
 
+    async def create(self, record: ServiceRecord) -> ServiceRecord:
+        return await self._write_record(record.service_id, record, create=True)
+
     async def list_records(self) -> list[ServiceRecord]:
-        service_ids = sorted(self._decode_members(await self._redis.smembers(self._all_key())))
+        service_ids = sorted(_decode_members(await self._redis.smembers(self._all_key())))
         if not service_ids:
             return []
         payloads = await self._redis.mget([self._record_key(service_id) for service_id in service_ids])
-        items = [
-            ServiceRecord.model_validate_json(payload.decode() if isinstance(payload, bytes) else payload)
-            for payload in payloads
-            if payload is not None
-        ]
+        items = [self._decode_record(payload) for payload in payloads if payload is not None]
         items.sort(key=lambda item: (item.environment, item.name.lower(), item.service_id))
         return items
 
     async def get(self, service_id: str) -> ServiceRecord | None:
         raw = await self._redis.get(self._record_key(service_id))
-        if raw is None:
-            return None
-        payload = raw.decode() if isinstance(raw, bytes) else raw
-        return ServiceRecord.model_validate_json(payload)
+        return self._decode_record(raw) if raw is not None else None
 
-    async def update(self, service_id: str, record: ServiceRecord) -> ServiceRecord:
-        existing = await self.get(service_id)
-        if existing is None:
-            raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+    async def update(
+        self, service_id: str, record: ServiceRecord, *, expected: ServiceRecord | None = None
+    ) -> ServiceRecord:
+        return await self._write_record(service_id, record, create=False, expected=expected)
 
-        conflict_service_id = await self._get_env_url_owner(record.environment, record.base_url)
-        if conflict_service_id is not None and conflict_service_id != service_id:
-            raise DuplicateServiceError(
-                "A service is already registered for "
-                f"environment '{record.environment}' and base_url '{record.base_url}'."
-            )
+    async def _write_record(
+        self, service_id: str, record: ServiceRecord, *, create: bool, expected: ServiceRecord | None = None
+    ) -> ServiceRecord:
+        key = self._record_key(service_id)
+        owner_key = self._env_url_key(record.environment, record.base_url)
+        revision = uuid4().hex
+        payload = json.dumps(record.model_dump(mode="json") | {"_revision": revision})
 
-        await self._write_record(record)
-        previous_env_url_key = self._env_url_key(existing.environment, existing.base_url)
-        next_env_url_key = self._env_url_key(record.environment, record.base_url)
-        if previous_env_url_key != next_env_url_key:
-            await self._redis.delete(previous_env_url_key)
+        async def write(pipe: Any) -> None:
+            raw = await pipe.get(key)
+            if create and raw is not None:
+                raise DuplicateServiceError(f"Service '{service_id}' is already registered.")
+            if not create and raw is None:
+                raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+            existing = self._decode_record(raw) if raw is not None else None
+            if expected is not None and existing is not None:
+                expected._check_revision(existing._revision, existing._binding)
+            owner = await self._get_env_url_owner(record.environment, record.base_url, pipe=pipe)
+            if owner is not None and owner != service_id:
+                raise DuplicateServiceError(
+                    "A service is already registered for "
+                    f"environment '{record.environment}' and base_url '{record.base_url}'."
+                )
+
+            previous_key = None
+            if existing is not None:
+                previous_key = await self._owned_key(pipe, existing, except_key=owner_key)
+            pipe.multi()
+            pipe.set(key, payload)
+            pipe.sadd(self._all_key(), service_id)
+            pipe.set(owner_key, service_id)
+            if previous_key:
+                pipe.delete(previous_key)
+            if existing is None or existing._binding != record._binding:
+                pipe.delete(f"{self._health_prefix}:{service_id}")
+
+        # WATCH retries the checks if a competing writer claims either key.
+        await self._redis.transaction(write, key, owner_key)
+        record._revision = revision
         return record
 
     async def delete(self, service_id: str) -> None:
-        existing = await self.get(service_id)
-        if existing is None:
-            raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+        key = self._record_key(service_id)
 
-        await self._redis.delete(self._record_key(service_id))
-        await self._redis.delete(self._env_url_key(existing.environment, existing.base_url))
-        await self._redis.srem(self._all_key(), service_id)
+        async def remove(pipe: Any) -> None:
+            raw = await pipe.get(key)
+            if raw is None:
+                raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+            owner_key = await self._owned_key(pipe, self._decode_record(raw))
+            pipe.multi()
+            pipe.delete(key, f"{self._health_prefix}:{service_id}")
+            if owner_key:
+                pipe.delete(owner_key)
+            pipe.srem(self._all_key(), service_id)
 
-    async def _write_record(self, record: ServiceRecord) -> None:
-        await self._redis.set(self._record_key(record.service_id), record.model_dump_json())
-        await self._redis.sadd(self._all_key(), record.service_id)
-        await self._redis.set(self._env_url_key(record.environment, record.base_url), record.service_id)
+        await self._redis.transaction(remove, key)
 
-    async def _create_record(self, record: ServiceRecord) -> None:
-        record_key = self._record_key(record.service_id)
-        env_url_key = self._env_url_key(record.environment, record.base_url)
-        record_reserved = await self._redis.set(record_key, record.model_dump_json(), nx=True)
-        if not record_reserved:
-            raise DuplicateServiceError(f"Service '{record.service_id}' is already registered.")
+    async def _owned_key(self, pipe: Any, existing: ServiceRecord, *, except_key: str | None = None) -> str | None:
+        key = self._env_url_key(existing.environment, existing.base_url)
+        if key == except_key:
+            return None
+        await pipe.watch(key)
+        owner = await self._get_env_url_owner(existing.environment, existing.base_url, pipe=pipe)
+        return key if owner == existing.service_id else None
 
-        env_url_reserved = await self._redis.set(env_url_key, record.service_id, nx=True)
-        if not env_url_reserved:
-            await self._redis.delete(record_key)
-            raise DuplicateServiceError(
-                "A service is already registered for "
-                f"environment '{record.environment}' and base_url '{record.base_url}'."
-            )
-
-        try:
-            await self._redis.sadd(self._all_key(), record.service_id)
-        except Exception:
-            await self._redis.delete(record_key, env_url_key)
-            raise
-
-    async def _get_env_url_owner(self, environment: str, normalized_base_url: str) -> str | None:
-        raw = await self._redis.get(self._env_url_key(environment, normalized_base_url))
+    async def _get_env_url_owner(self, environment: str, normalized_base_url: str, *, pipe: Any = None) -> str | None:
+        client = self._redis if pipe is None else pipe
+        raw = await client.get(self._env_url_key(environment, normalized_base_url))
         if raw is None:
             return None
         return raw.decode() if isinstance(raw, bytes) else str(raw)
@@ -718,13 +757,6 @@ class RedisServiceRegistryStore:
 
     def _env_url_key(self, environment: str, normalized_base_url: str) -> str:
         return f"{self._prefix}:by-env-url:{environment}:{normalized_base_url}"
-
-    @staticmethod
-    def _decode_members(values: set[Any]) -> set[str]:
-        decoded: set[str] = set()
-        for value in values:
-            decoded.add(value.decode() if isinstance(value, bytes) else str(value))
-        return decoded
 
 
 class ServiceRegistryService:
@@ -778,13 +810,19 @@ class ServiceRegistryService:
 
         data = existing.model_dump()
         data.update(changes)
-        if next_status is not None:
-            data["status"] = next_status
         updated = ServiceRecord.model_validate(data)
+        if updated._binding != existing._binding:
+            updated.capabilities = None
+            updated.last_seen_at = None
+            updated.health = None
+            if existing.status != ServiceStatus.DISABLED:
+                updated.status = ServiceStatus.REGISTERED
+        if next_status is not None:
+            updated.status = next_status
         if self._profile_store is not None:
             updated = await self._profile_store.record(updated, strict=True)
         self._validate_record_outbound_urls(updated)
-        saved = await self._store.update(normalized_service_id, updated)
+        saved = await self._store.update(normalized_service_id, updated, expected=existing)
         if self._search_indexer is not None:
             await self._search_indexer.upsert_service_document(saved)
         return saved
@@ -810,12 +848,15 @@ class ServiceRegistryService:
             await self._search_indexer.delete_service_document(normalized_service_id)
 
     async def refresh_service(self, service_id: str) -> ServiceRecord:
-        _, capability_document = await self.fetch_capability_document(service_id)
-        return await self.store_capability_document(service_id, capability_document, mark_healthy=True)
+        existing, capability_document = await self.fetch_capability_document(service_id)
+        return await self.store_capability_document(existing, capability_document, mark_healthy=True)
 
     async def fetch_capability_document(self, service_id: str) -> tuple[ServiceRecord, CapabilityDocument]:
         normalized_service_id = service_id.strip()
         existing = await self.get_service(normalized_service_id)
+        return existing, await self._fetch_for_record(existing)
+
+    async def _fetch_for_record(self, existing: ServiceRecord) -> CapabilityDocument:
         try:
             access = self._reads.for_record(existing)
             if access:
@@ -826,17 +867,15 @@ class ServiceRegistryService:
                 capability_document = await self._capability_fetcher.fetch(existing.base_url)
         except _ReadDenied:
             raise CapabilityRefreshError("Protected capability read denied. Check the service binding.") from None
-        return existing, capability_document
+        return capability_document
 
     async def store_capability_document(
         self,
-        service_id: str,
+        existing: ServiceRecord,
         capability_document: CapabilityDocument,
         *,
         mark_healthy: bool,
     ) -> ServiceRecord:
-        normalized_service_id = service_id.strip()
-        existing = await self.get_service(normalized_service_id)
         refreshed = existing.model_copy(
             update={
                 "capabilities": capability_document.model_dump(mode="json"),
@@ -848,10 +887,23 @@ class ServiceRegistryService:
                 else existing.status,
             }
         )
-        saved = await self._store.update(normalized_service_id, refreshed)
+        saved = await self._store.update(existing.service_id, refreshed, expected=existing)
         if self._search_indexer is not None:
             await self._search_indexer.upsert_service_document(saved)
         return saved
+
+
+class _RegistryRoute(APIRoute):
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        # ASGI decodes %2F before routing. Match the original segments so a
+        # service like "orders/health" stays distinct from the health endpoint.
+        raw_path = scope.get("raw_path")
+        if not raw_path or b"%2f" not in raw_path.lower():
+            return super().matches(scope)
+        match, child = super().matches({**scope, "path": raw_path.decode("utf-8", errors="replace")})
+        if match != Match.NONE and "service_id" in child["path_params"]:
+            child["path_params"]["service_id"] = unquote(child["path_params"]["service_id"])
+        return match, child
 
 
 def create_service_registry_router(
@@ -860,7 +912,7 @@ def create_service_registry_router(
     health_service: StudioHealthRefreshService | None = None,
     prefix: str = "/studio/services",
 ) -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(route_class=_RegistryRoute)
 
     async def attach_health(record: ServiceRecord) -> ServiceRecord:
         if health_service is None:
@@ -877,21 +929,22 @@ def create_service_registry_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    async def list_with_health() -> list[ServiceRecord]:
+        services = await service_registry.list_services()
+        return await health_service.build_service_records(services) if health_service is not None else services
+
     @router.get(prefix, response_model=ServiceListResponse)
     async def list_services() -> ServiceListResponse:
-        services = await service_registry.list_services()
-        if health_service is not None:
-            services = await health_service.build_service_records(services)
+        services = await list_with_health()
         return ServiceListResponse(count=len(services), services=services)
 
     @router.get("/studio/gateway/services", response_model=GatewayServiceExportResponse)
     async def list_gateway_services() -> GatewayServiceExportResponse:
-        services = await service_registry.list_services()
-        if health_service is not None:
-            services = await health_service.build_service_records(services)
+        services = await list_with_health()
         exports = gateway_service_exports_from_records(services)
         return GatewayServiceExportResponse(count=len(exports), services=exports)
 
+    @router.get(f"{prefix}" + "/{service_id}/record", response_model=ServiceRecord)
     @router.get(f"{prefix}" + "/{service_id}", response_model=ServiceRecord)
     async def get_service(service_id: str) -> ServiceRecord:
         try:
@@ -907,7 +960,7 @@ def create_service_registry_router(
             return await attach_health(updated)
         except ServiceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except DuplicateServiceError as exc:
+        except (DuplicateServiceError, _ServiceChangedError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -925,11 +978,13 @@ def create_service_registry_router(
         try:
             refreshed = await service_registry.refresh_service(service_id)
             if health_service is not None:
-                await health_service.refresh_health(service_id, use_cached_capabilities=True)
+                await health_service.refresh_health(service_id, refreshed=refreshed)
                 refreshed = await health_service.build_service_record(refreshed)
             return refreshed
         except ServiceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except _ServiceChangedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except CapabilityRefreshError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 

@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { fetchCockpit } from "../api";
-import { duration, isFresh, latestMetric } from "../cockpit-evidence";
+import { duration, isFresh, latestMetric, zonedTime } from "../cockpit-evidence";
 import { Link } from "../scoped-link";
 import { useStudioServices } from "../services-context";
 import type {
   CockpitResponse,
   ServiceRecord,
+  StudioMetricPoint,
   StudioMetricSeries,
 } from "../types";
 import {
@@ -43,19 +44,15 @@ function Trend({
   const items = series.filter((item) => item.metric === metric);
   const start = Date.parse(from),
     end = Date.parse(to);
-  const samples = items
-    .flatMap((item) => item.points)
-    .filter(
-      (p) =>
-        p.value !== null &&
-        Number.isFinite(p.value) &&
-        p.value >= 0 &&
-        Date.parse(p.timestamp) >= start &&
-        Date.parse(p.timestamp) <= end,
-    );
+  function validSample(point: StudioMetricPoint): point is StudioMetricPoint & { value: number } {
+    const time = Date.parse(point.timestamp);
+    return point.value !== null && Number.isFinite(point.value) &&
+      point.value >= 0 && time >= start && time <= end;
+  }
+  const samples = items.flatMap((item) => item.points).filter(validSample);
   if (!samples.length || start >= end)
     return <p>{label}: No samples reported.</p>;
-  const max = Math.max(0.01, ...samples.map((p) => p.value!));
+  const max = Math.max(0.01, ...samples.map((p) => p.value));
   return (
     <figure className="cockpit-trend">
       <figcaption>
@@ -72,18 +69,11 @@ function Trend({
           let previousTime = 0;
           const path = item.points
             .map((p) => {
-              const time = Date.parse(p.timestamp);
-              if (
-                p.value === null ||
-                !Number.isFinite(p.value) ||
-                p.value < 0 ||
-                time < start ||
-                time > end ||
-                !Number.isFinite(time)
-              ) {
+              if (!validSample(p)) {
                 pen = false;
                 return "";
               }
+              const time = Date.parse(p.timestamp);
               if (time - previousTime > 45_000) pen = false;
               const d = `${pen ? "L" : "M"}${8 + ((time - start) / (end - start)) * 304},${65 - (p.value / max) * 52}`;
               pen = true;
@@ -100,14 +90,7 @@ function Trend({
                 strokeWidth="2"
               />
               {item.points
-                .filter(
-                  (p) =>
-                    p.value !== null &&
-                    Number.isFinite(p.value) &&
-                    p.value >= 0 &&
-                    Date.parse(p.timestamp) >= start &&
-                    Date.parse(p.timestamp) <= end,
-                )
+                .filter(validSample)
                 .map((p, i) => (
                   <circle
                     key={i}
@@ -115,7 +98,7 @@ function Trend({
                       8 +
                       ((Date.parse(p.timestamp) - start) / (end - start)) * 304
                     }
-                    cy={65 - (p.value! / max) * 52}
+                    cy={65 - (p.value / max) * 52}
                     r="1.5"
                     fill="var(--studio-secondary-strong)"
                   />
@@ -147,6 +130,10 @@ function ServiceEvidence({
   const path = `/services/${encodeURIComponent(service.service_id)}`;
   const fresh =
     !!data && isFresh(data.reported_at, now, data.stale_after_seconds);
+  const pressureSourceFresh =
+    fresh &&
+    ["fresh", "partial"].includes(data.sources.pressure.state) &&
+    isFresh(data.sources.pressure.reported_at, now, data.stale_after_seconds);
   const workerSourceFresh =
     fresh &&
     data.sources.workers.state === "fresh" &&
@@ -188,6 +175,7 @@ function ServiceEvidence({
                 <span className="cockpit-state">
                   {source.state === "fresh" &&
                   (!fresh ||
+                    (name === "pressure" && !pressureSourceFresh) ||
                     (name === "workers" && !workerSourceFresh) ||
                     (source.reported_at &&
                       !isFresh(
@@ -222,7 +210,7 @@ function ServiceEvidence({
             <div className="cockpit-grid">
               {data.queues.map((queue) => {
                 const current =
-                  fresh &&
+                  pressureSourceFresh &&
                   queue.freshness === "fresh" &&
                   isFresh(queue.observed_at, now, data.stale_after_seconds);
                 return (
@@ -355,7 +343,7 @@ function ServiceEvidence({
                     {worker.active_leases.length ? (
                       worker.active_leases.map((lease, index) => {
                         const expired =
-                          lease.expired || Date.parse(lease.expires_at) <= now;
+                          lease.expired || zonedTime(lease.expires_at) <= now;
                         return (
                           <div
                             className="cockpit-lease"
@@ -511,7 +499,7 @@ function ServiceEvidence({
                     </strong>
                     <span>
                       {signal.severity} ·{" "}
-                      {fresh &&
+                      {pressureSourceFresh &&
                       signal.freshness === "fresh" &&
                       isFresh(signal.observed_at, now, data.stale_after_seconds)
                         ? "fresh"
@@ -557,10 +545,7 @@ export function QueueWorkerPage() {
   const [now, setNow] = useState(Date.now());
   const scope = `${environment}:${selected}:${ids}`;
   const [loadedScope, setLoadedScope] = useState("");
-  const visibleReads = useMemo(
-    () => (loadedScope === scope ? reads : {}),
-    [loadedScope, scope, reads],
-  );
+  const visibleReads: Record<string, Read> = loadedScope === scope ? reads : {};
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNow(Date.now());
@@ -656,7 +641,7 @@ export function QueueWorkerPage() {
         </select>
       </label>
       <div className="studio-metrics-grid studio-metrics-grid--3">
-        <MetricCard label="Scoped services" value={String(services.length)} />
+        <MetricCard label="Scoped services" value={state.updatedAt ? String(services.length) : "Unknown"} />
         <MetricCard label="Snapshots read" value={String(successful)} />
         <MetricCard label="Service reads unavailable" value={String(failed)} />
       </div>

@@ -25,7 +25,7 @@ from .logs import (
     StudioLogProviderNotConfiguredError,
     StudioLogQuery,
 )
-from .registry import ServiceNotFoundError, ServiceRecord, ServiceRegistryService
+from .registry import ServiceNotFoundError, ServiceRecord, ServiceRegistryService, _decode_members
 
 if TYPE_CHECKING:
     from .events import StudioControlPlaneEvent, StudioEventStore
@@ -463,7 +463,11 @@ class StudioSearchService(StudioSearchIndexer):
             status=service.status.value if hasattr(service.status, "value") else str(service.status),
             health_status=health_status
             if health_status is not None
-            else (existing.health_status if existing else None),
+            else (
+                existing.health_status
+                if existing and (existing.base_url, existing.environment, existing.auth_mode) == service._binding
+                else None
+            ),
             base_url=service.base_url,
             auth_mode=service.auth_mode,
             last_seen_at=_isoformat(service.last_seen_at),
@@ -939,13 +943,6 @@ def _paginate_service_documents(
 
 def _task_document_id(service_id: str, task_id: str) -> str:
     return _encode_cursor({"service_id": service_id, "task_id": task_id})
-
-
-def _decode_members(values: set[Any]) -> set[str]:
-    decoded: set[str] = set()
-    for value in values:
-        decoded.add(value.decode() if isinstance(value, bytes) else str(value))
-    return decoded
 
 
 def _normalize_optional_string(value: Any) -> str | None:

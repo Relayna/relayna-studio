@@ -363,12 +363,11 @@ async def test_discovery_keeps_manual_profile_when_network_fails(monkeypatch):
     assert len(profiles) == 1 and profiles[0]["schema_source"] == "configured"
     assert len(errors) == 2
     assert "connection" in errors[0] and "SDK" in errors[1]
-    bridge.openapi = AsyncMock(return_value=document())
     imported["config"]["traffic"]["journeys"][0]["requestEncoding"] = "form"
     doc = document()
     content = doc["paths"]["/translations"]["post"]["requestBody"]["content"]
     content["application/x-www-form-urlencoded"] = content.pop("application/json")
-    bridge.openapi.return_value = doc
+    bridge.openapi = AsyncMock(return_value=doc)
     profiles, errors = await bridge.resolved_profiles("service", SimpleNamespace(environment="staging"))
     assert len(profiles) == 1 and "non-null scalar" in errors[0]
 
@@ -440,5 +439,7 @@ def test_nested_allof_references_are_flattened_without_closing_each_branch():
 
 
 def test_composition_work_is_bounded():
+    parts = [{"type": "object"} for _ in range(999)]
+    assert _request_schema(document({"allOf": parts}), JOURNEY)["type"] == "object"
     with pytest.raises(ValueError, match="1000 fields"):
-        _request_schema(document({"allOf": [{"type": "object"} for _ in range(1001)]}), JOURNEY)
+        _request_schema(document({"allOf": [*parts, {"type": "object"}]}), JOURNEY)

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import fakeredis.aioredis
 import httpx
 import pytest
 from fastapi import FastAPI
 from relayna_studio._operator_auth import _install_operator_auth
+from relayna_studio.app import StudioRuntime
 from relayna_studio.audit_context import current_actor_user_id
 from relayna_studio.config import StudioBackendSettings
 
@@ -14,12 +15,12 @@ TOKEN = "op_live_" + "test-operator-token-" * 3
 
 
 @pytest.fixture
-def operator(monkeypatch):
+def operator():
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    monkeypatch.setattr("relayna_studio.app.get_studio_runtime", lambda app: SimpleNamespace(redis=redis))
 
-    def make(token=TOKEN):
+    def make(token=TOKEN, *, app_state_key="studio"):
         app = FastAPI()
+        setattr(app.state, app_state_key, Mock(spec=StudioRuntime, redis=redis))
 
         @app.get("/studio/services")
         @app.post("/studio/services")
@@ -29,7 +30,11 @@ def operator(monkeypatch):
         _install_operator_auth(
             app,
             StudioBackendSettings(
-                redis_url="redis://test", auth_mode="operator", operator_token=token, session_cookie_secure=False
+                redis_url="redis://test",
+                auth_mode="operator",
+                operator_token=token,
+                session_cookie_secure=False,
+                app_state_key=app_state_key,
             ),
         )
         return app
@@ -38,9 +43,11 @@ def operator(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_token_login_csrf_logout_and_bearer(operator):
+@pytest.mark.parametrize("app_state_key", ["studio", "custom_runtime"])
+async def test_token_login_csrf_logout_and_bearer(operator, app_state_key):
     make, redis = operator
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=make()), base_url="http://studio.test") as client:
+    app = make(app_state_key=app_state_key)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://studio.test") as client:
         denied = await client.get("/studio/auth/session")
         assert denied.status_code == 401 and denied.json()["auth_mode"] == "operator"
         assert (await client.get("/studio/auth/config")).json()["auth_mode"] == "operator"

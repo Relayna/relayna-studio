@@ -912,6 +912,10 @@ actions and for submissions, questions and conversation messages.
 
 1. Match the service, environment and task ID. Check the current prompt,
    deadline and revision before choosing **Approve** or **Deny**.
+   If history and latest status disagree about the request, Studio shows
+   **State unknown** and withholds both decisions. Reload to check again.
+   When the backend supports prompt checks, Studio also verifies the
+   reviewed text against the live prompt before dispatch.
    Approval may authorize a real external write. **Request cancellation**
    asks the worker to stop. A remote job or request may still finish.
 2. Review the consequence and type the task ID to confirm. A changed event,

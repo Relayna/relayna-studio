@@ -5,9 +5,10 @@ repository.
 
 Steps:
 
-1. Determine the latest release tag using local tags only:
+1. Set `BASE_TAG` to the latest local Studio release tag. Report a missing
+   base if there are no matching tags:
 
-       git tag -l 'v*' --sort=-v:refname | head -n1
+       git tag -l 'studio-v*' --sort=-v:refname | head -n1
 
 2. Set `TARGET` to the current commit SHA:
 

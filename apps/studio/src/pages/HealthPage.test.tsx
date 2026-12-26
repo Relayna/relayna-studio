@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { StudioDiagnosticReport } from "../types";
@@ -72,8 +72,9 @@ describe("Studio Health and Integration Doctor", () => {
     await waitFor(() => expect(mocks.doctor).toHaveBeenCalledWith("payments"));
     fireEvent.change(screen.getByLabelText("Service & environment"), { target: { value: "staging" } });
     expect(await screen.findByText("metrics evidence description")).toBeInTheDocument();
-    resolveFirst(report("indexed_events", "empty", "payments"));
-    await waitFor(() => expect(screen.queryByText("indexed_events evidence description")).not.toBeInTheDocument());
+    await act(async () => resolveFirst(report("indexed_events", "empty", "payments")));
+    expect(screen.getByText("metrics evidence description")).toBeInTheDocument();
+    expect(screen.queryByText("indexed_events evidence description")).not.toBeInTheDocument();
   });
 
   it("shows registry absence, failures and out-of-scope selection honestly", async () => {
@@ -107,14 +108,20 @@ describe("Studio Health and Integration Doctor", () => {
 
 it("renders zero, fractional values and timestamp evidence without hiding them", async () => {
   const evidence = report("custom_source", "ok", "payments");
-  evidence.checks[0] = { ...evidence.checks[0], value: 0, unit: "seconds", checked_at: timestamp, last_successful_at: timestamp, evidence_at: timestamp };
+  const checked = "2026-10-26T09:59:00Z";
+  const successful = "2026-10-26T09:58:00Z";
+  const observed = "2026-10-26T09:57:00Z";
+  evidence.checks[0] = { ...evidence.checks[0], value: 0, unit: "seconds", checked_at: checked, last_successful_at: successful, evidence_at: observed };
   evidence.checks.push({ ...evidence.checks[0], source: "ingestion_lag", value: 1.25 });
   mocks.doctor.mockResolvedValue(evidence);
   mount("/health?service_id=payments");
-  expect(await screen.findByText("custom_source")).toBeInTheDocument();
-  expect(screen.getByText("0")).toBeInTheDocument();
+  const heading = await screen.findByRole("heading", { name: "custom_source" });
+  const check = within(heading.closest("article")!);
+  expect(check.getByText("0")).toBeInTheDocument();
   expect(screen.getByText("1.3")).toBeInTheDocument();
-  expect(screen.getAllByText(/10\/26\/2026|26\/10\/2026|Oct 26/).length).toBeGreaterThan(1);
+  for (const [label, time] of [["Last check", checked], ["Last success", successful], ["Evidence time", observed]]) {
+    expect(check.getByText(label).nextElementSibling?.textContent).toBe(new Date(time).toLocaleString());
+  }
 });
 
 it.each([new Error("Evidence failed"), "unstructured"])("shows service evidence failures (%s)", async (failure) => {

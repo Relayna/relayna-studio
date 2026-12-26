@@ -4,10 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ReliabilityPage } from "./ReliabilityPage";
 import * as api from "../api";
 
-const state = vi.hoisted(() => ({ isAdmin: true }));
+const state = vi.hoisted(() => ({ isAdmin: true, environment: "production" }));
 vi.mock("../auth-context", () => ({ useStudioAuth: () => state }));
 vi.mock("../services-context", () => ({ useStudioServices: () => ({ services: [
-  { service_id: "orders", name: "Orders", environment: "production", status: "active" },
+  { service_id: "orders", name: "Orders", environment: state.environment, status: "active" },
   { service_id: "test-orders", name: "Test Orders", environment: "staging", status: "active" },
 ] }) }));
 vi.mock("../api", () => ({ fetchReliabilityGoals: vi.fn(), createReliabilityGoal: vi.fn(), deleteReliabilityGoal: vi.fn(), exportReliabilityGoal: vi.fn(), previewReliabilityGoal: vi.fn() }));
@@ -15,7 +15,7 @@ const goal = { id: "g1", revision: "r1", created_at: "2026-10-25T10:00:00Z", ser
 const data = { configured: true, webhook_configured: true, email_configured: true, items: [{ goal, delivery: { received: 2, sent: 1, duplicates: 1, state: "duplicate", investigation_url: "/tasks/search?service_id=orders&environment=production&from=2026-10-24T10%3A00%3A00Z&to=2026-10-25T10%3A00%3A00Z" } }] };
 function mount() { return render(<MemoryRouter initialEntries={["/reliability?environment=production"]}><ReliabilityPage /></MemoryRouter>); }
 
-beforeEach(() => { vi.resetAllMocks(); state.isAdmin = true; vi.mocked(api.fetchReliabilityGoals).mockResolvedValue(data); });
+beforeEach(() => { vi.resetAllMocks(); state.isAdmin = true; state.environment = "production"; vi.mocked(api.fetchReliabilityGoals).mockResolvedValue(data); });
 describe("Reliability goals", () => {
   it("scopes goals and service options and presents missing evidence without zero", async () => {
     vi.mocked(api.previewReliabilityGoal).mockResolvedValue({ state: "no_data", value: null, eligible: null, good: null, detail: "No eligible work.", evaluated_at: "2026-10-25T12:00:00Z", from: "2026-10-24", to: "2026-10-25", investigation_url: "/tasks/search?service_id=orders&environment=production" });
@@ -33,6 +33,10 @@ describe("Reliability goals", () => {
     mount(); fireEvent.click(await screen.findByRole("button", { name: "Export rules & routing" }));
     expect(await screen.findByText("Deployment snippets (JSON / YAML compatible)")).toBeInTheDocument();
     expect(screen.getByText(/Saving a goal does not deploy rules/)).toBeInTheDocument();
+    vi.mocked(api.exportReliabilityGoal).mockRejectedValueOnce(new Error("Prometheus unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "Export rules & routing" }));
+    await screen.findByText(/Prometheus unavailable/);
+    expect(screen.queryByText(/Deployment snippets/)).not.toBeInTheDocument();
   });
   it("hides mutations for read-only users", async () => {
     state.isAdmin = false; mount(); await screen.findByText("Orders on time");
@@ -40,6 +44,32 @@ describe("Reliability goals", () => {
     expect(screen.queryByRole("button", { name: "Delete goal" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Preview evidence" })).toBeInTheDocument();
   });
+  it.each(["service", "environment"])("requires a new SDK isolation confirmation after changing the %s", async (change) => {
+    const page = () => <MemoryRouter initialEntries={["/reliability"]}><ReliabilityPage /></MemoryRouter>;
+    const view = render(page());
+    const service = await screen.findByLabelText("Registered service");
+    fireEvent.change(service, { target: { value: "orders" } });
+    fireEvent.change(screen.getByLabelText("Signal or objective"), { target: { value: "retry_activity" } });
+    const confirmation = screen.getByRole("checkbox");
+    fireEvent.click(confirmation);
+    expect(confirmation).toBeChecked();
+    const serviceId = change === "service" ? "test-orders" : "orders";
+    if (change === "service") {
+      fireEvent.change(service, { target: { value: serviceId } });
+    } else {
+      state.environment = "staging";
+      view.rerender(page());
+    }
+    expect(confirmation).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText("Goal name"), { target: { value: "Retry volume" } });
+    fireEvent.change(screen.getByLabelText("Owner"), { target: { value: "Orders" } });
+    fireEvent.change(screen.getByLabelText("Recipient emails, comma separated"), { target: { value: "orders@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save goal" }));
+    await waitFor(() => expect(api.createReliabilityGoal).toHaveBeenCalledWith(expect.objectContaining({
+      service_id: serviceId, environment: "staging", runtime_scope_confirmed: false,
+    })));
+  });
+
   it("creates with the registered environment and explicit owner recipients", async () => {
     vi.mocked(api.createReliabilityGoal).mockResolvedValue(goal); mount(); await screen.findByText("Define a goal");
     fireEvent.change(screen.getByLabelText("Registered service"), { target: { value: "orders" } });
@@ -61,7 +91,10 @@ it("reports storage and delivery setup gaps and supports refresh after a load er
   mount(); expect(await screen.findByText("Error: Database unavailable")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Refresh delivery status" }));
   expect(await screen.findByText(/PostgreSQL required/)).toBeInTheDocument();
-  expect(screen.getByText("No goals in this scope")).toBeInTheDocument();
+  expect(screen.queryByText("No goals in this scope")).not.toBeInTheDocument();
+  vi.mocked(api.fetchReliabilityGoals).mockResolvedValueOnce({ ...data, items: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh delivery status" }));
+  expect(await screen.findByText("No goals in this scope")).toBeInTheDocument();
 });
 it("lets an operator configure objective boundaries and sees creation errors", async () => {
   vi.mocked(api.createReliabilityGoal).mockRejectedValue(new Error("Invalid recipients"));

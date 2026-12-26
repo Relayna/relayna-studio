@@ -3,19 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildServicePayload, serviceToDraft } from "./api";
 import { App } from "./App";
-import type { ExecutionGraph, ServiceRecord } from "./types";
+import { jsonResponse } from "./test/json-response";
+import type { ExecutionGraph, ServiceMetricsConfig, ServiceRecord } from "./types";
 
 vi.mock("@xyflow/react", async () => {
   const React = await import("react");
 
   return {
-    Background: () => React.createElement("div", { "data-testid": "rf-background" }),
-    Controls: () => React.createElement("div", { "data-testid": "rf-controls" }),
-    MiniMap: () => React.createElement("div", { "data-testid": "rf-minimap" }),
-    Panel: ({ children }: { children: React.ReactNode }) =>
-      React.createElement("div", { "data-testid": "rf-panel" }, children),
-    ReactFlowProvider: ({ children }: { children: React.ReactNode }) =>
-      React.createElement("div", { "data-testid": "rf-provider" }, children),
+    Background: () => null,
+    Controls: () => null,
+    MiniMap: () => null,
+    Panel: ({ children }: { children: React.ReactNode }) => children,
+    ReactFlowProvider: ({ children }: { children: React.ReactNode }) => children,
     ReactFlow: ({
       children,
       edges,
@@ -45,21 +44,9 @@ vi.mock("@xyflow/react", async () => {
   };
 });
 
-type MockServiceRecord = {
-  service_id: string;
-  name: string;
-  base_url: string;
-  environment: string;
-  tags: string[];
-  auth_mode: string;
-  status: "registered" | "healthy" | "unavailable" | "disabled";
-  capabilities?: Record<string, unknown> | null;
-  last_seen_at?: string | null;
-  log_config?: Record<string, unknown> | null;
-  metrics_config?: Record<string, unknown> | null;
-  trace_config?: Record<string, unknown> | null;
-  health?: Record<string, unknown> | null;
-};
+type PartialServiceFields = "log_config" | "metrics_config" | "trace_config" | "health";
+type MockServiceRecord = Omit<ServiceRecord, PartialServiceFields> &
+  Partial<Record<PartialServiceFields, Record<string, unknown> | null>>;
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -84,9 +71,7 @@ class MockEventSource {
   }
 
   emit(type: string, data: unknown) {
-    const listeners = this.listeners.get(type) || [];
-    const event = { data: JSON.stringify(data) } as MessageEvent<string>;
-    listeners.forEach((listener) => listener(event));
+    this.emitRaw(type, JSON.stringify(data));
   }
 
   emitRaw(type: string, data: string) {
@@ -94,13 +79,6 @@ class MockEventSource {
     const event = { data } as MessageEvent<string>;
     listeners.forEach((listener) => listener(event));
   }
-}
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
 }
 
 function adminSessionResponse() {
@@ -127,6 +105,63 @@ function isoToLocalDateTime(value: string) {
   return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
 }
 
+async function checkManualWindow(
+  label: "Service log" | "Service event" | "Task log",
+  reload: string,
+  path: string,
+  from: string,
+  to: string,
+) {
+  fireEvent.change(screen.getByLabelText(label + " window mode"), { target: { value: "manual" } });
+  await waitFor(() => expect(screen.getByLabelText(label + " from")).toBeEnabled());
+  const localFrom = isoToLocalDateTime(from);
+  const localTo = isoToLocalDateTime(to);
+  fireEvent.change(screen.getByLabelText(label + " from"), { target: { value: localFrom } });
+  fireEvent.change(screen.getByLabelText(label + " to"), { target: { value: localTo } });
+  await waitFor(() => {
+    expect(screen.getByLabelText(label + " from")).toHaveValue(localFrom);
+    expect(screen.getByLabelText(label + " to")).toHaveValue(localTo);
+  });
+
+  const beforeReload = fetchMock.mock.calls.length;
+  fireEvent.click(screen.getByRole("button", { name: reload }));
+  await waitFor(() => {
+    const windows = getRequests(beforeReload)
+      .filter((url) => url.pathname === path)
+      .map(({ searchParams }) => [searchParams.get("from"), searchParams.get("to")]);
+    expect(windows).toContainEqual([new Date(from).toISOString(), new Date(to).toISOString()]);
+  });
+}
+
+async function checkQuickWindow(label: string, path: string) {
+  const beforeChange = fetchMock.mock.calls.length;
+  fireEvent.change(screen.getByLabelText(label + " window mode"), { target: { value: "15m" } });
+  await waitFor(() => {
+    const durations = getRequests(beforeChange)
+      .filter((url) => url.pathname === path)
+      .map(({ searchParams }) => Date.parse(searchParams.get("to") ?? "") - Date.parse(searchParams.get("from") ?? ""));
+    expect(durations).toContain(15 * 60 * 1000);
+  });
+}
+
+function deferFirstLogRequest(path: string, detail: string) {
+  const baseImpl = fetchMock.getMockImplementation()!;
+  let calls = 0;
+  let resolveFirst!: (response: Response) => void;
+  const first = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+  fetchMock.mockImplementation(async (input, init) => {
+    if (String(input).startsWith(path + "?") && (init?.method || "GET") === "GET") {
+      calls += 1;
+      return calls === 1 ? first : jsonResponse({ detail }, 502);
+    }
+    return baseImpl(input, init);
+  });
+  return {
+    get calls() { return calls; },
+    resolveEmpty: () => resolveFirst(jsonResponse({ count: 0, items: [], next_cursor: null })),
+  };
+}
+
 function serviceListResponse(services: MockServiceRecord[]) {
   return jsonResponse({ count: services.length, services });
 }
@@ -140,7 +175,7 @@ function buildMockService(): MockServiceRecord {
     tags: ["core", "money"],
     auth_mode: "internal_network",
     status: "registered",
-    capabilities: { supported_routes: ["status.latest", "workflow.topology", "broker.dlq.messages", "failed_tasks.investigate", "failed_tasks.uninvestigate", "failed_tasks.retry", "failed_tasks.delete"] },
+    capabilities: { supported_routes: ["status.latest", "workflow.topology", "broker.dlq.messages", "failed_tasks.detail", "failed_tasks.investigate", "failed_tasks.uninvestigate", "failed_tasks.retry", "failed_tasks.delete"] },
     last_seen_at: "2026-04-08T12:00:00Z",
     health: {
       service_id: "payments-api",
@@ -192,28 +227,61 @@ function buildMockService(): MockServiceRecord {
 
 const services: MockServiceRecord[] = [buildMockService()];
 
+function taskRef(taskId: string) {
+  return {
+    service_id: "payments-api",
+    task_id: taskId,
+    correlation_id: "corr-123",
+    parent_refs: [],
+    child_refs: [],
+  };
+}
+
+function indexedDlqRecord(taskId: string) {
+  return {
+    service_id: "payments-api",
+    dlq_id: "dlq-1",
+    queue_name: "payments.dlq",
+    source_queue_name: "payments.stage",
+    retry_queue_name: "payments.retry",
+    task_id: taskId,
+    correlation_id: "corr-123",
+    reason: "upstream_timeout",
+    retry_attempt: 2,
+    max_retries: 5,
+    body_encoding: "json",
+    dead_lettered_at: "2026-04-08T10:00:00Z",
+    state: "dead_lettered",
+    replay_count: 0,
+  };
+}
+
+function failedTaskSummary() {
+  return {
+    service_id: "payments-api",
+    service_name: "Payments API",
+    failure_id: "failure-1",
+    task_id: "task-123",
+    correlation_id: "corr-123",
+    queue_name: "payments.stage",
+    source_queue_name: "payments.stage",
+    retry_queue_name: "payments.retry",
+    dlq_name: "payments.dlq",
+    status: "DLQ",
+    attempt: 3,
+    max_attempts: 3,
+    failed_at: "2026-05-26T10:30:00Z",
+    error_type: "RuntimeError",
+    error_message: "boom",
+    investigation_status: "unreviewed",
+    retry_status: "not_retried",
+    payload_available: true,
+  };
+}
+
 function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record<string, unknown>> }) {
   const taskId = options?.taskId || "task-123";
-  const dlqItems =
-    options?.dlqItems ||
-    [
-      {
-        service_id: "payments-api",
-        dlq_id: "dlq-1",
-        queue_name: "payments.dlq",
-        source_queue_name: "payments.stage",
-        retry_queue_name: "payments.retry",
-        task_id: taskId,
-        correlation_id: "corr-123",
-        reason: "upstream_timeout",
-        retry_attempt: 2,
-        max_retries: 5,
-        body_encoding: "json",
-        dead_lettered_at: "2026-04-08T10:00:00Z",
-        state: "dead_lettered",
-        replay_count: 0,
-      },
-    ];
+  const dlqItems = options?.dlqItems ?? [indexedDlqRecord(taskId)];
   return {
     service: services[0],
     service_id: "payments-api",
@@ -228,13 +296,7 @@ function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record
     latest_status: {
       service_id: "payments-api",
       task_id: taskId,
-      task_ref: {
-        service_id: "payments-api",
-        task_id: taskId,
-        correlation_id: "corr-123",
-        parent_refs: [],
-        child_refs: [],
-      },
+      task_ref: taskRef(taskId),
       event: { status: "running" },
     },
     history: {
@@ -251,13 +313,7 @@ function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record
     execution_graph: {
       service_id: "payments-api",
       task_id: taskId,
-      task_ref: {
-        service_id: "payments-api",
-        task_id: taskId,
-        correlation_id: "corr-123",
-        parent_refs: [],
-        child_refs: [],
-      },
+      task_ref: taskRef(taskId),
       topology_kind: "shared_tasks_shared_status",
       summary: {
         status: "running",
@@ -314,7 +370,8 @@ function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record
   };
 }
 
-function taskTracePathResponse(taskId = "task-123") {
+function taskTracePathResponse() {
+  const taskId = "task-123";
   return {
     service_id: "payments-api",
     task_id: taskId,
@@ -466,12 +523,125 @@ function metricsResponse(taskId?: string | null) {
   };
 }
 
+async function flushRender() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
 async function flushRenderPromises() {
   await act(async () => {
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
+  });
+}
+
+async function advanceAndFlush(milliseconds: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(milliseconds);
+  });
+  await flushRenderPromises();
+}
+
+function metricsConfigFor(podLabel: string): ServiceMetricsConfig {
+  return {
+    provider: "prometheus",
+    base_url: "https://prometheus.example.test",
+    namespace: "prod",
+    service_selector_labels: { app: "payments-api" },
+    namespace_label: "namespace",
+    pod_label: podLabel,
+    container_label: "container",
+    step_seconds: 30,
+    task_window_padding_seconds: 120,
+  };
+}
+
+function registerPodServices() {
+  const metricsConfig = metricsConfigFor("kubernetes_pod_name");
+  services[0] = { ...services[0], metrics_config: metricsConfig };
+  services.push({
+    ...buildMockService(),
+    service_id: "orders-api",
+    name: "Orders API",
+    base_url: "https://orders.example.test",
+    metrics_config: {
+      ...metricsConfig,
+      service_selector_labels: { app: "orders-api" },
+    },
+  });
+}
+
+function paymentsPodsResponse(includeNewWorker = false) {
+  const pods = [
+    { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
+    { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
+  ];
+  if (includeNewWorker) {
+    pods.push({ name: "payments-worker-ghi", namespace: "prod", phase: "Running", labels: { app: "worker" } });
+  }
+  return jsonResponse({ service_id: "payments-api", count: pods.length, pods });
+}
+
+function ordersResponse(url: string, method: string) {
+  if (method !== "GET") return;
+  if (url === "/studio/services/orders-api/pods") {
+    return jsonResponse({
+      service_id: "orders-api",
+      count: 2,
+      pods: [
+        { name: "orders-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
+        { name: "orders-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
+      ],
+    });
+  }
+  if (url.startsWith("/studio/services/orders-api/events?") || url.startsWith("/studio/services/orders-api/logs?")) {
+    return jsonResponse({ count: 0, items: [], next_cursor: null });
+  }
+  if (url.startsWith("/studio/services/orders-api/metrics")) {
+    return jsonResponse(metricsResponse(null));
+  }
+}
+
+function mockPodDiscovery() {
+  const baseImpl = fetchMock.getMockImplementation()!;
+  let podRequestCount = 0;
+  fetchMock.mockImplementation(async (input, init) => {
+    if (String(input) === "/studio/services/payments-api/pods" && (init?.method || "GET") === "GET") {
+      podRequestCount += 1;
+      return paymentsPodsResponse(podRequestCount > 1);
+    }
+    return baseImpl(input, init);
+  });
+}
+
+function getRequests(start = 0) {
+  return fetchMock.mock.calls.slice(start)
+    .filter(([, init]) => (init?.method || "GET") === "GET")
+    .map(([input]) => new URL(String(input), "http://studio.test"));
+}
+
+function expectPodRequests(serviceId: string, pod: string) {
+  const requests = getRequests().filter((url) => url.searchParams.get("pod") === pod);
+  expect(requests.map((url) => url.pathname)).toContain(`/studio/services/${serviceId}/logs`);
+  const splitMetrics = requests.filter((url) => url.searchParams.get("split_by_pod") === "true");
+  expect(splitMetrics.map((url) => url.pathname)).toContain(`/studio/services/${serviceId}/metrics`);
+}
+
+async function navigateToOrdersAndCheckPods() {
+  act(() => {
+    window.history.pushState({}, "", "/services/orders-api");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+
+  expect(await screen.findByRole("heading", { name: "Orders API" })).toBeInTheDocument();
+  expect(await screen.findByText("Selected pods: orders-api-abc, orders-worker-def")).toBeInTheDocument();
+  await waitFor(() => {
+    expectPodRequests("orders-api", "orders-api-abc");
+    expectPodRequests("orders-api", "orders-worker-def");
   });
 }
 
@@ -492,8 +662,20 @@ function customPodLabelMetricsResponse() {
           { timestamp: "2026-04-08T10:05:00Z", value: 0.5 },
         ],
       },
+      ...Array.from({ length: 7 }, (_, index) => ({
+        metric: "pod_phase", unit: "boolean",
+        labels: { kubernetes_pod_name: `worker-${index}`, phase: "Running" },
+        points: [{ timestamp: "2026-04-08T10:05:00Z", value: 1 }],
+      })),
     ],
   };
+}
+
+function navigateTo(path: string) {
+  act(() => {
+    window.history.pushState({}, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
 }
 
 async function openTaskTelemetry() {
@@ -525,17 +707,6 @@ describe("App", () => {
       }
       if (url === "/studio/admin/users" && method === "GET") {
         return jsonResponse({ count: 1, users: [(await adminSessionResponse().json()).user] });
-      }
-      if (url === "/studio/admin/users/reader-oid" && method === "PATCH") {
-        return jsonResponse({
-          ...(await adminSessionResponse().json()).user,
-          user_id: "reader-oid",
-          object_id: "reader-oid",
-          email: "reader@example.test",
-          display_name: "Read Only User",
-          role: "readonly",
-          status: "active",
-        });
       }
       if (url === "/studio/services" && method === "GET") {
         return serviceListResponse(services);
@@ -660,27 +831,8 @@ describe("App", () => {
           service_id: "payments-api",
           items: [
             {
-              service_id: "payments-api",
-              dlq_id: "dlq-1",
-              queue_name: "payments.dlq",
-              source_queue_name: "payments.stage",
-              retry_queue_name: "payments.retry",
-              task_id: "task-123",
-              correlation_id: "corr-123",
-              reason: "upstream_timeout",
-              retry_attempt: 2,
-              max_retries: 5,
-              body_encoding: "json",
-              dead_lettered_at: "2026-04-08T10:00:00Z",
-              state: "dead_lettered",
-              replay_count: 0,
-              task_ref: {
-                service_id: "payments-api",
-                task_id: "task-123",
-                correlation_id: "corr-123",
-                parent_refs: [],
-                child_refs: [],
-              },
+              ...indexedDlqRecord("task-123"),
+              task_ref: taskRef("task-123"),
             },
           ],
           next_cursor: "cursor-2",
@@ -708,13 +860,7 @@ describe("App", () => {
               body: { task_id: "task-123" },
               raw_body_b64: "eyJ0YXNrX2lkIjoidGFzay0xMjMifQ==",
               redelivered: false,
-              task_ref: {
-                service_id: "payments-api",
-                task_id: "task-123",
-                correlation_id: "corr-123",
-                parent_refs: [],
-                child_refs: [],
-              },
+              task_ref: taskRef("task-123"),
             },
           ],
         });
@@ -745,31 +891,8 @@ describe("App", () => {
         return jsonResponse({
           items: [
             {
-              service_id: "payments-api",
-              service_name: "Payments API",
-              failure_id: "failure-1",
-              task_id: "task-123",
-              correlation_id: "corr-123",
-              queue_name: "payments.stage",
-              source_queue_name: "payments.stage",
-              retry_queue_name: "payments.retry",
-              dlq_name: "payments.dlq",
-              status: "DLQ",
-              attempt: 3,
-              max_attempts: 3,
-              failed_at: "2026-05-26T10:30:00Z",
-              error_type: "RuntimeError",
-              error_message: "boom",
-              investigation_status: "unreviewed",
-              retry_status: "not_retried",
-              payload_available: true,
-              task_ref: {
-                service_id: "payments-api",
-                task_id: "task-123",
-                correlation_id: "corr-123",
-                parent_refs: [],
-                child_refs: [],
-              },
+              ...failedTaskSummary(),
+              task_ref: taskRef("task-123"),
             },
           ],
           next_cursor: null,
@@ -779,37 +902,14 @@ describe("App", () => {
       }
       if (url === "/studio/failed-tasks/payments-api/failure-1" && method === "GET") {
         return jsonResponse({
-          service_id: "payments-api",
-          service_name: "Payments API",
-          failure_id: "failure-1",
-          task_id: "task-123",
-          correlation_id: "corr-123",
-          queue_name: "payments.stage",
-          source_queue_name: "payments.stage",
-          retry_queue_name: "payments.retry",
-          dlq_name: "payments.dlq",
-          status: "DLQ",
-          attempt: 3,
-          max_attempts: 3,
-          failed_at: "2026-05-26T10:30:00Z",
-          error_type: "RuntimeError",
-          error_message: "boom",
-          investigation_status: "unreviewed",
-          retry_status: "not_retried",
-          payload_available: true,
+          ...failedTaskSummary(),
           body: { task_id: "task-123" },
           input_preview: { task_id: "task-123" },
           metadata: { tenant: "default" },
           last_logs: [{ message: "failed" }],
           raw_body_b64: "e30=",
           body_encoding: "json",
-          task_ref: {
-            service_id: "payments-api",
-            task_id: "task-123",
-            correlation_id: "corr-123",
-            parent_refs: [],
-            child_refs: [],
-          },
+          task_ref: taskRef("task-123"),
         });
       }
       if (
@@ -943,38 +1043,8 @@ describe("App", () => {
           next_cursor: null,
         });
       }
-      if (url === "/studio/tasks/payments-api/task-123/traces" && method === "GET") {
-        return jsonResponse({
-          service_id: "payments-api",
-          task_id: "task-123",
-          trace_ids: ["trace-abc"],
-          warnings: [],
-          spans: [
-            {
-              trace_id: "trace-abc",
-              span_id: "span-123",
-              parent_span_id: "parent-456",
-              name: "payments.process_payment",
-              kind: "consumer",
-              service: "payments-api",
-              source: "tempo",
-              start_time: "2026-04-08T10:00:00Z",
-              end_time: "2026-04-08T10:00:01Z",
-              duration_ms: 1000,
-              attributes: { "messaging.system": "rabbitmq", task_id: "task-123" },
-              backend_url: "https://tempo-public.example.test/api/traces/trace-abc",
-            },
-          ],
-        });
-      }
       if (url === "/studio/tasks/payments-api/task-123/trace-path" && method === "GET") {
         return jsonResponse(taskTracePathResponse());
-      }
-      if (url === "/studio/tasks/payments-api/task-empty-dlq/trace-path" && method === "GET") {
-        return jsonResponse(taskTracePathResponse("task-empty-dlq"));
-      }
-      if (url.startsWith("/studio/tasks/payments-api/task-empty-dlq/logs?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
       }
       throw new Error(`Unhandled fetch: ${method} ${url}`);
     });
@@ -1085,7 +1155,6 @@ describe("App", () => {
       service_id: "unrefreshed-api",
       name: "Unrefreshed API",
       base_url: "https://unrefreshed.example.test",
-      health: { ...(buildMockService().health || {}), overall_status: "unknown" },
     });
     render(<App />);
 
@@ -1115,7 +1184,6 @@ describe("App", () => {
       }
       return await baseImpl!(input, init);
     });
-    window.history.replaceState({}, "", "/services");
     render(<App />);
     expect(await screen.findByText("Registered Services")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Access" })).not.toBeInTheDocument();
@@ -1131,8 +1199,9 @@ describe("App", () => {
     window.history.replaceState({}, "", "/access");
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Studio Access" })).toBeInTheDocument();
-    expect(screen.getByText("admin@example.test")).toBeInTheDocument();
-    expect(screen.getAllByRole("combobox").length).toBeGreaterThanOrEqual(2);
+    expect(await screen.findByText("admin@example.test")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Role" })).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "Status" })).toBeDisabled();
   });
 
   it("polls the registered services list silently and stops after unmount", async () => {
@@ -1142,12 +1211,6 @@ describe("App", () => {
     const baseImpl = fetchMock.getMockImplementation();
     let serviceListCalls = 0;
     let resolveRefresh: ((response: Response) => void) | null = null;
-    async function flushServicesRender() {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    }
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1155,9 +1218,6 @@ describe("App", () => {
 
       if (url === "/studio/services" && method === "GET") {
         serviceListCalls += 1;
-        if (serviceListCalls === 1) {
-          return serviceListResponse(services);
-        }
         if (serviceListCalls === 2) {
           return await new Promise<Response>((resolve) => {
             resolveRefresh = resolve;
@@ -1170,7 +1230,7 @@ describe("App", () => {
 
     const { unmount } = render(<App />);
 
-    await flushServicesRender();
+    await flushRender();
     expect(screen.getByText("Registered Services")).toBeInTheDocument();
 
     expect(serviceListCalls).toBe(1);
@@ -1235,17 +1295,7 @@ describe("App", () => {
   });
 
   it("maps AKS-friendly app and service labels into the generic log configuration payload", async () => {
-    let observedPayload:
-      | {
-          log_config?: {
-            pod_label?: string | null;
-            pod_match_mode?: string;
-            pod_value_template?: string | null;
-            source_label?: string | null;
-            service_selector_labels?: Record<string, string>;
-          } | null;
-        }
-      | null = null;
+    let observedPayload: Pick<MockServiceRecord, "log_config"> | null = null;
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1279,35 +1329,19 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Register Service" }));
 
     await screen.findByText("Registered service 'orders-api'.");
-    expect(observedPayload).not.toBeNull();
-    if (!observedPayload) {
-      throw new Error("Expected the service create payload to be captured.");
-    }
-    const capturedPayload = observedPayload as {
-      log_config?: {
-        pod_label?: string | null;
-        pod_match_mode?: string;
-        pod_value_template?: string | null;
-        source_label?: string | null;
-        service_selector_labels?: Record<string, string>;
-      } | null;
-    };
-    expect(capturedPayload.log_config?.source_label).toBe("app");
-    expect(capturedPayload.log_config?.pod_label).toBe("instance");
-    expect(capturedPayload.log_config?.pod_match_mode).toBe("regex");
-    expect(capturedPayload.log_config?.pod_value_template).toBe("{namespace}/{pod}:.*");
-    expect(capturedPayload.log_config?.service_selector_labels).toEqual({ service: "orders-service" });
+    expect(observedPayload).toEqual(expect.objectContaining({
+      log_config: expect.objectContaining({
+        source_label: "app",
+        pod_label: "instance",
+        pod_match_mode: "regex",
+        pod_value_template: "{namespace}/{pod}:.*",
+        service_selector_labels: { service: "orders-service" },
+      }),
+    }));
   });
 
   it("clears source_label when the app label key is removed in the editor", async () => {
-    let observedPayload:
-      | {
-          log_config?: {
-            source_label?: string | null;
-            service_selector_labels?: Record<string, string>;
-          } | null;
-        }
-      | null = null;
+    let observedPayload: Pick<MockServiceRecord, "log_config"> | null = null;
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1332,18 +1366,48 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Service" }));
 
     await screen.findByText("Updated service 'payments-api'.");
-    expect(observedPayload).not.toBeNull();
-    if (!observedPayload) {
-      throw new Error("Expected the service update payload to be captured.");
-    }
-    const capturedPayload: {
-      log_config?: {
-        source_label?: string | null;
-        service_selector_labels?: Record<string, string>;
-      } | null;
-    } = observedPayload;
-    expect(capturedPayload.log_config?.source_label).toBeNull();
-    expect(capturedPayload.log_config?.service_selector_labels).toEqual({ app: "payments-api" });
+    expect(observedPayload).toEqual(expect.objectContaining({
+      log_config: expect.objectContaining({
+        source_label: null,
+        service_selector_labels: { app: "payments-api" },
+      }),
+    }));
+  });
+
+  it("isolates activity, logs and a pending connection test when switching services", async () => {
+    services.push({ ...buildMockService(), service_id: "orders-api", name: "Orders API" });
+    window.history.replaceState({}, "", "/services/payments-api");
+    const original = fetchMock.getMockImplementation()!;
+    let finishProbe!: (response: Response) => void;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/studio/services/payments-api/events?")) {
+        return original("/studio/tasks/payments-api/task-123/events?limit=50", init);
+      }
+      if (url === "/studio/services/payments-api/logs?limit=1") {
+        return new Promise<Response>((resolve) => { finishProbe = resolve; });
+      }
+      if (url.startsWith("/studio/services/orders-api/events?")) return jsonResponse({ detail: "Activity unavailable" }, 503);
+      if (url.startsWith("/studio/services/orders-api/logs?")) return jsonResponse({ detail: "Logs unavailable" }, 503);
+      return original(input, init);
+    });
+
+    render(<App />);
+    await screen.findByText("service log line");
+    await screen.findByRole("link", { name: "task-123" });
+    fireEvent.click(screen.getByRole("button", { name: "Test telemetry connections" }));
+    await waitFor(() => expect(finishProbe).toBeDefined());
+
+    navigateTo("/services/orders-api");
+    await screen.findByRole("heading", { name: "Orders API" });
+    await screen.findByText("Activity unavailable");
+    await screen.findByText("Logs unavailable");
+    await act(async () => finishProbe(jsonResponse({ count: 0, items: [] })));
+    expect(screen.queryByText("Logs: query succeeded")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "task-123" })).not.toBeInTheDocument();
+    expect(screen.queryByText("service log line")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Test telemetry connections" }));
+    await screen.findByText("Logs: Logs unavailable");
   });
 
   it("navigates from the service list to the routed service detail page", async () => {
@@ -1385,20 +1449,7 @@ describe("App", () => {
 
   it("renders current service pods and filters logs and metric charts by selected pods", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -1435,37 +1486,8 @@ describe("App", () => {
     expect(await screen.findByText("Selected pods: payments-api-abc, payments-worker-def")).toBeInTheDocument();
 
     await waitFor(() => {
-      const matchingWorkerLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/logs" &&
-          parsed.searchParams.get("pod") === "payments-worker-def"
-        );
-      });
-      const matchingApiLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return parsed.pathname === "/studio/services/payments-api/logs" && parsed.searchParams.get("pod") === "payments-api-abc";
-      });
-      const matchingWorkerMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/metrics" &&
-          parsed.searchParams.get("pod") === "payments-worker-def" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      const matchingApiMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/metrics" &&
-          parsed.searchParams.get("pod") === "payments-api-abc" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      expect(matchingWorkerLogCall).toBeTruthy();
-      expect(matchingApiLogCall).toBeTruthy();
-      expect(matchingWorkerMetricCall).toBeTruthy();
-      expect(matchingApiMetricCall).toBeTruthy();
+      expectPodRequests("payments-api", "payments-api-abc");
+      expectPodRequests("payments-api", "payments-worker-def");
     });
 
     fireEvent.click(screen.getByRole("button", { name: /payments-worker-def/ }));
@@ -1508,66 +1530,16 @@ describe("App", () => {
 
   it("does not carry explicit empty pod selection across service navigation", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    const metricsConfig = {
-      provider: "prometheus",
-      base_url: "https://prometheus.example.test",
-      namespace: "prod",
-      service_selector_labels: { app: "payments-api" },
-      namespace_label: "namespace",
-      pod_label: "kubernetes_pod_name",
-      container_label: "container",
-      step_seconds: 30,
-      task_window_padding_seconds: 120,
-    };
-    services[0] = {
-      ...services[0],
-      metrics_config: metricsConfig,
-    };
-    services.push({
-      ...buildMockService(),
-      service_id: "orders-api",
-      name: "Orders API",
-      base_url: "https://orders.example.test",
-      metrics_config: {
-        ...metricsConfig,
-        service_selector_labels: { app: "orders-api" },
-      },
-    });
+    registerPodServices();
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
       const method = init?.method || "GET";
       if (url === "/studio/services/payments-api/pods" && method === "GET") {
-        return jsonResponse({
-          service_id: "payments-api",
-          count: 2,
-          pods: [
-            { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
+        return paymentsPodsResponse();
       }
-      if (url === "/studio/services/orders-api/pods" && method === "GET") {
-        return jsonResponse({
-          service_id: "orders-api",
-          count: 2,
-          pods: [
-            { name: "orders-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "orders-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
-      }
-      if (url.startsWith("/studio/services/orders-api/events?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/logs?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/metrics") && method === "GET") {
-        return jsonResponse(metricsResponse(null));
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
+      return ordersResponse(url, method) ?? baseImpl?.(input, init) ?? jsonResponse({});
     });
 
     render(<App />);
@@ -1576,58 +1548,12 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Deselect All Pods" }));
     expect(await screen.findByText("Selected pods: none")).toBeInTheDocument();
 
-    act(() => {
-      window.history.pushState({}, "", "/services/orders-api");
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
-
-    expect(await screen.findByRole("heading", { name: "Orders API" })).toBeInTheDocument();
-    expect(await screen.findByText("Selected pods: orders-api-abc, orders-worker-def")).toBeInTheDocument();
-    await waitFor(() => {
-      const matchingOrdersLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return parsed.pathname === "/studio/services/orders-api/logs" && parsed.searchParams.get("pod") === "orders-api-abc";
-      });
-      const matchingOrdersMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/orders-api/metrics" &&
-          parsed.searchParams.get("pod") === "orders-worker-def" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      expect(matchingOrdersLogCall).toBeTruthy();
-      expect(matchingOrdersMetricCall).toBeTruthy();
-    });
+    await navigateToOrdersAndCheckPods();
   });
 
   it("loads the next service while the previous pod reload is pending", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    const metricsConfig = {
-      provider: "prometheus",
-      base_url: "https://prometheus.example.test",
-      namespace: "prod",
-      service_selector_labels: { app: "payments-api" },
-      namespace_label: "namespace",
-      pod_label: "kubernetes_pod_name",
-      container_label: "container",
-      step_seconds: 30,
-      task_window_padding_seconds: 120,
-    };
-    services[0] = {
-      ...services[0],
-      metrics_config: metricsConfig,
-    };
-    services.push({
-      ...buildMockService(),
-      service_id: "orders-api",
-      name: "Orders API",
-      base_url: "https://orders.example.test",
-      metrics_config: {
-        ...metricsConfig,
-        service_selector_labels: { app: "orders-api" },
-      },
-    });
+    registerPodServices();
 
     let paymentPodCalls = 0;
     let resolveOldPods!: (response: Response) => void;
@@ -1638,35 +1564,9 @@ describe("App", () => {
       if (url === "/studio/services/payments-api/pods" && method === "GET") {
         paymentPodCalls += 1;
         if (paymentPodCalls === 2) return new Promise<Response>((resolve) => { resolveOldPods = resolve; });
-        return jsonResponse({
-          service_id: "payments-api",
-          count: 2,
-          pods: [
-            { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
+        return paymentsPodsResponse();
       }
-      if (url === "/studio/services/orders-api/pods" && method === "GET") {
-        return jsonResponse({
-          service_id: "orders-api",
-          count: 2,
-          pods: [
-            { name: "orders-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "orders-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
-      }
-      if (url.startsWith("/studio/services/orders-api/events?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/logs?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/metrics") && method === "GET") {
-        return jsonResponse(metricsResponse(null));
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
+      return ordersResponse(url, method) ?? baseImpl?.(input, init) ?? jsonResponse({});
     });
 
     render(<App />);
@@ -1675,29 +1575,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reload Pods" }));
     await waitFor(() => expect(paymentPodCalls).toBe(2));
 
-    act(() => {
-      window.history.pushState({}, "", "/services/orders-api");
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
-
-    expect(await screen.findByRole("heading", { name: "Orders API" })).toBeInTheDocument();
-    expect(await screen.findByText("Selected pods: orders-api-abc, orders-worker-def")).toBeInTheDocument();
-    await waitFor(() => {
-      const matchingOrdersLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return parsed.pathname === "/studio/services/orders-api/logs" && parsed.searchParams.get("pod") === "orders-api-abc";
-      });
-      const matchingOrdersMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/orders-api/metrics" &&
-          parsed.searchParams.get("pod") === "orders-worker-def" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      expect(matchingOrdersLogCall).toBeTruthy();
-      expect(matchingOrdersMetricCall).toBeTruthy();
-    });
+    await navigateToOrdersAndCheckPods();
     await act(async () => {
       resolveOldPods(jsonResponse({ service_id: "payments-api", count: 1, pods: [
         { name: "stale-payment-pod", namespace: "prod", phase: "Running", labels: {} },
@@ -1715,106 +1593,26 @@ describe("App", () => {
   it("keeps default all-pods selection when pod refresh discovers a new pod", async () => {
     vi.useFakeTimers();
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let podRequestCount = 0;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-      if (url === "/studio/services/payments-api/pods" && method === "GET") {
-        podRequestCount += 1;
-        const pods = [
-          { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-          { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-        ];
-        if (podRequestCount > 1) {
-          pods.push({ name: "payments-worker-ghi", namespace: "prod", phase: "Running", labels: { app: "worker" } });
-        }
-        return jsonResponse({ service_id: "payments-api", count: pods.length, pods });
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    mockPodDiscovery();
 
     render(<App />);
 
     await flushRenderPromises();
     expect(screen.getByText("Selected pods: payments-api-abc, payments-worker-def")).toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("Selected pods: payments-api-abc, payments-worker-def, payments-worker-ghi")).toBeInTheDocument();
-    const matchingNewPodLogCall = fetchMock.mock.calls.find(([input]) => {
-      const parsed = new URL(String(input), "http://studio.test");
-      return (
-        parsed.pathname === "/studio/services/payments-api/logs" &&
-        parsed.searchParams.get("pod") === "payments-worker-ghi"
-      );
-    });
-    const matchingNewPodMetricCall = fetchMock.mock.calls.find(([input]) => {
-      const parsed = new URL(String(input), "http://studio.test");
-      return (
-        parsed.pathname === "/studio/services/payments-api/metrics" &&
-        parsed.searchParams.get("pod") === "payments-worker-ghi" &&
-        parsed.searchParams.get("split_by_pod") === "true"
-      );
-    });
-    expect(matchingNewPodLogCall).toBeTruthy();
-    expect(matchingNewPodMetricCall).toBeTruthy();
+    expectPodRequests("payments-api", "payments-worker-ghi");
   });
 
   it("preserves manual pod selection across background pod refreshes", async () => {
     vi.useFakeTimers();
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let podRequestCount = 0;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-      if (url === "/studio/services/payments-api/pods" && method === "GET") {
-        podRequestCount += 1;
-        const pods = [
-          { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-          { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-        ];
-        if (podRequestCount > 1) {
-          pods.push({ name: "payments-worker-ghi", namespace: "prod", phase: "Running", labels: { app: "worker" } });
-        }
-        return jsonResponse({ service_id: "payments-api", count: pods.length, pods });
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    mockPodDiscovery();
 
     render(<App />);
 
@@ -1823,19 +1621,11 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /payments-worker-def/ }));
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: payments-api-abc, payments-worker-def, payments-worker-ghi")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(50_000);
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: none")).not.toBeInTheDocument();
   });
@@ -1843,20 +1633,7 @@ describe("App", () => {
   it("preserves manual pod selection when repeated pod refreshes temporarily return no pods", async () => {
     vi.useFakeTimers();
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
     const baseImpl = fetchMock.getMockImplementation();
     let podRequestCount = 0;
@@ -1868,14 +1645,7 @@ describe("App", () => {
         if (podRequestCount === 2 || podRequestCount === 3) {
           return jsonResponse({ service_id: "payments-api", count: 0, pods: [] });
         }
-        return jsonResponse({
-          service_id: "payments-api",
-          count: 2,
-          pods: [
-            { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
+        return paymentsPodsResponse();
       }
       return baseImpl?.(input, init) ?? jsonResponse({});
     });
@@ -1887,27 +1657,15 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /payments-worker-def/ }));
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("No current pods matched this service selector.")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: none")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("No current pods matched this service selector.")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: none")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: payments-api-abc, payments-worker-def")).not.toBeInTheDocument();
   });
@@ -1918,27 +1676,10 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Payments API" })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service log window mode"), { target: { value: "manual" } });
-    await waitFor(() => expect(screen.getByLabelText("Service log from")).toBeEnabled());
-    const serviceLogFrom = isoToLocalDateTime("2026-04-08T09:50:00Z");
-    const serviceLogTo = isoToLocalDateTime("2026-04-08T10:10:00Z");
-    fireEvent.change(screen.getByLabelText("Service log from"), { target: { value: serviceLogFrom } });
-    fireEvent.change(screen.getByLabelText("Service log to"), { target: { value: serviceLogTo } });
-    await waitFor(() => expect(screen.getByLabelText("Service log from")).toHaveValue(serviceLogFrom));
-    await waitFor(() => expect(screen.getByLabelText("Service log to")).toHaveValue(serviceLogTo));
-    fireEvent.click(screen.getByRole("button", { name: "Reload Logs" }));
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/logs" &&
-          parsed.searchParams.get("from") === new Date("2026-04-08T09:50:00Z").toISOString() &&
-          parsed.searchParams.get("to") === new Date("2026-04-08T10:10:00Z").toISOString()
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkManualWindow(
+      "Service log", "Reload Logs", "/studio/services/payments-api/logs",
+      "2026-04-08T09:50:00Z", "2026-04-08T10:10:00Z",
+    );
   });
 
   it("applies quick service log windows immediately", async () => {
@@ -1975,57 +1716,21 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByText("old service log line")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service log window mode"), { target: { value: "15m" } });
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        const from = parsed.searchParams.get("from");
-        const to = parsed.searchParams.get("to");
-        return (
-          parsed.pathname === "/studio/services/payments-api/logs" &&
-          Boolean(from) &&
-          Boolean(to) &&
-          new Date(to || "").getTime() - new Date(from || "").getTime() === 15 * 60 * 1000
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkQuickWindow("Service log", "/studio/services/payments-api/logs");
     await waitFor(() => expect(screen.queryByText("old service log line")).not.toBeInTheDocument());
   });
 
   it("renders service log loading, empty, and error states", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let serviceLogCalls = 0;
-    let resolveServiceLogs: ((response: Response) => void) | null = null;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-
-      if (url.startsWith("/studio/services/payments-api/logs?") && method === "GET") {
-        serviceLogCalls += 1;
-        if (serviceLogCalls === 1) {
-          return await new Promise<Response>((resolve) => {
-            resolveServiceLogs = resolve;
-          });
-        }
-        return jsonResponse({ detail: "Loki query failed." }, 502);
-      }
-
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    const logs = deferFirstLogRequest("/studio/services/payments-api/logs", "Loki query failed.");
 
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Payments API" })).toBeInTheDocument();
     expect(await screen.findByText("Loading service logs...")).toBeInTheDocument();
-
-    await act(async () => {
-      resolveServiceLogs?.(jsonResponse({ count: 0, items: [], next_cursor: null }));
-      await Promise.resolve();
-    });
+    expect(logs.calls).toBe(1);
+    await act(async () => logs.resolveEmpty());
 
     expect(await screen.findByText("No service logs matched the current filters.")).toBeInTheDocument();
 
@@ -2036,20 +1741,7 @@ describe("App", () => {
 
   it("renders service metrics and manual metrics window requests", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "pod",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("pod") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -2106,20 +1798,7 @@ describe("App", () => {
 
   it("renders pod metric charts and applies Service Pods and long-range filters", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -2177,6 +1856,7 @@ describe("App", () => {
     // Explicit null and an omitted step both break the line. Zero remains a visible sample.
     expect(path?.getAttribute("d")).toBe("M46.0,28.0l0,0 M160.0,158.0l0,0 M502.0,93.0l0,0 L616.0,28.0");
     expect(await screen.findByText("payments-worker-prometheus")).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Pod Phase legend")).getByText("worker-6 · Running")).toBeInTheDocument();
     const cpuLegend = screen.getByLabelText("Cpu Usage legend");
     expect(within(cpuLegend).getByText("payments-worker-prometheus")).toBeInTheDocument();
     expect(within(cpuLegend).queryByText("payments-worker-prometheus · Running")).not.toBeInTheDocument();
@@ -2188,27 +1868,41 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "Payments API" })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "manual" } });
-    await waitFor(() => expect(screen.getByLabelText("Service event from")).toBeEnabled());
-    const serviceEventFrom = isoToLocalDateTime("2026-04-08T09:45:00Z");
-    const serviceEventTo = isoToLocalDateTime("2026-04-08T10:15:00Z");
-    fireEvent.change(screen.getByLabelText("Service event from"), { target: { value: serviceEventFrom } });
-    fireEvent.change(screen.getByLabelText("Service event to"), { target: { value: serviceEventTo } });
-    await waitFor(() => expect(screen.getByLabelText("Service event from")).toHaveValue(serviceEventFrom));
-    await waitFor(() => expect(screen.getByLabelText("Service event to")).toHaveValue(serviceEventTo));
-    fireEvent.click(screen.getByRole("button", { name: "Reload Activity" }));
+    await checkManualWindow(
+      "Service event", "Reload Activity", "/studio/services/payments-api/events",
+      "2026-04-08T09:45:00Z", "2026-04-08T10:15:00Z",
+    );
+  });
 
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/events" &&
-          parsed.searchParams.get("from") === new Date("2026-04-08T09:45:00Z").toISOString() &&
-          parsed.searchParams.get("to") === new Date("2026-04-08T10:15:00Z").toISOString()
-        );
-      });
-      expect(matchingCall).toBeTruthy();
+  it.each(["service", "task"])("preserves scoped live %s arrivals across a delayed snapshot", async (scope) => {
+    const task = scope === "task";
+    const path = task ? "/tasks/payments-api/task-123" : "/services/payments-api";
+    window.history.replaceState({}, "", path);
+    render(<App />);
+    await screen.findByText(task ? /status · task.running/ : "No Studio-ingested events for this service yet.", {}, { timeout: 5000 });
+    const stream = MockEventSource.instances.find(item => item.url === `/studio${path}/events/stream`)!;
+    const arrival = {
+      service_id: "payments-api", task_id: "task-123", dedupe_key: "arrival", source_kind: "status",
+      event_type: "task.arrived", ingested_at: new Date().toISOString(), payload: { status: "live-arrival" },
+    };
+    act(() => stream.emit("event", { ...arrival, dedupe_key: "before", payload: { status: "before-read" } }));
+    await screen.findByText("before-read");
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    if (task) fireEvent.click(screen.getByRole("button", { name: "Reload Timeline" }));
+    else fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "15m" } });
+    act(() => {
+      stream.emit("event", arrival);
+      stream.emit("event", { ...arrival, dedupe_key: "foreign", service_id: "other", payload: { status: "wrong-service" } });
+      stream.emit("event", { ...arrival, dedupe_key: "other", task_id: "other", ingested_at: "2000-01-01T00:00:00Z", payload: { status: "out-of-scope" } });
     });
+    await screen.findByText("live-arrival");
+    const duplicate = { ...arrival, dedupe_key: "both", payload: { status: "snapshot-and-live" } };
+    act(() => stream.emit("event", duplicate));
+    await act(async () => finish(jsonResponse({ count: 1, items: [duplicate] })));
+    expect(screen.getByText("live-arrival")).toBeInTheDocument();
+    expect(screen.getAllByText("snapshot-and-live")).toHaveLength(1);
+    expect(screen.queryByText(/before-read|wrong-service|out-of-scope/)).not.toBeInTheDocument();
   });
 
   it("applies quick service activity windows immediately", async () => {
@@ -2251,22 +1945,7 @@ describe("App", () => {
     render(<App />);
 
     expect(await screen.findByText("task-old")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "15m" } });
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        const from = parsed.searchParams.get("from");
-        const to = parsed.searchParams.get("to");
-        return (
-          parsed.pathname === "/studio/services/payments-api/events" &&
-          Boolean(from) &&
-          Boolean(to) &&
-          new Date(to || "").getTime() - new Date(from || "").getTime() === 15 * 60 * 1000
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkQuickWindow("Service event", "/studio/services/payments-api/events");
     await waitFor(() => expect(screen.queryByText("task-old")).not.toBeInTheDocument());
   });
 
@@ -2353,7 +2032,7 @@ describe("App", () => {
   });
 
   it("operates every service observe filter, reload, health, SSE, and delete control", async () => {
-    window.history.replaceState({}, "", "/services/payments-api");
+    window.history.replaceState({}, "", "/services/payments-api?environment=prod&view=overview");
     services[0] = {
       ...services[0],
       metrics_config: {
@@ -2413,6 +2092,29 @@ describe("App", () => {
     fireEvent.change(within(dialog).getByLabelText("Type payments-api to confirm deletion"), { target: { value: "payments-api" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete Service" }));
     await waitFor(() => expect(window.location.pathname).toBe("/services"));
+    expect(window.location.search).toBe("?environment=prod");
+  });
+
+  it("waits for the registry before reporting a missing service", async () => {
+    window.history.replaceState({}, "", "/services/payments-api");
+    const original = fetchMock.getMockImplementation()!;
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementation((input, init) => String(input) === "/studio/services"
+      ? new Promise<Response>(resolve => { finish = resolve; }) : original(input, init));
+    render(<App />);
+    await screen.findByText("Loading service registry…", {}, { timeout: 5000 });
+    expect(screen.queryByText(/not present in the Studio registry/)).not.toBeInTheDocument();
+    await act(async () => finish(serviceListResponse([])));
+    expect(screen.getByText(/not present in the Studio registry/)).toBeInTheDocument();
+  });
+
+  it("reports denied enablement through the registry banner", async () => {
+    window.history.replaceState({}, "", "/services/payments-api");
+    render(<App />);
+    fireEvent.click(await screen.findByText("Lifecycle actions"));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "Cannot enable this service" }, 403));
+    fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+    expect(await screen.findByText("Cannot enable this service")).toBeInTheDocument();
   });
 
   it("keeps lifecycle enablement inside the labelled service action menu", async () => {
@@ -2516,12 +2218,6 @@ describe("App", () => {
     let serviceListCalls = 0;
     let resolveBackgroundPoll: ((response: Response) => void) | null = null;
     const staleServices = [buildMockService()];
-    async function flushRender() {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    }
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -2529,16 +2225,10 @@ describe("App", () => {
 
       if (url === "/studio/services" && method === "GET") {
         serviceListCalls += 1;
-        if (serviceListCalls === 1) {
-          return serviceListResponse(services);
-        }
         if (serviceListCalls === 2) {
           return await new Promise<Response>((resolve) => {
             resolveBackgroundPoll = resolve;
           });
-        }
-        if (serviceListCalls === 3) {
-          return serviceListResponse(services);
         }
       }
 
@@ -2601,7 +2291,6 @@ describe("App", () => {
   });
 
   it("edits every registry form field and resets the editor to a new draft", async () => {
-    window.history.replaceState({}, "", "/services");
     render(<App />);
 
     fireEvent.click(await screen.findAllByRole("button", { name: /^Edit/ }).then((buttons) => buttons[0]));
@@ -2666,7 +2355,6 @@ describe("App", () => {
   });
 
   it("invalidates an in-flight service search when Clear is clicked", async () => {
-    window.history.replaceState({}, "", "/services");
     const base = fetchMock.getMockImplementation()!;
     let finish!: (value: Response) => void;
     fetchMock.mockImplementation((input, init) => String(input).startsWith("/studio/services/search?")
@@ -2703,7 +2391,6 @@ describe("App", () => {
   });
 
   it("covers service search result, empty, and non-error failure states", async () => {
-    window.history.replaceState({}, "", "/services");
     const baseImpl = fetchMock.getMockImplementation();
     let searchCalls = 0;
     fetchMock.mockImplementation(async (input, init) => {
@@ -2849,6 +2536,26 @@ describe("App", () => {
     await waitFor(() => expect(attempts).toBe(2));
   });
 
+  it.each([
+    ["indexed", "", "upstream_timeout"],
+    ["broker", "?mode=broker&task_id=task-123", "broker_rejected"],
+  ])("drops %s DLQ rows when the next service denies access", async (_, query, reason) => {
+    services.push({ ...buildMockService(), service_id: "orders-api", name: "Orders API" });
+    window.history.replaceState({}, "", "/services/payments-api/dlq" + query);
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).startsWith("/studio/services/orders-api/")
+      ? jsonResponse({ detail: "DLQ access denied" }, 403) : original(input, init));
+    render(<App />);
+    await screen.findByText(reason);
+
+    navigateTo("/services/orders-api/dlq" + query);
+    await screen.findAllByText("DLQ access denied");
+    expect(screen.getByText("Orders API")).toBeInTheDocument();
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No .*DLQ messages matched/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load Next Page" })).not.toBeInTheDocument();
+  });
+
   it("renders the DLQ explorer, applies pagination, and links back to task detail", async () => {
     window.history.replaceState({}, "", "/services/payments-api/dlq");
 
@@ -2910,10 +2617,12 @@ describe("App", () => {
     fireEvent.change(screen.getByPlaceholderText("Reason"), { target: { value: "timeout" } });
     fireEvent.change(screen.getByPlaceholderText("Source queue"), { target: { value: "payments.stage" } });
     fireEvent.change(screen.getByPlaceholderText("State"), { target: { value: "dead_lettered" } });
-    fireEvent.change(screen.getByPlaceholderText("50"), { target: { value: "7" } });
+    fireEvent.change(screen.getByLabelText("Page size"), { target: { value: "7" } });
+    expect(screen.getByRole("button", { name: "Load Next Page" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
     expect(await screen.findByText("No DLQ messages matched the current filters.")).toBeInTheDocument();
     expect(window.location.search).toContain("queue_name=payments.dlq");
+    expect(window.location.search).not.toContain("cursor=");
 
     fireEvent.click(screen.getByRole("button", { name: "Broker Mode" }));
     expect(await screen.findByText(/Live broker inspection mode is active/)).toBeInTheDocument();
@@ -3070,27 +2779,10 @@ describe("App", () => {
     const baseImpl = fetchMock.getMockImplementation();
     let listCalls = 0;
     const detail = {
-      service_id: "payments-api",
-      service_name: "Payments API",
-      failure_id: "failure-1",
-      task_id: "task-123",
-      correlation_id: "corr-123",
-      queue_name: "payments.stage",
-      source_queue_name: "payments.stage",
-      retry_queue_name: "payments.retry",
-      dlq_name: "payments.dlq",
-      status: "DLQ",
-      attempt: 3,
-      max_attempts: 3,
-      failed_at: "2026-05-26T10:30:00Z",
-      error_type: "RuntimeError",
-      error_message: "boom",
+      ...failedTaskSummary(),
       traceback: "traceback",
-      investigation_status: "unreviewed",
       investigation_note: "initial note",
-      retry_status: "not_retried",
       retry_note: "retry later",
-      payload_available: true,
       body: { task_id: "task-123" },
       input_preview: null,
       metadata: {},
@@ -3200,7 +2892,7 @@ describe("App", () => {
     confirmSpy.mockRestore();
   });
 
-  it("renders failed-task loading failures, disabled email settings, and update failures", async () => {
+  it("reports a failed task list request and disables unconfigured email settings", async () => {
     window.history.replaceState({}, "", "/failed-tasks");
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -3212,9 +2904,6 @@ describe("App", () => {
       if (url === "/studio/failed-task-email-settings" && method === "GET") {
         return jsonResponse({ configured: false, enabled: false, batch_wait_seconds: 172800, max_batch_wait_seconds: 604800, receivers: [] });
       }
-      if (url === "/studio/failed-task-email-settings" && method === "PATCH") {
-        throw "failed-settings";
-      }
       return await baseImpl!(input, init);
     });
     render(<App />);
@@ -3223,14 +2912,9 @@ describe("App", () => {
     expect(await screen.findByText("Not configured")).toBeInTheDocument();
     expect(screen.getByText("Wait: 2 days")).toBeInTheDocument();
     expect(screen.getByLabelText("Enabled")).toBeDisabled();
-
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url === "/studio/failed-task-email-settings" && (init?.method || "GET") === "PATCH") {
-        throw "failed-settings";
-      }
-      return await baseImpl!(input, init);
-    });
+    expect(screen.getByLabelText("Email batch wait seconds")).toBeDisabled();
+    expect(screen.getByPlaceholderText("0")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save Wait" })).toBeDisabled();
   });
 
   it("submits task search and renders indexed task results", async () => {
@@ -3545,10 +3229,9 @@ describe("App", () => {
     });
 
     render(<App />);
-    await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    expect(screen.getByText("Current signal")).toBeInTheDocument();
+    expect(await screen.findByText("Current signal")).toBeInTheDocument();
     expect(screen.getByText("Task has no terminal failure signal.")).toBeInTheDocument();
     expect(screen.queryByText("Failure summary")).not.toBeInTheDocument();
   });
@@ -3672,10 +3355,9 @@ describe("App", () => {
     Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
 
     render(<App />);
-    await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
     expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
     expect(writeText).toHaveBeenCalled();
     expect(execCommand).toHaveBeenCalledWith("copy");
@@ -3688,10 +3370,9 @@ describe("App", () => {
     Object.defineProperty(document, "execCommand", { configurable: true, value: vi.fn().mockReturnValue(false) });
 
     render(<App />);
-    await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
     expect(await screen.findByRole("button", { name: "Selected" })).toBeInTheDocument();
   });
 
@@ -3839,27 +3520,10 @@ describe("App", () => {
     await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "manual" } });
-    await waitFor(() => expect(screen.getByLabelText("Task log from")).toBeEnabled());
-    const taskLogFrom = isoToLocalDateTime("2026-04-08T09:55:00Z");
-    const taskLogTo = isoToLocalDateTime("2026-04-08T10:06:00Z");
-    fireEvent.change(screen.getByLabelText("Task log from"), { target: { value: taskLogFrom } });
-    fireEvent.change(screen.getByLabelText("Task log to"), { target: { value: taskLogTo } });
-    await waitFor(() => expect(screen.getByLabelText("Task log from")).toHaveValue(taskLogFrom));
-    await waitFor(() => expect(screen.getByLabelText("Task log to")).toHaveValue(taskLogTo));
-    fireEvent.click(screen.getByRole("button", { name: "Reload Logs" }));
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/tasks/payments-api/task-123/logs" &&
-          parsed.searchParams.get("from") === new Date("2026-04-08T09:55:00Z").toISOString() &&
-          parsed.searchParams.get("to") === new Date("2026-04-08T10:06:00Z").toISOString()
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkManualWindow(
+      "Task log", "Reload Logs", "/studio/tasks/payments-api/task-123/logs",
+      "2026-04-08T09:55:00Z", "2026-04-08T10:06:00Z",
+    );
   });
 
   it("applies quick task log windows immediately", async () => {
@@ -3904,60 +3568,22 @@ describe("App", () => {
     await openTaskTelemetry();
 
     expect(await screen.findByText("old task log line")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "15m" } });
-
-    await waitFor(() => {
-      const matchingCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        const from = parsed.searchParams.get("from");
-        const to = parsed.searchParams.get("to");
-        return (
-          parsed.pathname === "/studio/tasks/payments-api/task-123/logs" &&
-          Boolean(from) &&
-          Boolean(to) &&
-          new Date(to || "").getTime() - new Date(from || "").getTime() === 15 * 60 * 1000
-        );
-      });
-      expect(matchingCall).toBeTruthy();
-    });
+    await checkQuickWindow("Task log", "/studio/tasks/payments-api/task-123/logs");
     await waitFor(() => expect(screen.queryByText("old task log line")).not.toBeInTheDocument());
   });
 
   it("renders task log loading, empty, and error states", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let taskLogCalls = 0;
-    let resolveTaskLogs: ((response: Response) => void) | null = null;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-
-      if (url.startsWith("/studio/tasks/payments-api/task-123/logs?") && method === "GET") {
-        taskLogCalls += 1;
-        if (taskLogCalls === 1) {
-          return await new Promise<Response>((resolve) => {
-            resolveTaskLogs = resolve;
-          });
-        }
-        return jsonResponse({ detail: "Task Loki query failed." }, 502);
-      }
-
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    const logs = deferFirstLogRequest("/studio/tasks/payments-api/task-123/logs", "Task Loki query failed.");
 
     render(<App />);
     await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
     expect(await screen.findByText("Loading task logs...")).toBeInTheDocument();
-
-    expect(taskLogCalls).toBe(1);
-
-    await act(async () => {
-      resolveTaskLogs?.(jsonResponse({ count: 0, items: [], next_cursor: null }));
-      await Promise.resolve();
-    });
+    expect(logs.calls).toBe(1);
+    await act(async () => logs.resolveEmpty());
 
     expect(await screen.findByText("No task logs matched the current filters.")).toBeInTheDocument();
 
@@ -3968,20 +3594,7 @@ describe("App", () => {
 
   it("renders approximate task metrics and manual metrics window requests", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "pod",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("pod") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -4046,13 +3659,6 @@ describe("App", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-04-08T10:01:00Z"));
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
-
-    async function flushRender() {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    }
 
     render(<App />);
 
@@ -4163,6 +3769,63 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test telemetry connections" })); await screen.findByText("Logs: query succeeded · Metrics: query failed");
   });
 
+  it.each(["navigation", "reload", "trace reload"])("closes span details after denied %s", async (action) => {
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    render(<App />);
+    await openTaskTelemetry();
+    fireEvent.click(await screen.findByRole("button", { name: "View Span" }));
+    const dialog = screen.getByRole("dialog", { name: "Span Details" });
+    expect(within(dialog).getByDisplayValue(/tempo-public/)).toBeInTheDocument();
+
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).startsWith("/studio/tasks/payments-api/")
+      ? jsonResponse({ detail: "Task access denied" }, 403) : original(input, init));
+    if (action === "navigation") navigateTo("/tasks/payments-api/restricted");
+    else fireEvent.click(screen.getByRole("button", { name: action === "reload" ? "Reload" : "Reload Trace" }));
+    await screen.findAllByText("Task access denied");
+    expect(screen.queryByRole("dialog", { name: "Span Details" })).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue(/tempo-public/)).not.toBeInTheDocument();
+  });
+
+  it("replaces pending first task reads when the shared window changes", async () => {
+    services[0].metrics_config = { provider: "prometheus", base_url: "https://metrics.example.test" };
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    const original = fetchMock.getMockImplementation()!;
+    const pending: Array<() => void> = [];
+    const queries: URL[] = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "https://studio.test");
+      if (!/task-123\/(logs|metrics)$/.test(url.pathname)) return original(input, init);
+      queries.push(url);
+      if (queries.length <= 2) {
+        return new Promise<Response>(resolve => pending.push(() => resolve(jsonResponse({ detail: "Old range failed" }, 503))));
+      }
+      return url.pathname.endsWith("/logs")
+        ? jsonResponse({ count: 1, items: [{ timestamp: new Date().toISOString(), message: "fresh range", fields: {} }] })
+        : jsonResponse({ ...metricsResponse("task-123"), warnings: ["Updated metrics range"] });
+    });
+    render(<App />);
+    const shared = await screen.findByLabelText(/Shared telemetry window/, {}, { timeout: 5000 });
+    fireEvent.change(shared, { target: { value: "15m" } });
+    expect(queries).toHaveLength(0);
+    await openTaskTelemetry();
+    expect(pending).toHaveLength(2);
+    fireEvent.change(shared, { target: { value: "1h" } });
+    expect(queries).toHaveLength(4);
+    for (const { searchParams } of queries.slice(2)) {
+      expect(Date.parse(searchParams.get("to")!) - Date.parse(searchParams.get("from")!)).toBe(3600000);
+    }
+    await act(async () => pending.forEach(finish => finish()));
+    expect(screen.getByText("fresh range")).toBeInTheDocument();
+    expect(screen.getByText("Updated metrics range")).toBeInTheDocument();
+    expect(screen.queryByText("Old range failed")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "auto" } });
+    expect(shared).toHaveValue("");
+    fireEvent.change(shared, { target: { value: "1h" } });
+    await flushRenderPromises();
+    expect(screen.getByLabelText("Task log window mode")).toHaveValue("1h");
+  });
+
   it("reloads task investigations, joins and filters while sharing telemetry windows", async () => {
     services[0] = { ...services[0], metrics_config: { provider: "prometheus", base_url: "https://prometheus.example.test", service_selector_labels: { app: "payments-api" } } };
     window.history.replaceState({}, "", "/tasks/payments-api/task-123"); render(<App />); await openTaskTelemetry();
@@ -4180,7 +3843,7 @@ describe("App", () => {
   });
 
   it("saves, reloads and clears scoped task searches without leaking other environments", async () => {
-    const stored = new Map<string, string>(); vi.stubGlobal("localStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key) });
+    const stored = new Map<string, string>(); vi.stubGlobal("localStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) });
     localStorage.setItem("studio:saved-searches", JSON.stringify([false, "service_id=payments-api&task_id=old"]));
     window.history.replaceState({}, "", "/tasks/search?environment=prod&task_id=task-123"); render(<App />); await screen.findByText("Matches:");
     for (const [placeholder, value] of [["service_id", "payments-api"], ["correlation_id", "corr-123"], ["status", "failed"], ["stage", "charge"]]) fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
@@ -4189,7 +3852,6 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save search" })); const saved = JSON.parse(localStorage.getItem("studio:saved-searches")!); expect(saved).toEqual(expect.arrayContaining([expect.stringContaining("correlation_id=corr-123")]));
     fireEvent.change(screen.getByLabelText("Saved searches"), { target: { value: "service_id=payments-api&task_id=old" } }); await waitFor(() => expect(window.location.search).toContain("task_id=old"));
     fireEvent.click(screen.getByRole("button", { name: "Clear" })); expect(screen.queryByText("Matches:")).not.toBeInTheDocument();
-    localStorage.removeItem("studio:saved-searches");
   });
 
   it("bulk reviews only selected failures, reports partial mutations and retries service reads", async () => {
@@ -4292,6 +3954,23 @@ describe("App", () => {
     });
     render(<App />); await waitFor(() => expect(release).toBeDefined()); fireEvent.change(screen.getByPlaceholderText("task_id"), { target: { value: "new" } }); fireEvent.click(screen.getByRole("button", { name: "Search" })); await screen.findByText("Matches:");
     await act(async () => release()); expect(screen.queryByText("Late old search")).not.toBeInTheDocument(); expect(screen.queryByRole("link", { name: "old" })).not.toBeInTheDocument(); expect(screen.getByText("Matches:")).toBeInTheDocument();
+  });
+
+  it("reports a total scoped search failure without stale matches or a false zero", async () => {
+    window.history.replaceState({}, "", "/tasks/search?environment=prod&task_id=task-123");
+    render(<App />);
+    await screen.findByText("Matches:");
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).startsWith("/studio/tasks/search?")
+      ? jsonResponse({ detail: "Index unavailable" }, 503) : original(input, init));
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Search unavailable: payments-api: Index unavailable");
+    expect(screen.queryByText("Matches:")).not.toBeInTheDocument();
+    expect(screen.queryByText("No retained task matches found.")).not.toBeInTheDocument();
+    fetchMock.mockImplementation(original);
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText("Matches:");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("reports partial scoped task searches and unavailable browser storage", async () => {

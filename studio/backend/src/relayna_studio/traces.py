@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import quote
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
-from .events import StudioEventIngestService
+from .events import StudioEventIngestService, _parse_timestamp
 from .federation import _TASK_HISTORY_FEATURES, StudioFederationError, StudioFederationService
-from .logs import StudioLogQuery, StudioLogQueryService
+from .logs import StudioLogEntry, StudioLogQuery, StudioLogQueryService
 from .registry import (
     OutboundUrlPolicyError,
     ServiceNotFoundError,
@@ -181,7 +180,7 @@ class TempoTraceProvider:
                 raise StudioTraceProviderError("Tempo connection profile is unavailable.") from exc
         else:
             headers = {"Accept": "application/json"}
-        path = config.query_path.replace("{trace_id}", quote(trace_id, safe=""))
+        path = config.query_path.replace("{trace_id}", trace_id)
         url = f"{config.base_url.rstrip('/')}{path}"
         backend_url = f"{(config.public_base_url or _browser_safe_base_url(config.base_url)).rstrip('/')}{path}"
         if config.tenant_id:
@@ -240,7 +239,7 @@ class TempoTraceProvider:
                 for raw_span in raw_spans:
                     if isinstance(raw_span, Mapping):
                         spans.append(_normalize_span(raw_span, service=service_name, backend_url=backend_url))
-        return sorted(spans, key=lambda item: item.start_time or "")
+        return sorted(spans, key=lambda item: _timestamp_sort_key(item.start_time))
 
 
 class StudioTraceQueryService:
@@ -262,55 +261,45 @@ class StudioTraceQueryService:
 
     async def query_task_traces(self, service_id: str, task_id: str) -> StudioTraceResponse:
         service = await self._registry_service.get_service(service_id)
-        return await self._query_task_traces_for_service(service=service, task_id=task_id)
+        response = StudioTraceResponse(service_id=service.service_id, task_id=task_id)
+        await self._populate_task_traces(service=service, response=response)
+        return response
 
-    async def _query_task_traces_for_service(
+    async def _populate_task_traces(
         self,
         *,
         service: ServiceRecord,
-        task_id: str,
+        response: StudioTraceResponse,
         detail_payload: Mapping[str, Any] | None = None,
-    ) -> StudioTraceResponse:
-        if service.trace_config is not None:
-            self._availability.check(_provider_key(service.service_id, service.trace_config), StudioTraceProviderError)
-        trace_ids, warnings = await self._discover_task_trace_ids(
+    ) -> None:
+        # The trace path can still show discovery and completed lookups if a later query fails.
+        config = service.trace_config
+        if config is not None:
+            self._availability.check(_provider_key(service.service_id, config), StudioTraceProviderError)
+        response.trace_ids, response.warnings = await self._discover_task_trace_ids(
             service,
-            task_id,
+            response.task_id,
             detail_payload=detail_payload,
         )
-        config = service.trace_config
         if config is None:
-            warnings.append("No trace provider configured for this service.")
-            return StudioTraceResponse(
-                service_id=service.service_id,
-                task_id=task_id,
-                trace_ids=trace_ids,
-                warnings=warnings,
-            )
-        if not trace_ids:
-            warnings.append("No trace identifiers were found in task events or logs.")
-            return StudioTraceResponse(service_id=service.service_id, task_id=task_id, trace_ids=[], warnings=warnings)
+            response.warnings.append("No trace provider configured for this service.")
+            return
+        if not response.trace_ids:
+            response.warnings.append("No trace identifiers were found in task events or logs.")
+            return
         provider = self._providers.get(config.provider)
         if provider is None:
             raise StudioTraceConfigError(
                 f"Unsupported trace provider '{config.provider}' for service '{service.service_id}'."
             )
-        spans: list[StudioTraceSpan] = []
-        for trace_id in trace_ids:
-            spans.extend(
+        for trace_id in response.trace_ids:
+            response.spans.extend(
                 await self._availability.run(
                     _provider_key(service.service_id, config),
                     lambda trace_id=trace_id: provider.query_trace(service=service, config=config, trace_id=trace_id),
                     StudioTraceProviderError,
                 )
             )
-        return StudioTraceResponse(
-            service_id=service.service_id,
-            task_id=task_id,
-            trace_ids=trace_ids,
-            spans=spans,
-            warnings=warnings,
-        )
 
     async def query_task_trace_path(self, service_id: str, task_id: str) -> StudioTracePathResponse:
         service = await self._registry_service.get_service(service_id)
@@ -326,22 +315,17 @@ class StudioTraceQueryService:
             except StudioFederationError as exc:
                 warnings.append(f"Studio could not inspect task detail for trace path evidence: {exc.detail}")
 
+        trace_response = StudioTraceResponse(service_id=service.service_id, task_id=normalized_task_id)
         try:
-            trace_response = await self._query_task_traces_for_service(
-                service=service,
-                task_id=normalized_task_id,
-                detail_payload=detail_payload,
-            )
-            warnings.extend(trace_response.warnings)
+            await self._populate_task_traces(service=service, response=trace_response, detail_payload=detail_payload)
         except (StudioTraceConfigError, StudioTraceProviderError) as exc:
-            fallback_trace_ids: set[str] = set()
-            _collect_detail_trace_ids(detail_payload, fallback_trace_ids)
-            trace_response = StudioTraceResponse(
-                service_id=service.service_id,
-                task_id=normalized_task_id,
-                trace_ids=sorted(fallback_trace_ids),
-            )
-            warnings.append(f"Studio could not enrich the task trace path with provider spans: {exc}")
+            if not trace_response.trace_ids:
+                # A paused provider skips discovery, but task detail is already available.
+                fallback_trace_ids: set[str] = set()
+                _collect_detail_trace_ids(detail_payload, fallback_trace_ids)
+                trace_response.trace_ids = sorted(fallback_trace_ids)
+            trace_response.warnings.append(f"Studio could not enrich the task trace path with provider spans: {exc}")
+        warnings.extend(trace_response.warnings)
 
         event_items: list[dict[str, Any]] = []
         if self._event_ingest_service is not None:
@@ -383,14 +367,22 @@ class StudioTraceQueryService:
                 _collect_detail_trace_ids(detail.model_dump(mode="json"), trace_ids)
             except StudioFederationError as exc:
                 warnings.append(f"Studio could not inspect task detail for trace identifiers: {exc.detail}")
-        if self._log_query_service is not None and service.log_config is not None:
+        config = service.log_config
+        task_id = task_id.strip()
+        if self._log_query_service is not None and config is not None and task_id:
+            needs_filter = (config.task_match_mode == "label" and not config.task_id_label) or (
+                config.task_match_mode in ("regex", "contains")
+                and "{task_id}" not in (config.task_match_template or "{task_id}")
+            )
             try:
                 logs = await self._log_query_service.query_task_logs(
                     service.service_id,
                     task_id,
-                    StudioLogQuery(task_id=task_id, limit=100),
+                    StudioLogQuery(task_id=task_id, query=task_id if needs_filter else None, limit=100),
                 )
-                _collect_trace_ids(logs.model_dump(mode="json"), trace_ids)
+                for entry in logs.items:
+                    if entry.service_id == service.service_id:
+                        _collect_log_trace_ids(entry, trace_ids, task_id=task_id, require_id=needs_filter)
             except Exception:
                 warnings.append("Studio could not inspect task logs for trace identifiers.")
         return sorted(trace_ids), warnings
@@ -408,7 +400,6 @@ def _build_trace_path_response(
     graph = _mapping_or_empty(detail_payload.get("execution_graph"))
     nodes = _trace_path_nodes_from_graph(graph, task_id=task_id)
     edges = _trace_path_edges_from_graph(graph)
-    nodes_by_id = {node.id: node for node in nodes}
     dlq_messages = _dlq_messages_from_detail(detail_payload)
 
     if not nodes:
@@ -422,27 +413,26 @@ def _build_trace_path_response(
                     source="latest_status",
                     source_id=task_id,
                     label="task detail",
-                    payload=_json_object(detail_payload.get("latest_status")),
+                    payload=_mapping_or_empty(detail_payload.get("latest_status")),
                 )
             ],
         )
         nodes.append(root_node)
-        nodes_by_id[root_node.id] = root_node
         _append_history_status_nodes(
             nodes=nodes,
             edges=edges,
-            nodes_by_id=nodes_by_id,
             task_id=task_id,
             history=_mapping_or_empty(detail_payload.get("history")),
         )
 
-    _attach_dlq_messages(nodes=nodes, edges=edges, nodes_by_id=nodes_by_id, dlq_messages=dlq_messages, task_id=task_id)
+    _attach_dlq_messages(nodes=nodes, edges=edges, dlq_messages=dlq_messages, task_id=task_id)
     _attach_events(nodes=nodes, event_items=event_items, fallback_task_id=task_id)
     _append_component_observations(nodes, edges, detail_payload, task_id=task_id)
-    _attach_spans(nodes=nodes, edges=edges, nodes_by_id=nodes_by_id, spans=trace_response.spans, task_id=task_id)
+    _attach_spans(nodes=nodes, edges=edges, spans=trace_response.spans, task_id=task_id)
 
-    nodes = sorted(nodes, key=lambda item: (_timestamp_sort_key(item.started_at), item.id))
-    edges = sorted(edges, key=lambda item: (_timestamp_sort_key(item.timestamp), item.id))
+    # Keep history order for equal instants, including multi-digit status indexes.
+    nodes.sort(key=lambda item: _timestamp_sort_key(item.started_at))
+    edges.sort(key=lambda item: _timestamp_sort_key(item.timestamp))
     summary = _trace_path_summary(
         graph=graph,
         nodes=nodes,
@@ -545,7 +535,6 @@ def _append_history_status_nodes(
     *,
     nodes: list[StudioTracePathNode],
     edges: list[StudioTracePathEdge],
-    nodes_by_id: dict[str, StudioTracePathNode],
     task_id: str,
     history: Mapping[str, Any],
 ) -> None:
@@ -575,7 +564,6 @@ def _append_history_status_nodes(
             ],
         )
         nodes.append(node)
-        nodes_by_id[node_id] = node
         edge_id = f"{previous_id}->{node_id}:status"
         edges.append(
             StudioTracePathEdge(
@@ -667,7 +655,11 @@ def _attach_events(
             task_id=_string(item.get("task_id")) or fallback_task_id,
             event_type=event_type,
             payload=payload,
+            event_id=_first_string(item.get("event_id"), payload.get("event_id")),
+            timestamp=_first_string(item.get("timestamp"), payload.get("timestamp")),
         )
+        if target is None:
+            continue
         target.evidence.append(evidence)
         if target.trace_id is None:
             target.trace_id = _string(payload.get("trace_id"))
@@ -679,7 +671,6 @@ def _attach_dlq_messages(
     *,
     nodes: list[StudioTracePathNode],
     edges: list[StudioTracePathEdge],
-    nodes_by_id: dict[str, StudioTracePathNode],
     dlq_messages: list[dict[str, Any]],
     task_id: str,
 ) -> None:
@@ -710,7 +701,6 @@ def _attach_dlq_messages(
             evidence=[evidence],
         )
         nodes.append(node)
-        nodes_by_id[node_id] = node
         source = _latest_non_dlq_node(nodes, task_id=task_id, before=timestamp)
         if source is not None:
             edges.append(
@@ -729,7 +719,6 @@ def _attach_spans(
     *,
     nodes: list[StudioTracePathNode],
     edges: list[StudioTracePathEdge],
-    nodes_by_id: dict[str, StudioTracePathNode],
     spans: list[StudioTraceSpan],
     task_id: str,
 ) -> None:
@@ -765,7 +754,6 @@ def _attach_spans(
             )
             nodes.append(target)
             index.add(target)
-            nodes_by_id[node_id] = target
         target.evidence.append(evidence)
         target.trace_id = target.trace_id or span.trace_id
         target.span_id = target.span_id or span.span_id
@@ -811,21 +799,42 @@ def _best_node_for_event(
     task_id: str,
     event_type: str,
     payload: Mapping[str, Any],
-) -> StudioTracePathNode:
+    event_id: str | None = None,
+    timestamp: str | None = None,
+) -> StudioTracePathNode | None:
     queue_name = _string(payload.get("queue_name"))
     stage = _string(payload.get("stage"))
     lowered = event_type.lower()
     candidates = [node for node in nodes if node.task_id == task_id]
+    if lowered.startswith("status."):
+        status = (_string(payload.get("status")) or lowered.removeprefix("status.")).lower()
+        instant = _parse_iso_timestamp(timestamp)
+        matches = []
+        for node in candidates:
+            if node.kind != "status_event":
+                continue
+            # History carries event IDs. Execution graphs may only have status and time.
+            original = node.evidence[0].payload if node.evidence else {}
+            annotations = _mapping_or_empty(original.get("annotations"))
+            original_id = _first_string(original.get("event_id"), annotations.get("event_id"))
+            if event_id and original_id:
+                if event_id == original_id:
+                    return node
+                continue
+            node_status = _string(annotations.get("status")) or node.label
+            if node_status.lower() != status:
+                continue
+            started = _parse_iso_timestamp(node.started_at)
+            if instant is None or started is None or instant == started:
+                matches.append(node)
+        # Ambiguous events stay in the timeline without assigning a trace to a guessed node.
+        return matches[0] if len(matches) == 1 else None
     if not candidates:
         candidates = nodes
     if "deadletter" in lowered or "dead_letter" in lowered or "dlq" in lowered:
         dlq = _first_node(candidates, kind="dlq_record", queue_name=queue_name)
         if dlq is not None:
             return dlq
-    if "status." in lowered:
-        status = _first_node(candidates, kind="status_event")
-        if status is not None:
-            return status
     if stage:
         stage_node = _first_node(candidates, stage=stage)
         if stage_node is not None:
@@ -841,11 +850,7 @@ def _best_node_for_dlq(nodes: list[StudioTracePathNode], item: Mapping[str, Any]
     task_id = _string(item.get("task_id"))
     queue_name = _string(item.get("queue_name"))
     candidates = [node for node in nodes if node.kind == "dlq_record" and (task_id is None or node.task_id == task_id)]
-    if queue_name:
-        queue_match = _first_node(candidates, queue_name=queue_name)
-        if queue_match is not None:
-            return queue_match
-    return candidates[0] if candidates else None
+    return _first_node(candidates, queue_name=queue_name)
 
 
 class _SpanNodeIndex:
@@ -915,11 +920,12 @@ def _trace_path_summary(
         _latest_timestamp(*(node.ended_at or node.started_at for node in nodes)),
         _latest_timestamp(*(span.end_time for span in spans)),
     )
+    duration_ms = _float_or_none(graph_summary.get("duration_ms"))
     return StudioTracePathSummary(
         status=_string(graph_summary.get("status")) or _latest_status_from_nodes(nodes),
         started_at=started_at,
         ended_at=ended_at,
-        duration_ms=_float_or_none(graph_summary.get("duration_ms")) or _duration_ms(started_at, ended_at),
+        duration_ms=duration_ms if duration_ms is not None else _duration_ms(started_at, ended_at),
         graph_completeness=_string(graph_summary.get("graph_completeness")),
         trace_ids=trace_ids,
         node_count=len(nodes),
@@ -990,22 +996,39 @@ def _collect_detail_trace_ids(detail: Mapping[str, Any], output: set[str]) -> No
                 output.add(trace_id)
 
 
-def _collect_trace_ids(value: Any, output: set[str]) -> None:
+def _collect_log_trace_ids(entry: StudioLogEntry, output: set[str], *, task_id: str, require_id: bool) -> None:
+    try:
+        message = json.loads(entry.message)
+    except ValueError:
+        message = {}
+    # A fallback text search also returns substrings and mentions of unrelated tasks.
+    labels = _mapping_or_empty(entry.fields.get("labels"))
+    body = message if isinstance(message, Mapping) else {}
+    ids = (entry.task_id, _string(labels.get("task_id")), _string(body.get("task_id")))
+    if (require_id and task_id not in ids) or any(value and value != task_id for value in ids):
+        return
+    _collect_trace_ids(message, output, task_id=task_id)
+    _collect_trace_ids(entry.fields, output, task_id=task_id)
+
+
+def _collect_trace_ids(value: Any, output: set[str], *, task_id: str | None = None) -> None:
     if isinstance(value, Mapping):
+        if task_id is not None and _string(value.get("task_id")) not in (None, task_id):
+            return
         raw = value.get("trace_id")
         if isinstance(raw, str) and _is_trace_id(raw):
             output.add(raw)
         for item in value.values():
-            _collect_trace_ids(item, output)
+            _collect_trace_ids(item, output, task_id=task_id)
     elif isinstance(value, list):
         for item in value:
-            _collect_trace_ids(item, output)
+            _collect_trace_ids(item, output, task_id=task_id)
     elif isinstance(value, str) and '"trace_id"' in value:
         try:
             parsed = json.loads(value)
         except ValueError:
             return
-        _collect_trace_ids(parsed, output)
+        _collect_trace_ids(parsed, output, task_id=task_id)
 
 
 def _is_trace_id(value: str) -> bool:
@@ -1013,7 +1036,11 @@ def _is_trace_id(value: str) -> bool:
 
 
 def _browser_safe_base_url(value: str) -> str:
-    return value.replace("://host.docker.internal", "://localhost", 1)
+    parts = urlsplit(value)
+    if parts.hostname != "host.docker.internal":
+        return value
+    netloc = "localhost" if parts.port is None else f"localhost:{parts.port}"
+    return parts._replace(netloc=netloc).geturl()
 
 
 def _attributes(items: Any) -> dict[str, Any]:
@@ -1043,8 +1070,13 @@ def _attribute_value(value: Any) -> Any:
 
 def _normalize_span(raw: Mapping[str, Any], *, service: str | None, backend_url: str) -> StudioTraceSpan:
     attributes = _attributes(raw.get("attributes", []))
-    start_ns = _int_or_none(raw.get("startTimeUnixNano") or raw.get("start_time_unix_nano"))
-    end_ns = _int_or_none(raw.get("endTimeUnixNano") or raw.get("end_time_unix_nano"))
+    try:
+        start_ns = _int_or_none(raw.get("startTimeUnixNano", raw.get("start_time_unix_nano")))
+        end_ns = _int_or_none(raw.get("endTimeUnixNano", raw.get("end_time_unix_nano")))
+        start_time = _ns_to_iso(start_ns)
+        end_time = _ns_to_iso(end_ns)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise StudioTraceProviderError("Tempo returned an out-of-range span timestamp.") from exc
     duration_ms = None
     if start_ns is not None and end_ns is not None and end_ns >= start_ns:
         duration_ms = (end_ns - start_ns) / 1_000_000
@@ -1056,8 +1088,8 @@ def _normalize_span(raw: Mapping[str, Any], *, service: str | None, backend_url:
         kind=_string(raw.get("kind")),
         service=service,
         source=_string(attributes.get("service.name") or attributes.get("messaging.system") or service),
-        start_time=_ns_to_iso(start_ns),
-        end_time=_ns_to_iso(end_ns),
+        start_time=start_time,
+        end_time=end_time,
         duration_ms=duration_ms,
         attributes=attributes,
         backend_url=backend_url,
@@ -1078,7 +1110,7 @@ def _tempo_id_to_hex(value: Any, *, byte_length: int) -> str:
         return lower
     try:
         decoded = base64.b64decode(raw, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         return raw
     if len(decoded) != byte_length:
         return raw
@@ -1125,10 +1157,6 @@ def _mapping_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _json_object(value: Any) -> dict[str, Any]:
-    return dict(value) if isinstance(value, Mapping) else {}
-
-
 def _int_counts(value: Any) -> dict[str, int]:
     if not isinstance(value, Mapping):
         return {}
@@ -1147,28 +1175,21 @@ def _list_of_mappings(value: Any) -> list[Mapping[str, Any]]:
 
 
 def _dedupe_strings(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        deduped.append(value)
-    return deduped
+    return list(dict.fromkeys(values))
 
 
-def _timestamp_sort_key(value: str | None) -> str:
-    return _string(value) or ""
+def _timestamp_sort_key(value: str | None) -> datetime:
+    return _parse_iso_timestamp(value) or datetime.min.replace(tzinfo=UTC)
 
 
 def _earliest_timestamp(*values: str | None) -> str | None:
-    timestamps = sorted(value for value in (_string(item) for item in values) if value)
-    return timestamps[0] if timestamps else None
+    timestamps = ((instant, value) for value in values if (instant := _parse_iso_timestamp(value)) is not None)
+    return min(timestamps, default=(None, None))[1]
 
 
 def _latest_timestamp(*values: str | None) -> str | None:
-    timestamps = sorted(value for value in (_string(item) for item in values) if value)
-    return timestamps[-1] if timestamps else None
+    timestamps = ((instant, value) for value in values if (instant := _parse_iso_timestamp(value)) is not None)
+    return max(timestamps, default=(None, None))[1]
 
 
 def _duration_ms(started_at: str | None, ended_at: str | None) -> float | None:
@@ -1180,16 +1201,11 @@ def _duration_ms(started_at: str | None, ended_at: str | None) -> float | None:
 
 
 def _parse_iso_timestamp(value: str | None) -> datetime | None:
-    normalized = _string(value)
-    if normalized is None:
-        return None
-    if normalized.endswith("Z"):
-        normalized = f"{normalized[:-1]}+00:00"
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
+        return _parse_timestamp(_string(value))
+    except OverflowError:
+        # Applying a UTC offset can cross datetime's year limits.
         return None
-    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _state_from_status(status: str) -> str:
@@ -1210,11 +1226,8 @@ def _state_from_status(status: str) -> str:
 
 
 def _latest_status_from_nodes(nodes: list[StudioTracePathNode]) -> str | None:
-    status_nodes = [node for node in nodes if node.kind == "status_event"]
-    if not status_nodes:
-        return None
-    latest = sorted(status_nodes, key=lambda item: (_timestamp_sort_key(item.started_at), item.id))[-1]
-    return latest.label
+    # Nodes are already in chronological order.
+    return next((node.label for node in reversed(nodes) if node.kind == "status_event"), None)
 
 
 def _first_node(
@@ -1241,18 +1254,15 @@ def _latest_non_dlq_node(
     task_id: str,
     before: str | None,
 ) -> StudioTracePathNode | None:
+    cutoff = _parse_iso_timestamp(before)
     candidates = [
         node
         for node in nodes
         if node.task_id == task_id
         and node.kind != "dlq_record"
-        and _timestamp_sort_key(node.started_at) <= _timestamp_sort_key(before)
+        and (cutoff is None or _timestamp_sort_key(node.started_at) <= cutoff)
     ]
-    if not candidates:
-        candidates = [node for node in nodes if node.task_id == task_id and node.kind != "dlq_record"]
-    if not candidates:
-        return None
-    return sorted(candidates, key=lambda item: (_timestamp_sort_key(item.started_at), item.id))[-1]
+    return max(reversed(candidates), key=lambda item: _timestamp_sort_key(item.started_at), default=None)
 
 
 def _span_task_id(span: StudioTraceSpan) -> str | None:

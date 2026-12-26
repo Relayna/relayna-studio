@@ -36,6 +36,43 @@ it("orders and deduplicates retained and live deltas and publishes only final te
   expect(screen.getByText("Final result")).toBeVisible();
 });
 
+it("uses fresh terminal evidence for a retry without replaying the previous stream", () => {
+  const first = "2026-10-02T07:32:00Z";
+  const next = "2026-10-02T07:33:00Z";
+  const failed = { ...failure("timeout"), timestamp: first };
+  const completed = { ...done, timestamp: next };
+  const retained = [
+    { ...chunk(1, "old"), timestamp: "2026-10-02T07:31:55Z" }, failed,
+    { ...chunk(1, "new"), timestamp: "2026-10-02T07:32:59Z" },
+  ];
+  const { rerender } = render(activity(retained, completed));
+  expect(screen.getByText("Final")).toBeVisible();
+  expect(screen.queryByText(/timeout|Incomplete replay/)).toBeNull();
+  rerender(activity([...retained, completed], failed));
+  expect(screen.getByText("Final")).toBeVisible();
+  rerender(activity([failed], completed));
+  expect(screen.getByText("Final")).toBeVisible();
+  for (const timestamp of [undefined, first, "2026-10-02T07:31:00Z"]) {
+    rerender(activity([failed], { ...done, timestamp }));
+    expect(screen.getByText("timeout")).toBeVisible();
+    expect(screen.queryByText("Final")).toBeNull();
+  }
+});
+
+it("never offers a draft after a terminal status, even without publishable final text", () => {
+  const events = [chunk(1, "private draft")];
+  const { rerender } = render(activity(events));
+  expect(screen.getByText("private draft")).toBeVisible();
+  for (const terminal of [
+    { status: "cancelled" }, { status: "failed" }, { status: "completed" },
+    ...[" ", "Bearer private", "x".repeat(131073)].map(text => ({ ...done, result: { text } })),
+  ]) {
+    rerender(activity(events, terminal));
+    expect(screen.getByText("Bridge activity")).toBeVisible();
+    expect(screen.queryByText(/Partial output|private|Final result/)).toBeNull();
+  }
+});
+
 it("withholds gaps, secrets, gated drafts and conflicting or excessive fragments", () => {
   const { rerender } = render(activity([chunk(2, "private")]));
   expect(screen.getByText(/Incomplete replay/)).toBeVisible();
@@ -118,9 +155,36 @@ it("resumes on visibility and falls back without a stream cursor", async () => {
   expect(update).toHaveBeenCalledWith(next);
 });
 
-it("does not retry a stream that denied the read", async () => {
-  const { result, fetch } = follow(chunk(1, "A"), response({ state: "denied" }));
+it("keeps explicit joins on authorized same-task snapshots only", async () => {
+  const joined = detail([], step("polling"));
+  joined.joined_refs = [{ task_ref: joined.task_ref, join_kind: "correlation_id", matched_value: "session" }];
+  joined.join_warnings = [{ code: "partial", detail: "Limited evidence" }];
+  const next = detail([], done);
+  const denied = { ...next, errors: [{ code: "upstream_auth_failure", detail: "Denied", retryable: false }] };
+  const { fetch, update, rerender } = follow(step("polling"), response(next), response(denied),
+    response({ ...next, task_id: "other" }), response({ ...next, service_id: "other" }));
+  rerender(joined);
+  await advance(3000);
+  expect(fetch).toHaveBeenCalledWith("/studio/tasks/reports/november?join=none", expect.anything());
+  expect(update).toHaveBeenCalledWith({ ...next, joined_refs: joined.joined_refs, join_warnings: joined.join_warnings });
+  for (const expected of [denied, null, null]) {
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await advance(1);
+    expect(update).toHaveBeenLastCalledWith(expected);
+  }
+});
+
+it("stops following a normalized portable terminal status", async () => {
+  const { fetch } = follow({ ...chunk(1, "A"), status: " ERRORED " });
+  await advance(4000);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([200, 403])("does not retry a stream that denied the read (%s)", async status => {
+  const { result, fetch } = follow(chunk(1, "A"), response({ state: "denied" }, status));
   await advance(10000);
   expect(result.current).toMatch(/denied/);
+  act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+  await advance(1);
   expect(fetch).toHaveBeenCalledTimes(1);
 });

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -129,6 +129,22 @@ class StudioRuntime:
     recovery_service: _RecoveryService | None = None
     recovery_task: asyncio.Task[None] | None = None
 
+    @property
+    def _provider_clients_by_name(self) -> dict[str, httpx.AsyncClient]:
+        return dict(zip(("loki", "prometheus", "tempo"), self._provider_http_clients, strict=True))
+
+
+async def _finish_worker(task: asyncio.Task[None]) -> None:
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+    except TimeoutError:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
 
 class _StudioLifespan:
     def __init__(
@@ -149,7 +165,6 @@ class _StudioLifespan:
         event_store_prefix: str,
         event_store_ttl_seconds: int | None,
         event_history_maxlen: int,
-        push_ingest_enabled: bool,
         pull_sync_interval_seconds: float | None,
         health_store_prefix: str,
         health_refresh_interval_seconds: float | None,
@@ -185,7 +200,6 @@ class _StudioLifespan:
         self._event_store_prefix = event_store_prefix
         self._event_store_ttl_seconds = event_store_ttl_seconds
         self._event_history_maxlen = event_history_maxlen
-        self._push_ingest_enabled = push_ingest_enabled
         self._pull_sync_interval_seconds = pull_sync_interval_seconds
         self._health_store_prefix = health_store_prefix
         self._health_refresh_interval_seconds = health_refresh_interval_seconds
@@ -206,10 +220,6 @@ class _StudioLifespan:
         self._failed_task_email_batch_wait_seconds = failed_task_email_batch_wait_seconds
         self._entra_config = entra_config
         self._runtime: StudioRuntime | None = None
-
-    @property
-    def app_state_key(self) -> str:
-        return self._app_state_key
 
     def ensure_runtime(self) -> StudioRuntime:
         if self._runtime is None:
@@ -237,7 +247,9 @@ class _StudioLifespan:
             registry_store = (
                 PostgresServiceRegistryStore(database)
                 if database is not None
-                else RedisServiceRegistryStore(redis, prefix=self._registry_prefix)
+                else RedisServiceRegistryStore(
+                    redis, prefix=self._registry_prefix, health_prefix=self._health_store_prefix
+                )
             )
             search_store = (
                 PostgresStudioSearchStore(database)
@@ -289,7 +301,9 @@ class _StudioLifespan:
             health_store = (
                 PostgresStudioHealthStore(database)
                 if database is not None
-                else RedisStudioHealthStore(redis, prefix=self._health_store_prefix)
+                else RedisStudioHealthStore(
+                    redis, prefix=self._health_store_prefix, registry_prefix=self._registry_prefix
+                )
             )
             search_service = StudioSearchService(
                 registry_service=registry_service,
@@ -423,7 +437,6 @@ class _StudioLifespan:
                 if database is not None
                 else None
             )
-            failed_task_email_configured = self._failed_task_email_configured()
             failed_task_email_worker = self._build_failed_task_email_worker(
                 redis=redis,
                 http_client=http_client,
@@ -465,7 +478,7 @@ class _StudioLifespan:
                 health_refresh_worker=health_refresh_worker,
                 retention_worker=retention_worker,
                 failed_task_email_settings_store=failed_task_email_settings_store,
-                failed_task_email_configured=failed_task_email_configured,
+                failed_task_email_configured=failed_task_email_worker is not None,
                 failed_task_email_receivers=self._failed_task_email_receivers,
                 failed_task_email_worker=failed_task_email_worker,
                 database=database,
@@ -585,75 +598,43 @@ class _StudioLifespan:
                     runtime.recovery_task = asyncio.create_task(runtime.recovery_service.run(), name="studio-recovery")
                 yield
             finally:
-                if runtime.recovery_task is not None:
-                    runtime.recovery_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await runtime.recovery_task
-                    runtime.recovery_task = None
-                if runtime.pull_sync_worker is not None:
-                    runtime.pull_sync_worker.stop()
-                if runtime.health_refresh_worker is not None:
-                    runtime.health_refresh_worker.stop()
-                if runtime.retention_worker is not None:
-                    runtime.retention_worker.stop()
-                if runtime.failed_task_email_worker is not None:
-                    runtime.failed_task_email_worker.stop()
-                if runtime.outbox_relay is not None:
-                    runtime.outbox_relay.stop()
-                if runtime.pull_sync_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.pull_sync_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.pull_sync_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.pull_sync_task
-                    finally:
-                        runtime.pull_sync_task = None
-                if runtime.health_refresh_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.health_refresh_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.health_refresh_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.health_refresh_task
-                    finally:
-                        runtime.health_refresh_task = None
-                if runtime.retention_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.retention_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.retention_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.retention_task
-                    finally:
-                        runtime.retention_task = None
-                if runtime.failed_task_email_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.failed_task_email_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.failed_task_email_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.failed_task_email_task
-                    finally:
-                        runtime.failed_task_email_task = None
-                if runtime.outbox_relay_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.outbox_relay_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.outbox_relay_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.outbox_relay_task
-                    finally:
-                        runtime.outbox_relay_task = None
-                # A custom factory may return the same client more than once.
-                clients = {id(client): client for client in (runtime.http_client, *runtime._provider_http_clients)}
-                for client in clients.values():
-                    await client.aclose()
-                await runtime.redis.aclose()
-                if runtime.database is not None:
-                    await runtime.database.dispose()
-                if hasattr(app.state, self._app_state_key):
-                    delattr(app.state, self._app_state_key)
+                # Unwind in reverse registration order. A failed worker or client
+                # must not strand other tasks, connections, or application state.
+                async with AsyncExitStack() as cleanup:
+                    if hasattr(app.state, self._app_state_key):
+                        cleanup.callback(delattr, app.state, self._app_state_key)
+                    if runtime.database is not None:
+                        cleanup.push_async_callback(runtime.database.dispose)
+                    cleanup.push_async_callback(runtime.redis.aclose)
+                    # A custom factory may return the same client more than once.
+                    clients = {id(client): client for client in (runtime.http_client, *runtime._provider_http_clients)}
+                    for client in reversed(clients.values()):
+                        cleanup.push_async_callback(client.aclose)
+
+                    for task in (
+                        runtime.outbox_relay_task,
+                        runtime.failed_task_email_task,
+                        runtime.retention_task,
+                        runtime.health_refresh_task,
+                        runtime.pull_sync_task,
+                    ):
+                        if task is not None:
+                            cleanup.push_async_callback(_finish_worker, task)
+                    runtime.pull_sync_task = runtime.health_refresh_task = runtime.retention_task = None
+                    runtime.failed_task_email_task = runtime.outbox_relay_task = None
+                    for worker in (
+                        runtime.outbox_relay,
+                        runtime.failed_task_email_worker,
+                        runtime.retention_worker,
+                        runtime.health_refresh_worker,
+                        runtime.pull_sync_worker,
+                    ):
+                        if worker is not None:
+                            cleanup.callback(worker.stop)
+                    if runtime.recovery_task is not None:
+                        runtime.recovery_task.cancel()
+                        cleanup.push_async_callback(_finish_worker, runtime.recovery_task)
+                        runtime.recovery_task = None
 
         return lifespan()
 
@@ -719,7 +700,6 @@ def create_studio_app(
         event_store_prefix=event_store_prefix,
         event_store_ttl_seconds=event_store_ttl_seconds,
         event_history_maxlen=event_history_maxlen,
-        push_ingest_enabled=push_ingest_enabled,
         pull_sync_interval_seconds=pull_sync_interval_seconds,
         health_store_prefix=health_store_prefix,
         health_refresh_interval_seconds=health_refresh_interval_seconds,
@@ -747,7 +727,7 @@ def create_studio_app(
     app.include_router(
         _create_profile_router(
             _ProfileStore(runtime.database, runtime.outbound_policy),
-            dict(zip(("loki", "prometheus", "tempo"), runtime._provider_http_clients, strict=True)),
+            runtime._provider_clients_by_name,
         )
     )
     app.include_router(create_studio_search_router(search_service=runtime.search_service))
@@ -778,9 +758,7 @@ def create_studio_app(
             runtime.registry_service,
             runtime.redis,
             runtime.http_client,
-            StudioOutboundUrlPolicy(
-                allowed_hosts=capability_refresh_allowed_hosts, allowed_networks=capability_refresh_allowed_networks
-            ),
+            runtime.outbound_policy,
             database=runtime.database,
         )
     )

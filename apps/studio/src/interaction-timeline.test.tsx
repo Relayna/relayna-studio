@@ -93,6 +93,16 @@ describe("task interaction evidence", () => {
     expect(screen.queryByText("Active")).toBeNull();
   });
 
+  it("marks a conflicting approval as unknown without duplicating the request", () => {
+    const event = { ...approval, event_id: "review" };
+    const latest = structuredClone(event);
+    latest.meta.interaction.question.prompt = "Delete?";
+    render(timeline([event], latest));
+    expect(screen.getAllByText("Approval request")).toHaveLength(1);
+    expect(screen.getByText("State unknown")).toBeVisible();
+    expect(screen.queryByText("Active")).toBeNull();
+  });
+
   it.each(["completed", "failed", "cancelled", "finalizing", "paused", "revising", "running"])(
     "closes the earlier request when the latest status is %s without metadata", (status) => {
       render(timeline([waiting], { status }));
@@ -307,6 +317,21 @@ describe("conversation history", () => {
     expect(screen.queryByText("stale")).toBeNull();
   });
 
+  it("reconciles the latest copy of a retained publication without adding a second row", () => {
+    const retained = { ...measured(1, { input_tokens: 0, model: "small" }), status: "completed", event_id: "done" };
+    const latest = { ...measured(1, { input_tokens: 8, output_tokens: 0 }), status: "completed", event_id: "done" };
+    const { rerender, container } = render(timeline([retained], latest));
+    expect(screen.getByRole("list", { name: /Interactions/ }).children).toHaveLength(1);
+    expect(usageRows()[0]).toHaveTextContent("ModelsmallInput tokensUnavailableOutput tokens0");
+    fireEvent.click(screen.getByText("View content revision 1"));
+    expect(screen.getByText("Text 1")).toBeVisible();
+    rerender(timeline([retained], { ...latest, result: { text: "different" } }));
+    expect(usageRows()[0]).toHaveTextContent("Conflicting publications");
+    expect(container).not.toHaveTextContent(/Text 1|different|small|Input tokens|View content/);
+    rerender(timeline([retained], { ...latest, task_id: "foreign", result: { text: "different" } }));
+    expect(usageRows()[0]).toHaveTextContent("ModelsmallInput tokens0");
+  });
+
   it("compares across branches in either order and marks missing, invalid and conflicting ancestors", () => {
     const history = [published(1, "root"), published(2, "left", 1), published(3, "right", 1),
       published(4, "deep", 2), published(6, "gap", 5), published(7, "bad", 7),
@@ -434,6 +459,26 @@ describe("conversation history", () => {
     expect(container).not.toHaveTextContent("hidden");
     expect(screen.getByText("Task tokens · unavailable")).toBeVisible();
     expect(screen.getByText(/Queued to first output · n\/a/)).toBeVisible();
+  });
+
+  it("never reopens a retained request after a terminal event", () => {
+    const { rerender } = render(timeline([{ status: "completed" }, waiting]));
+    expect(screen.getByText("Closed")).toBeVisible();
+    rerender(timeline([{ status: " FAILED " }, approval]));
+    expect(screen.getByText("Closed")).toBeVisible();
+    expect(screen.queryByText("Active")).toBeNull();
+  });
+
+  it("times only publications that still have visible text after reconciliation", () => {
+    const history = [
+      { status: "queued", timestamp: "2026-01-01T00:00:00Z" },
+      { ...published(1, "one"), timestamp: "2026-01-01T00:00:01Z" },
+      published(1, "conflict"),
+    ];
+    const { rerender } = render(timeline(history));
+    expect(screen.getByText("Queued to first output · n/a")).toBeVisible();
+    rerender(timeline([...history, { ...published(2, "two"), timestamp: "2026-01-01T00:00:00.500Z" }]));
+    expect(screen.getByText("Queued to first output · 500 ms")).toBeVisible();
   });
 
   it("keeps the question open for a reply at the same interaction revision", () => {

@@ -12,6 +12,7 @@ RUFF_FLAGS      := --line-length $(LINE_LENGTH)
 PY_PATHS        := src tests
 IMAGE_NAME      := relayna-studio-backend
 ALEMBIC         := $(RUN) alembic -c alembic.ini
+TEST_ALEMBIC    = RELAYNA_STUDIO_DATABASE_URL="$${RELAYNA_STUDIO_TEST_DATABASE_URL}" $(ALEMBIC)
 
 .DEFAULT_GOAL := help
 
@@ -53,7 +54,7 @@ integration: ## Run real PostgreSQL and Redis integration tests
 .PHONY: test-db-upgrade
 test-db-upgrade: ## Prepare a disposable PostgreSQL test database without a downgrade
 	@test -n "$${RELAYNA_STUDIO_TEST_DATABASE_URL}" || (echo "Set RELAYNA_STUDIO_TEST_DATABASE_URL" >&2; exit 2)
-	@RELAYNA_STUDIO_DATABASE_URL="$${RELAYNA_STUDIO_TEST_DATABASE_URL}" $(ALEMBIC) upgrade head
+	@$(TEST_ALEMBIC) upgrade head
 
 .PHONY: db-upgrade
 db-upgrade: ## Upgrade the configured Studio PostgreSQL database to head
@@ -72,10 +73,10 @@ db-current: ## Show the configured Studio PostgreSQL schema revision
 
 .PHONY: db-migration-cycle
 db-migration-cycle: ## Destructively verify upgrade/downgrade/upgrade on a disposable database
-	@test -n "$${RELAYNA_STUDIO_DATABASE_URL}" || (echo "Set RELAYNA_STUDIO_DATABASE_URL" >&2; exit 2)
-	$(ALEMBIC) upgrade head
-	$(ALEMBIC) downgrade base
-	$(ALEMBIC) upgrade head
+	@test -n "$${RELAYNA_STUDIO_TEST_DATABASE_URL}" || (echo "Set RELAYNA_STUDIO_TEST_DATABASE_URL" >&2; exit 2)
+	@$(TEST_ALEMBIC) upgrade head
+	@$(TEST_ALEMBIC) downgrade base
+	@$(TEST_ALEMBIC) upgrade head
 
 .PHONY: coverage
 coverage: ## Run whole-package backend coverage gate

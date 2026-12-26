@@ -8,7 +8,11 @@ import type { RecoveryPlan, RecoveryPreview } from "../types";
 vi.mock("../api", () => ({ previewRecovery: vi.fn(), createRecoveryPlan: vi.fn(), fetchRecoveryPlans: vi.fn(), fetchRecoveryPlan: vi.fn(), controlRecoveryPlan: vi.fn() }));
 const auth = { isAdmin: true };
 vi.mock("../auth-context", () => ({ useStudioAuth: () => auth }));
-const service = { service_id: "svc", name: "Payments", environment: "staging" };
+const routes = ["failed_tasks.detail", "failed_tasks.retry"];
+const service = {
+  service_id: "svc", name: "Payments", environment: "staging", base_url: "https://payments.test",
+  auth_mode: "internal_network", status: "healthy", capabilities: { supported_routes: routes },
+};
 vi.mock("../services-context", () => ({ useStudioServices: () => ({ services: [service], servicesById: new Map([["svc", service]]) }) }));
 const preview: RecoveryPreview = { service_id: "svc", service_name: "Payments", environment: "staging", base_url: "https://payments.test", interval_seconds: 2, note: "", preview_digest: "a".repeat(64), eligible: true, warning: "Preview checks eligibility.", items: [
   { failure_id: "f0", original_task_id: "old-0", target_queue: "payments", payload_available: true, eligible: true, errors: [] },
@@ -22,6 +26,9 @@ function mount(path = "/recovery", state?: unknown) {
 }
 beforeEach(() => {
   vi.clearAllMocks(); auth.isAdmin = true;
+  service.capabilities.supported_routes = routes;
+  service.status = "healthy";
+  service.base_url = preview.base_url;
   vi.mocked(api.previewRecovery).mockResolvedValue(structuredClone(preview));
   vi.mocked(api.createRecoveryPlan).mockResolvedValue(structuredClone(plan));
   vi.mocked(api.fetchRecoveryPlans).mockResolvedValue({ items: [], count: 0 });
@@ -29,6 +36,49 @@ beforeEach(() => {
   vi.mocked(api.controlRecoveryPlan).mockResolvedValue({ ...structuredClone(plan), state: "running", version: 1, allowance: 2 });
 });
 describe("Recovery Center", () => {
+  it.each(["disabled", ...routes])("blocks preparation and dispatch without service support (%s)", async (missing) => {
+    if (missing === "disabled") service.status = "disabled";
+    else service.capabilities.supported_routes = routes.filter((route) => route !== missing);
+    const composer = mount("/recovery", { recovery: { service_id: "svc", failure_ids: ["f0"] } });
+    await screen.findByText("No recovery plans yet. Select failed tasks to prepare the first cohort.");
+    expect(screen.queryByRole("option", { name: "Payments · staging" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview cohort" })).toBeDisabled();
+    expect(api.previewRecovery).not.toHaveBeenCalled();
+    composer.unmount();
+    vi.mocked(api.fetchRecoveryPlan).mockResolvedValue({ ...plan, state: "paused", allowance: 2 });
+    mount("/recovery/plan-1");
+    await screen.findByLabelText("Recovery report");
+    expect(screen.queryByRole("button", { name: /Review next|Review remaining|Resume authorized/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop new dispatch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm stop" }));
+    await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "stop", 0, 5));
+  });
+  it("blocks saving a successful preview when the retry route disappears", async () => {
+    const page = () => <MemoryRouter><RecoveryCenterPage /></MemoryRouter>;
+    const view = render(page());
+    fireEvent.change(screen.getByLabelText("Recovery service"), { target: { value: "svc" } });
+    fireEvent.change(screen.getByLabelText("Failure IDs in batch order"), { target: { value: "f0,f1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
+    const save = await screen.findByRole("button", { name: "Save pinned plan" });
+    expect(save).toBeEnabled();
+    service.capabilities.supported_routes = ["failed_tasks.detail"];
+    view.rerender(page());
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(api.createRecoveryPlan).not.toHaveBeenCalled();
+  });
+  it("withdraws an open authorization when the pinned endpoint changes", async () => {
+    const page = () => <MemoryRouter initialEntries={["/recovery/plan-1"]}>
+      <Routes><Route path="/recovery/:planId" element={<RecoveryCenterPage />} /></Routes>
+    </MemoryRouter>;
+    const view = render(page());
+    fireEvent.click(await screen.findByRole("button", { name: "Review next batch" }));
+    expect(screen.getByRole("button", { name: "Authorize batch" })).toBeEnabled();
+    service.base_url = "https://other.test";
+    view.rerender(page());
+    expect(screen.queryByRole("button", { name: "Authorize batch" })).toBeNull();
+    expect(api.controlRecoveryPlan).not.toHaveBeenCalled();
+  });
   it("previews the exact handoff, saves without dispatching, then requires batch confirmation", async () => {
     mount("/recovery", { recovery: { service_id: "svc", failure_ids: ["f0", "f1"] } });
     fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
@@ -43,6 +93,22 @@ describe("Recovery Center", () => {
     fireEvent.click(screen.getByRole("button", { name: "Authorize batch" }));
     await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "batch", 0, 5));
     expect(api.createRecoveryPlan).toHaveBeenCalledWith(expect.objectContaining({ service_id: "svc" }), preview.preview_digest, expect.any(String));
+  });
+  it("preserves commas in opaque failure IDs and clears the draft on environment changes", async () => {
+    mount("/recovery", { recovery: { service_id: "svc", failure_ids: ["invoice,7", "invoice,8"] } });
+    fireEvent.change(screen.getByLabelText("Operator note"), { target: { value: "Staging only" } });
+    fireEvent.change(screen.getByLabelText("Overrides by failure ID (optional JSON)"), { target: { value: '{"invoice,7":{"target_queue":"staging"}}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
+    await screen.findByRole("button", { name: "Save pinned plan" });
+    expect(api.previewRecovery).toHaveBeenCalledWith(expect.objectContaining({
+      items: [{ failure_id: "invoice,7", target_queue: "staging" }, { failure_id: "invoice,8" }],
+    }));
+    fireEvent.click(screen.getByRole("link", { name: "Change test scope" }));
+    await screen.findByText("0 plans in production");
+    for (const field of ["Recovery service", "Operator note", "Failure IDs in batch order", "Overrides by failure ID (optional JSON)"]) {
+      expect(screen.getByLabelText(field)).toHaveValue("");
+    }
+    expect(screen.queryByRole("button", { name: "Save pinned plan" })).toBeNull();
   });
   it("invalidates previews on edits and rejects duplicate IDs and invalid override JSON", async () => {
     mount("/recovery", { recovery: { service_id: "svc", failure_ids: ["f0"] } });
@@ -79,14 +145,16 @@ describe("Recovery Center", () => {
     expect(screen.getByRole("link", { name: "replacement/0" })).toHaveAttribute("href", "/tasks/svc/replacement%2F0");
     expect(screen.getByText(/completed \(outcomes tracked separately\)/)).toBeInTheDocument();
   });
-  it("pauses and confirms stopping while preserving visible unknown evidence", async () => {
+  it.each(["disabled", "healthy"])("can pause and stop with a %s service while preserving unknown evidence", async (status) => {
+    service.status = status;
     vi.mocked(api.fetchRecoveryPlan).mockResolvedValue({ ...plan, state: "running", version: 2, items: [{ ...plan.items[0]!, dispatch_state: "unknown", outcome: "unknown", message: "Acceptance unknown; never resent automatically." }] });
     vi.mocked(api.controlRecoveryPlan).mockResolvedValue({ ...plan, state: "paused", version: 3, allowance: 2 });
     mount("/recovery/plan-1");
     await screen.findByText("Acceptance unknown; never resent automatically.");
     fireEvent.click(screen.getByRole("button", { name: "Pause new dispatch" }));
     await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "pause", 2, 5));
-    fireEvent.click(await screen.findByRole("button", { name: "Stop new dispatch" }));
+    if (status === "healthy") fireEvent.change(await screen.findByLabelText("Next batch size"), { target: { value: "201" } });
+    fireEvent.click(screen.getByRole("button", { name: "Stop new dispatch" }));
     expect(api.controlRecoveryPlan).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Confirm stop" }));
     await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenLastCalledWith("plan-1", "stop", 3, 5));
@@ -210,7 +278,7 @@ describe("Recovery operator workflows", () => {
     vi.mocked(api.previewRecovery).mockResolvedValue({ ...preview, items: [{ ...preview.items[0]!, override_payload: { task_id: "replacement" } }, preview.items[1]!] });
     fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
     await screen.findByText("Payload override");
-    expect(api.previewRecovery).toHaveBeenCalledWith(expect.objectContaining({ interval_seconds: 4, note: "Provider recovered" }));
+    expect(api.previewRecovery).toHaveBeenCalledWith(expect.objectContaining({ items: [{ failure_id: "f0", override_payload: { task_id: "replacement" } }, { failure_id: "f1" }], interval_seconds: 4, note: "Provider recovered" }));
     vi.mocked(api.createRecoveryPlan).mockRejectedValueOnce(new Error("Response lost"));
     fireEvent.click(screen.getByRole("button", { name: "Save pinned plan" }));
     await screen.findByText("Response lost");
@@ -240,8 +308,9 @@ describe("Recovery operator workflows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review next batch" }));
     expect(screen.getByText("Next failure IDs: f0")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.change(screen.getByLabelText("Next batch size"), { target: { value: "-1" } });
     fireEvent.click(screen.getByRole("button", { name: "Resume authorized batch" }));
-    await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "resume", 3, 1));
+    await waitFor(() => expect(api.controlRecoveryPlan).toHaveBeenCalledWith("plan-1", "resume", 3, 5));
   });
   it("retains action errors while polling and ignores double submits", async () => {
     vi.useFakeTimers();
@@ -272,8 +341,9 @@ describe("Recovery operator workflows", () => {
 describe("Recovery input boundaries", () => {
   it("rejects missing service, unselected overrides, invalid intervals and invalid batches", async () => {
     const composer = mount();
-    fireEvent.click(screen.getByRole("button", { name: "Preview cohort" }));
-    await screen.findByText("Choose a service in the current environment.");
+    expect(screen.getByRole("button", { name: "Preview cohort" })).toBeDisabled();
+    expect(screen.getByText(/Choose an enabled service/)).toBeInTheDocument();
+    expect(api.previewRecovery).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("Recovery service"), { target: { value: "svc" } });
     fireEvent.change(screen.getByLabelText("Failure IDs in batch order"), { target: { value: "f0" } });
     fireEvent.change(screen.getByLabelText("Overrides by failure ID (optional JSON)"), { target: { value: '{"other":{}}' } });

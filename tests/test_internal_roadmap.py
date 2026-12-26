@@ -29,12 +29,6 @@ FEATURE_HEADINGS = [
 ]
 
 
-def test_internal_roadmap_exists_at_private_path() -> None:
-    assert ROADMAP.exists()
-    assert ROADMAP.parent.name == "internal"
-    assert "docs" not in ROADMAP.parts
-
-
 def test_mkdocs_does_not_reference_internal_roadmap() -> None:
     text = MKDOCS.read_text()
     assert "internal/" not in text

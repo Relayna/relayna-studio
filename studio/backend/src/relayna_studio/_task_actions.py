@@ -20,6 +20,7 @@ from .federation import StudioFederationError, StudioFederationService
 from .registry import CapabilityRefreshError, ServiceNotFoundError
 
 _Action = Literal["approve", "deny", "cancel"]
+_MAX_EVENT_ID_LENGTH = 512
 _ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}"
 _STALE = "Task state changed or the action is unavailable. Reload before deciding."
 _UNKNOWN = "Action outcome unknown. Do not repeat it. Check task history and the upstream record."
@@ -33,8 +34,9 @@ class _Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: _Action
     confirm_task_id: str
-    event_id: str = Field(min_length=1, max_length=512)
+    event_id: str = Field(min_length=1, max_length=_MAX_EVENT_ID_LENGTH)
     question_id: str | None = None
+    question_prompt: str | None = None
     revision: StrictInt | None = None
 
 
@@ -83,7 +85,7 @@ def _approval(document: _PortableCapabilities, event: dict[str, Any]) -> tuple[s
 
 
 async def _available(
-    federation: StudioFederationService, access: _Access, service_id: str, task_id: str
+    federation: StudioFederationService, access: _Access, service_id: str, task_id: str, *, include_prompt: bool = False
 ) -> dict[str, Any]:
     try:
         service = await federation._get_proxyable_service(service_id)
@@ -105,7 +107,11 @@ async def _available(
     except (_ReadDenied, CapabilityRefreshError, ServiceNotFoundError, StudioFederationError):
         raise HTTPException(409, _STALE) from None
     event_id = event.get("event_id")
-    if not isinstance(event_id, str) or not event_id or event.get("task_id") != task_id:
+    if (
+        not isinstance(event_id, str)
+        or not 1 <= len(event_id) <= _MAX_EVENT_ID_LENGTH
+        or event.get("task_id") != task_id
+    ):
         return {}
     status = event.get("status")
     if status not in ("running", "queued", "waiting_for_approval", "waiting_for_input"):
@@ -116,6 +122,8 @@ async def _available(
         allowed.add("cancel")
     if status == "waiting_for_approval" and (approval := _approval(document, event)):
         options["question_id"], options["revision"] = approval
+        if include_prompt and access.actions.intersection({"approve", "deny"}):
+            options["question_prompt"] = event["meta"]["interaction"]["question"]["prompt"]
         allowed.update(("approve", "deny"))
     return options | {"actions": sorted(access.actions & allowed)}
 
@@ -195,7 +203,9 @@ def _task_action_router(federation: StudioFederationService, database: StudioDat
         raise ValueError("Invalid RELAYNA_STUDIO_TASK_ACTIONS configuration") from None
 
     @router.get("/studio/tasks/{service_id}/{task_id}/actions")
-    async def options(request: Request, response: Response, service_id: str, task_id: str):
+    async def options(
+        request: Request, response: Response, service_id: str, task_id: str, include_prompt: bool = False
+    ):
         _admin(request)
         response.headers["Cache-Control"] = "no-store"
         access = grants.get(service_id)
@@ -204,7 +214,7 @@ def _task_action_router(federation: StudioFederationService, database: StudioDat
         async with database.sessions() as session:
             if await session.scalar(_reserved(json.dumps([service_id, task_id]))):
                 return {"attempted": True}
-        return await _available(federation, access, service_id, task_id)
+        return await _available(federation, access, service_id, task_id, include_prompt=include_prompt)
 
     @router.post("/studio/tasks/{service_id}/{task_id}/actions", status_code=202)
     async def submit(request: Request, service_id: str, task_id: str, command: _Confirmation):
@@ -218,12 +228,15 @@ def _task_action_router(federation: StudioFederationService, database: StudioDat
             access = grants.get(service_id)
             if not access or command.action not in access.actions:
                 raise HTTPException(403, "Action not delegated for this service.")
-            options = await _available(federation, access, service_id, task_id)
+            options = await _available(
+                federation, access, service_id, task_id, include_prompt=command.question_prompt is not None
+            )
             if (
                 command.confirm_task_id != task_id
                 or command.event_id != options.get("event_id")
                 or command.action not in options.get("actions", [])
                 or command.question_id != options.get("question_id")
+                or command.question_prompt != options.get("question_prompt")
                 or command.revision != options.get("revision")
             ):
                 raise HTTPException(409, _STALE)

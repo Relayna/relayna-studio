@@ -1,8 +1,9 @@
-import { startTransition, useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
+import { useLiveEvents } from "../live-events";
 import { Link } from "../scoped-link";
 
-import { fetchServiceEvents, fetchServiceLogs, fetchServiceMetrics, requestJson } from "../api";
+import { fetchServiceLogs, fetchServiceMetrics, requestJson } from "../api";
 import { ConversationCapability } from "../conversation-capability";
 import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
@@ -23,7 +24,6 @@ import {
   formatLogLevel,
   formatTimestamp,
   inputStyle,
-  mergeControlPlaneEvent,
   mutedTextStyle,
   parseLimit,
   secondaryButtonStyle,
@@ -31,16 +31,21 @@ import {
 import type {
   ServiceEventSourceKind,
   ServiceRecord,
-  StudioControlPlaneEvent,
-  StudioEventListResponse,
   StudioLogListResponse,
   StudioMetricGroup,
   StudioMetricSeries,
   StudioMetricsResponse,
 } from "../types";
 
-export type TimeWindowMode = "auto" | "15m" | "1h" | "12h" | "24h" | "1w" | "1mo" | "manual";
-export type TimeWindow = { from: string; to: string };
+import {
+  describeWindow, emptyWindow, formatMetricValue, isInWindow, isoToLocalDateTime, localDateTimeToIso,
+  metricLabel, metricLatestValue, metricStepSeconds, resolveWindow, type TimeWindow, type TimeWindowMode,
+} from "../telemetry";
+export {
+  describeWindow, emptyWindow, formatMetricValue, isInWindow, isoToLocalDateTime, localDateTimeToIso,
+  metricLabel, metricLatestValue, metricStepSeconds, resolveWindow, type TimeWindow, type TimeWindowMode,
+};
+
 export type ServicePod = {
   name: string;
   namespace: string;
@@ -69,187 +74,8 @@ export function latestTimestamp(...values: Array<string | null | undefined>) {
   return candidates.reduce((latest, value) => (new Date(value).getTime() > new Date(latest).getTime() ? value : latest));
 }
 
-export function localDateTimeToIso(value: string) {
-  if (!value.trim()) {
-    return "";
-  }
-  const timestamp = new Date(value).getTime();
-  if (Number.isNaN(timestamp)) {
-    return "";
-  }
-  return new Date(timestamp).toISOString();
-}
-
-export function isoToLocalDateTime(value: string) {
-  if (!value.trim()) {
-    return "";
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-  const offsetMs = date.getTimezoneOffset() * 60 * 1000;
-  return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
-}
-
-export function resolveWindow(mode: TimeWindowMode, manualFrom: string, manualTo: string) {
-  if (mode === "manual") {
-    return {
-      from: localDateTimeToIso(manualFrom),
-      to: localDateTimeToIso(manualTo),
-    };
-  }
-  if (mode === "auto") {
-    return { from: "", to: "" };
-  }
-
-  const now = Date.now();
-  const durationMs =
-    mode === "15m"
-      ? 15 * 60 * 1000
-      : mode === "1h"
-        ? 60 * 60 * 1000
-        : mode === "12h"
-          ? 12 * 60 * 60 * 1000
-          : mode === "24h"
-            ? 24 * 60 * 60 * 1000
-            : mode === "1w"
-              ? 7 * 24 * 60 * 60 * 1000
-              : 30 * 24 * 60 * 60 * 1000;
-  return {
-    from: new Date(now - durationMs).toISOString(),
-    to: new Date(now).toISOString(),
-  };
-}
-
-export const emptyWindow: TimeWindow = { from: "", to: "" };
-
-export function describeWindow(mode: TimeWindowMode, from: string, to: string) {
-  if (mode === "auto") {
-    return "Auto window: unbounded to unbounded.";
-  }
-  if (mode === "manual") {
-    return "Manual window is active. Use the local date and time fields; empty bounds stay unbounded.";
-  }
-  const label =
-    mode === "15m"
-      ? "15 minutes"
-      : mode === "1h"
-        ? "1 hour"
-        : mode === "12h"
-          ? "12 hours"
-          : mode === "24h"
-            ? "24 hours"
-            : mode === "1w"
-              ? "1 week"
-              : "1 month";
-  return `Quick window: last ${label} (${from ? new Date(from).toLocaleString() : "unbounded"} to ${
-    to ? new Date(to).toLocaleString() : "unbounded"
-  }).`;
-}
-
 export function eventTimestamp(item: { timestamp?: string | null; ingested_at?: string | null }) {
   return item.timestamp || item.ingested_at || "";
-}
-
-export function isInWindow(value: string, window: TimeWindow) {
-  if (!value.trim()) {
-    return true;
-  }
-  const timestamp = new Date(value).getTime();
-  if (Number.isNaN(timestamp)) {
-    return true;
-  }
-  if (window.from) {
-    const fromTimestamp = new Date(window.from).getTime();
-    if (!Number.isNaN(fromTimestamp) && timestamp < fromTimestamp) {
-      return false;
-    }
-  }
-  if (window.to) {
-    const toTimestamp = new Date(window.to).getTime();
-    if (!Number.isNaN(toTimestamp) && timestamp > toTimestamp) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function metricLabel(value: string) {
-  return value
-    .split("_")
-    .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
-export function formatMetricValue(value: number | null | undefined, unit: string) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return "n/a";
-  }
-  if (unit === "bytes") {
-    if (Math.abs(value) >= 1024 * 1024 * 1024) {
-      return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-    }
-    if (Math.abs(value) >= 1024 * 1024) {
-      return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
-    }
-    return `${value.toFixed(0)} B`;
-  }
-  if (unit === "bytes_per_second") {
-    return `${(value / 1024).toFixed(2)} KiB/s`;
-  }
-  if (unit === "cores") {
-    return `${value.toFixed(3)} cores`;
-  }
-  if (unit === "per_second") {
-    return `${value.toFixed(3)}/s`;
-  }
-  if (unit === "seconds") {
-    return `${value.toFixed(3)}s`;
-  }
-  if (unit === "unix_seconds") {
-    return value > 0 ? formatTimestamp(new Date(value * 1000).toISOString()) : "n/a";
-  }
-  return Number.isInteger(value) ? String(value) : value.toFixed(2);
-}
-
-export function metricLatestValue(metrics: StudioMetricsResponse | null, metric: string) {
-  const matchingSeries = metrics?.series.filter((item) => item.metric === metric && item.points.length) || [];
-  let unit = "";
-  let total = 0;
-  let hasValue = false;
-  for (const series of matchingSeries) {
-    const point = series.points[series.points.length - 1];
-    if (point.value === null || point.value === undefined || Number.isNaN(point.value)) {
-      continue;
-    }
-    unit ||= series.unit;
-    total += point.value;
-    hasValue = true;
-  }
-  return formatMetricValue(hasValue ? total : null, unit);
-}
-
-export function metricStepSeconds(mode: TimeWindowMode) {
-  if (mode === "15m") {
-    return 30;
-  }
-  if (mode === "1h") {
-    return 60;
-  }
-  if (mode === "12h") {
-    return 300;
-  }
-  if (mode === "24h") {
-    return 600;
-  }
-  if (mode === "1w") {
-    return 3600;
-  }
-  if (mode === "1mo") {
-    return 3600;
-  }
-  return undefined;
 }
 
 export function servicePodSource(pod: ServicePod) {
@@ -327,16 +153,7 @@ export function mergeLogResponses(responses: StudioLogListResponse[], limit: num
 export function mergeMetricResponses(responses: StudioMetricsResponse[]): StudioMetricsResponse {
   const first = responses[0];
   if (!first) {
-    return {
-      service_id: "",
-      task_id: null,
-      from: "",
-      to: "",
-      step_seconds: 0,
-      approximate: false,
-      warnings: [],
-      series: [],
-    };
+    return emptyMetricsResponse({ service_id: "" }, emptyWindow);
   }
   return {
     ...first,
@@ -354,7 +171,7 @@ export function emptyLogResponse(): StudioLogListResponse {
   };
 }
 
-export function emptyMetricsResponse(targetService: ServiceRecord, window: TimeWindow): StudioMetricsResponse {
+export function emptyMetricsResponse(targetService: Pick<ServiceRecord, "service_id">, window: TimeWindow): StudioMetricsResponse {
   return {
     service_id: targetService.service_id,
     task_id: null,
@@ -404,7 +221,8 @@ export function hasLoadedPodsForService(servicePods: ServicePodListResponse | nu
 }
 
 export function podMetricLineColor(index: number) {
-  return podMetricLineColors[index % podMetricLineColors.length];
+  // Keep the themed palette and spread additional series around the hue circle.
+  return podMetricLineColors[index] ?? `hsl(${(index * 137.508) % 360}, 65%, 45%)`;
 }
 
 export function formatChartStartTime(timestamp: number) {
@@ -448,18 +266,23 @@ export function MetricLineChart({
   const paddingLeft = 46;
   const unit = series[0]?.unit || "value";
   const yAxisLabel = unit === "boolean" ? "state" : unit || "value";
-  const points = series.flatMap((item) =>
-    item.points
-      .map((point) => ({ timestamp: new Date(point.timestamp).getTime(), value: point.value }))
-      .filter((point): point is { timestamp: number; value: number } => !Number.isNaN(point.timestamp) && point.value !== null),
-  );
-  if (!points.length) {
+  let minTime = Infinity;
+  let maxTime = -Infinity;
+  let minValue = 0;
+  let maxValue = -Infinity;
+  for (const item of series) {
+    for (const point of item.points) {
+      const timestamp = Date.parse(point.timestamp);
+      if (point.value === null || !Number.isFinite(timestamp)) continue;
+      minTime = Math.min(minTime, timestamp);
+      maxTime = Math.max(maxTime, timestamp);
+      minValue = Math.min(minValue, point.value);
+      maxValue = Math.max(maxValue, point.value);
+    }
+  }
+  if (minTime === Infinity) {
     return <p style={mutedTextStyle}>No graph points in this range.</p>;
   }
-  const minTime = Math.min(...points.map((point) => point.timestamp));
-  const maxTime = Math.max(...points.map((point) => point.timestamp));
-  const minValue = Math.min(0, ...points.map((point) => point.value));
-  const maxValue = Math.max(...points.map((point) => point.value));
   const valueSpan = maxValue - minValue || 1;
   const timeSpan = maxTime - minTime || 1;
   const xTicks = [0, 0.33, 0.66, 1].map((ratio) => {
@@ -549,6 +372,7 @@ export function MetricLineChart({
         return (
           <path
             key={`${item.metric}-${seriesLabel(item, podLabel)}-${index}`}
+            aria-label={seriesLabel(item, podLabel)}
             d={path.join(" ")}
             strokeLinecap="round"
             fill="none"
@@ -561,21 +385,89 @@ export function MetricLineChart({
   );
 }
 
+type WindowSelection = TimeWindow & { mode: TimeWindowMode };
+
+function selectWindow(mode: TimeWindowMode, from = "", to = ""): WindowSelection {
+  return { mode, ...resolveWindow(mode, from, to) };
+}
+
+function refreshWindow(selection: WindowSelection) {
+  return selection.mode === "manual" ? selection : selectWindow(selection.mode);
+}
+
+function WindowFields({ label, selection, onChange }: {
+  label: "Service metrics" | "Pod metrics" | "Service log" | "Service event";
+  selection: WindowSelection;
+  onChange: (selection: WindowSelection) => void;
+}) {
+  const auto = label === "Service event" || label === "Service log";
+  const pods = label === "Pod metrics";
+  const from = isoToLocalDateTime(selection.from);
+  const to = isoToLocalDateTime(selection.to);
+  return (
+    <div className="studio-log-filter-grid studio-log-window-grid" style={auto ? { marginTop: 12 } : undefined}>
+      <label className="studio-filter-field">
+        <span>{label === "Service event" ? "Activity" : label === "Service log" ? "Log" : "Metrics"} Window</span>
+        <select
+          aria-label={`${label} window mode`}
+          value={selection.mode}
+          onChange={(event) => onChange(selectWindow(event.target.value as TimeWindowMode, from, to))}
+          style={inputStyle}
+        >
+          {auto && <option value="auto">Auto window</option>}
+          <option value="15m">Last 15 minutes</option>
+          <option value="1h">Last hour</option>
+          {pods && <option value="12h">Last 12 hours</option>}
+          <option value="24h">Last 24 hours</option>
+          {pods && <option value="1w">Last week</option>}
+          {pods && <option value="1mo">Last month</option>}
+          <option value="manual">Custom range</option>
+        </select>
+      </label>
+      <label className="studio-filter-field">
+        <span>From</span>
+        <input
+          aria-label={`${label} from`}
+          type="datetime-local"
+          value={from}
+          onChange={(event) => onChange(selectWindow("manual", event.target.value, to))}
+          disabled={selection.mode !== "manual"}
+          style={inputStyle}
+        />
+      </label>
+      <label className="studio-filter-field">
+        <span>To</span>
+        <input
+          aria-label={`${label} to`}
+          type="datetime-local"
+          value={to}
+          onChange={(event) => onChange(selectWindow("manual", from, event.target.value))}
+          disabled={selection.mode !== "manual"}
+          style={inputStyle}
+        />
+      </label>
+    </div>
+  );
+}
+
 export function ServiceDetailPage() {
+  const { serviceId = "" } = useParams();
+  return <ServiceDetail key={serviceId} serviceId={serviceId} />;
+}
+
+function ServiceDetail({ serviceId }: { serviceId: string }) {
   const workspaceView = useWorkspaceView();
   const workspaceViewRef = useRef(workspaceView);
   workspaceViewRef.current = workspaceView;
   const { isAdmin } = useStudioAuth();
   const navigate = useNavigate();
-  const { serviceId = "" } = useParams();
   const servicesState = useStudioServices();
   const service = servicesState.servicesById.get(serviceId) || null;
-  const serviceLogConfigKey = `${service?.service_id || ""}:${service?.log_config ? "configured" : "unconfigured"}`;
-  const serviceMetricsConfigKey = `${service?.service_id || ""}:${service?.metrics_config ? "configured" : "unconfigured"}`;
+  const serviceLogConfigKey = JSON.stringify(service?.log_config ?? null);
+  const serviceMetricsConfigKey = JSON.stringify(service?.metrics_config ?? null);
 
-  const requestVersions = useRef<Record<string, number>>({});
-  useEffect(() => () => { for (const key of Object.keys(requestVersions.current)) requestVersions.current[key]++; }, [serviceId]);
-  const podsInFlight = useRef<{ serviceId: string } | null>(null);
+  const requestVersions = useRef({ logs: 0, summary: 0, charts: 0, connections: 0 });
+  const podsInFlight = useRef<symbol | null>(null);
   const [showServiceConfig, setShowServiceConfig] = useState(false);
   const location = useLocation();
   useEffect(() => { if (workspaceView === "configure") setShowServiceConfig(true); }, [workspaceView]);
@@ -587,16 +479,13 @@ export function ServiceDetailPage() {
   }, [location.hash, serviceId]);
   const [connectionResult, setConnectionResult] = useState<string | null>(null);
   const [testingConnections, setTestingConnections] = useState(false);
-  const [streamState, setStreamState] = useState("Connecting to live updates…");
-  const [serviceEvents, setServiceEvents] = useState<StudioEventListResponse | null>(null);
-  const [serviceEventsLoading, setServiceEventsLoading] = useState(false);
-  const [serviceEventsError, setServiceEventsError] = useState<string | null>(null);
+  const {
+    events: serviceEvents, loading: serviceEventsLoading, error: serviceEventsError, streamState, reload: loadServiceEvents,
+  } = useLiveEvents(serviceId);
   const [serviceEventTaskFilter, setServiceEventTaskFilter] = useState("");
   const [serviceEventSourceFilter, setServiceEventSourceFilter] = useState<"" | ServiceEventSourceKind>("");
   const [serviceEventTypeFilter, setServiceEventTypeFilter] = useState("");
-  const [serviceEventWindowMode, setServiceEventWindowMode] = useState<TimeWindowMode>("auto");
-  const [serviceEventManualFrom, setServiceEventManualFrom] = useState("");
-  const [serviceEventManualTo, setServiceEventManualTo] = useState("");
+  const [serviceEventWindow, setServiceEventWindow] = useState(() => selectWindow("auto"));
 
   const [serviceLogs, setServiceLogs] = useState<StudioLogListResponse | null>(null);
   const [serviceLogsLoading, setServiceLogsLoading] = useState(false);
@@ -605,9 +494,7 @@ export function ServiceDetailPage() {
   const [serviceLogLevel, setServiceLogLevel] = useState("");
   const [serviceLogSource, setServiceLogSource] = useState("");
   const [serviceLogLimit, setServiceLogLimit] = useState("20");
-  const [serviceLogWindowMode, setServiceLogWindowMode] = useState<TimeWindowMode>("auto");
-  const [serviceLogManualFrom, setServiceLogManualFrom] = useState("");
-  const [serviceLogManualTo, setServiceLogManualTo] = useState("");
+  const [activeServiceLogWindow, setServiceLogWindow] = useState(() => selectWindow("auto"));
   const [servicePods, setServicePods] = useState<ServicePodListResponse | null>(null);
   const [servicePodsLoading, setServicePodsLoading] = useState(false);
   const [servicePodsError, setServicePodsError] = useState<string | null>(null);
@@ -618,15 +505,11 @@ export function ServiceDetailPage() {
   const [serviceMetrics, setServiceMetrics] = useState<StudioMetricsResponse | null>(null);
   const [serviceMetricsLoading, setServiceMetricsLoading] = useState(false);
   const [serviceMetricsError, setServiceMetricsError] = useState<string | null>(null);
-  const [serviceMetricWindowMode, setServiceMetricWindowMode] = useState<TimeWindowMode>("1h");
-  const [serviceMetricManualFrom, setServiceMetricManualFrom] = useState("");
-  const [serviceMetricManualTo, setServiceMetricManualTo] = useState("");
+  const [activeServiceMetricWindow, setServiceMetricWindow] = useState(() => selectWindow("1h"));
   const [podMetrics, setPodMetrics] = useState<StudioMetricsResponse | null>(null);
   const [podMetricsLoading, setPodMetricsLoading] = useState(false);
   const [podMetricsError, setPodMetricsError] = useState<string | null>(null);
-  const [podMetricWindowMode, setPodMetricWindowMode] = useState<TimeWindowMode>("1h");
-  const [podMetricManualFrom, setPodMetricManualFrom] = useState("");
-  const [podMetricManualTo, setPodMetricManualTo] = useState("");
+  const [activePodMetricWindow, setPodMetricWindow] = useState(() => selectWindow("1h"));
   const [refreshingService, setRefreshingService] = useState(false);
   const [confirmation, setConfirmation] = useState<ConfirmationRequest | null>(null);
   const [confirmationPending, setConfirmationPending] = useState(false);
@@ -650,297 +533,226 @@ export function ServiceDetailPage() {
     if (!serviceId) {
       return;
     }
-    setServiceEventWindowMode("auto");
-    setServiceEventManualFrom("");
-    setServiceEventManualTo("");
-    void loadServiceEvents(serviceId, emptyWindow);
+    void loadServiceEvents(emptyWindow);
   }, [serviceId]);
 
-  const activeServiceEventWindow = resolveWindow(serviceEventWindowMode, serviceEventManualFrom, serviceEventManualTo);
+  // Activity advances with its live stream. Other panels hold the bounds of their last query.
+  const activeServiceEventWindow = refreshWindow(serviceEventWindow);
 
-  useEffect(() => {
-    setServiceLogSource("");
-    updateSelectedServicePods([]);
-    setServiceLogWindowMode("auto");
-    setServiceLogManualFrom("");
-    setServiceLogManualTo("");
-    if (!service?.log_config) {
-      setServiceLogs(null);
-      setServiceLogsError(null);
-      return;
-    }
-    void loadServiceLogs({
-      targetService: service,
-      source: "",
-      pods: [],
-      window: emptyWindow,
-    });
-  }, [serviceLogConfigKey]);
+  function changeEventWindow(window: WindowSelection) {
+    setServiceEventWindow(window);
+    void loadServiceEvents(window);
+  }
+
+  function selectPods(pods: string[]) {
+    updateSelectedServicePods(pods);
+    void loadServiceLogs({ pods });
+    void loadPodMetrics({ pods });
+  }
+
+  // A discovery request may finish after the operator changes filters or ranges.
+  const selectCurrentPods = useRef(selectPods);
+  useLayoutEffect(() => { selectCurrentPods.current = selectPods; });
 
   useEffect(() => {
     updateServicePods(null);
     updateSelectedServicePods([]);
-    if (!service?.metrics_config) {
-      updateServicePods(null);
-      setServicePodsError(null);
-      return;
-    }
-    void loadServicePods(service);
+    setServicePodsError(null);
+    setServicePodsLoading(false);
+    setServiceMetrics(null);
+    setServiceMetricsError(null);
+    setServiceMetricsLoading(false);
+    setPodMetrics(null);
+    setPodMetricsError(null);
+    setPodMetricsLoading(false);
+    if (!service?.metrics_config) return;
+
+    void loadServicePods();
+    void loadServiceMetrics();
+    void loadPodMetrics({ pods: [] });
     const interval = window.setInterval(() => {
-      if (workspaceViewRef.current === "overview" && document.visibilityState === "visible") void loadServicePods(service, { quiet: true });
-    }, 10000);
-    return () => window.clearInterval(interval);
-  }, [serviceMetricsConfigKey]);
-
-  const activeServiceLogWindow = resolveWindow(serviceLogWindowMode, serviceLogManualFrom, serviceLogManualTo);
-  const activeServiceMetricWindow = resolveWindow(
-    serviceMetricWindowMode,
-    serviceMetricManualFrom,
-    serviceMetricManualTo,
-  );
-  const activePodMetricWindow = resolveWindow(podMetricWindowMode, podMetricManualFrom, podMetricManualTo);
-
-  useEffect(() => {
-    setServiceMetricWindowMode("1h");
-    setServiceMetricManualFrom("");
-    setServiceMetricManualTo("");
-    setPodMetricWindowMode("1h");
-    setPodMetricManualFrom("");
-    setPodMetricManualTo("");
-    if (!service?.metrics_config) {
-      setServiceMetrics(null);
-      setServiceMetricsError(null);
-      setPodMetrics(null);
-      setPodMetricsError(null);
-      return;
-    }
-    void loadServiceMetrics({ targetService: service, window: resolveWindow("1h", "", "") });
-    void loadPodMetrics({ targetService: service, window: resolveWindow("1h", "", ""), pods: [] });
-  }, [serviceMetricsConfigKey]);
-
-  useEffect(() => {
-    if (typeof EventSource === "undefined" || !serviceId) {
-      return;
-    }
-    const source = new EventSource(`/studio/services/${encodeURIComponent(serviceId)}/events/stream`);
-    source.addEventListener("open", () => setStreamState("Live updates connected"));
-    source.addEventListener("error", () => setStreamState("Live updates disconnected. Reconnecting; displayed data may be stale."));
-    source.addEventListener("event", (message) => {
-      try {
-        const parsed = JSON.parse((message as MessageEvent<string>).data) as StudioControlPlaneEvent;
-        startTransition(() => {
-          setServiceEvents((current) => {
-            const items = mergeControlPlaneEvent(current?.items || [], parsed);
-            return { count: items.length, items, next_cursor: current?.next_cursor || null };
-          });
-        });
-      } catch {
-        return;
+      if (workspaceViewRef.current === "overview" && document.visibilityState === "visible") {
+        void loadServicePods({ quiet: true });
       }
-    });
-    return () => source.close();
-  }, [serviceId]);
+    }, 10000);
+    return () => {
+      window.clearInterval(interval);
+      podsInFlight.current = null;
+      requestVersions.current.summary++;
+      requestVersions.current.charts++;
+    };
+  }, [serviceMetricsConfigKey]);
 
-  async function loadServiceEvents(targetServiceId: string, window = activeServiceEventWindow) {
-    setServiceEventsLoading(true);
-    setServiceEventsError(null);
-    const version = (requestVersions.current["loadServiceEvents"] || 0) + 1;
-    requestVersions.current["loadServiceEvents"] = version;
-    try {
-      const payload = await fetchServiceEvents(targetServiceId, {
-        limit: 20,
-        from: window.from,
-        to: window.to,
-      });
-      if (requestVersions.current["loadServiceEvents"] !== version) return;
-      setServiceEvents(payload);
-    } catch (fetchError) {
-      if (requestVersions.current["loadServiceEvents"] !== version) return;
-      setServiceEventsError(fetchError instanceof Error ? fetchError.message : "Unable to load service activity.");
-    } finally {
-      if (requestVersions.current["loadServiceEvents"] !== version) return;
-      setServiceEventsLoading(false);
-    }
-  }
+  useEffect(() => {
+    setConnectionResult(null);
+    setTestingConnections(false);
+    setServiceLogs(null);
+    setServiceLogsLoading(false);
+    setServiceLogsError(null);
+    const source = service?.log_config?.source_label ? serviceLogSource : "";
+    setServiceLogSource(source);
+    void loadServiceLogs({ source, pods: selectedServicePodsRef.current });
+    return () => {
+      requestVersions.current.logs++;
+      requestVersions.current.connections++;
+    };
+  }, [serviceLogConfigKey, serviceMetricsConfigKey]);
 
   async function loadServiceLogs({
-    targetService = service,
     source = serviceLogSource,
     pods = selectedServicePods,
-    window = activeServiceLogWindow,
+    window = refreshWindow(activeServiceLogWindow),
   }: {
-    targetService?: ServiceRecord | null;
     source?: string;
     pods?: string[];
-    window?: TimeWindow;
+    window?: WindowSelection;
   } = {}) {
-    if (!targetService) {
+    if (!service?.log_config) {
       return;
     }
+    setServiceLogWindow(window);
     setServiceLogsLoading(true);
     setServiceLogsError(null);
-    const version = (requestVersions.current["loadServiceLogs"] || 0) + 1;
-    requestVersions.current["loadServiceLogs"] = version;
+    const version = ++requestVersions.current.logs;
     try {
       const limit = parseLimit(serviceLogLimit, 20);
       const podFilters = pods.filter((pod) => pod.trim());
-      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, targetService)) {
+      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, service)) {
         setServiceLogs(emptyLogResponse());
         return;
       }
+      const baseQuery = {
+        query: serviceLogQuery,
+        level: serviceLogLevel,
+        source,
+        limit,
+        from: window.from,
+        to: window.to,
+      };
       const payload = podFilters.length
         ? mergeLogResponses(
-            await Promise.all(
-              podFilters.map((pod) =>
-                fetchServiceLogs(targetService.service_id, {
-                  query: serviceLogQuery,
-                  level: serviceLogLevel,
-                  source,
-                  pod,
-                  limit,
-                  from: window.from,
-                  to: window.to,
-                }),
-              ),
-            ),
+            await Promise.all(podFilters.map((pod) => fetchServiceLogs(service.service_id, { ...baseQuery, pod }))),
             limit,
           )
-        : await fetchServiceLogs(targetService.service_id, {
-            query: serviceLogQuery,
-            level: serviceLogLevel,
-            source,
-            limit,
-            from: window.from,
-            to: window.to,
-          });
-      if (requestVersions.current["loadServiceLogs"] !== version) return;
+        : await fetchServiceLogs(service.service_id, baseQuery);
+      if (requestVersions.current.logs !== version) return;
       setServiceLogs(payload);
     } catch (fetchError) {
-      if (requestVersions.current["loadServiceLogs"] !== version) return;
+      if (requestVersions.current.logs !== version) return;
       setServiceLogsError(fetchError instanceof Error ? fetchError.message : "Unable to load service logs.");
     } finally {
-      if (requestVersions.current["loadServiceLogs"] !== version) return;
-      setServiceLogsLoading(false);
+      if (requestVersions.current.logs === version) setServiceLogsLoading(false);
     }
   }
 
-  async function loadServicePods(targetService = service, options: { quiet?: boolean } = {}) {
-    if (!targetService?.metrics_config) {
+  async function loadServicePods(options: { quiet?: boolean } = {}) {
+    if (!service?.metrics_config) {
       updateServicePods(null);
       setServicePodsError("No metrics provider configured for this service.");
       return;
     }
-    if (podsInFlight.current?.serviceId === targetService.service_id) return;
-    const request = { serviceId: targetService.service_id };
+    if (podsInFlight.current) return;
+    const request = Symbol();
     podsInFlight.current = request;
     if (!options.quiet) {
       setServicePodsLoading(true);
     }
     setServicePodsError(null);
-    const version = (requestVersions.current["loadServicePods"] || 0) + 1;
-    requestVersions.current["loadServicePods"] = version;
     try {
-      const payload = await fetchServicePods(targetService.service_id);
-      if (requestVersions.current["loadServicePods"] !== version) return;
+      const payload = await fetchServicePods(service.service_id);
+      if (podsInFlight.current !== request) return;
       const currentSelectedPods = selectedServicePodsRef.current;
       const previousServicePods = servicePodsRef.current;
       const lastNonEmptyServicePods = lastNonEmptyServicePodsRef.current;
       const previousVisiblePods =
-        previousServicePods?.service_id === targetService.service_id ? previousServicePods.pods : [];
+        previousServicePods?.service_id === service.service_id ? previousServicePods.pods : [];
       const previousAvailablePods = previousVisiblePods.length
         ? previousVisiblePods
-        : lastNonEmptyServicePods?.service_id === targetService.service_id
+        : lastNonEmptyServicePods?.service_id === service.service_id
           ? lastNonEmptyServicePods.pods
           : [];
       updateServicePods(payload);
       if (!payload.pods.length && previousAvailablePods.length) {
-        setPodMetrics(emptyMetricsResponse(targetService, activePodMetricWindow));
+        requestVersions.current.charts++;
+        setPodMetrics(null);
+        setPodMetricsError(null);
+        setPodMetricsLoading(false);
         return;
       }
       const nextPods = normalizeSelectedPods(currentSelectedPods, payload.pods, previousAvailablePods);
       const selectionChanged = nextPods.join("\u0000") !== currentSelectedPods.join("\u0000");
       const podsRestored = !previousVisiblePods.length && payload.pods.length > 0 && nextPods.length > 0;
       if (selectionChanged || podsRestored) {
-        updateSelectedServicePods(nextPods);
-        void loadServiceLogs({ targetService, pods: nextPods });
-        void loadPodMetrics({ targetService, pods: nextPods });
+        selectCurrentPods.current(nextPods);
       }
     } catch (fetchError) {
-      if (requestVersions.current["loadServicePods"] !== version) return;
+      if (podsInFlight.current !== request) return;
       setServicePodsError(fetchError instanceof Error ? fetchError.message : "Unable to load service pods.");
     } finally {
-      if (podsInFlight.current === request) podsInFlight.current = null;
-      if (requestVersions.current["loadServicePods"] !== version) return;
-      if (!options.quiet) {
-        setServicePodsLoading(false);
+      if (podsInFlight.current === request) {
+        podsInFlight.current = null;
+        if (!options.quiet) setServicePodsLoading(false);
       }
     }
   }
 
   async function loadServiceMetrics({
-    targetService = service,
-    window = activeServiceMetricWindow,
+    window = refreshWindow(activeServiceMetricWindow),
   }: {
-    targetService?: ServiceRecord | null;
-    window?: TimeWindow;
+    window?: WindowSelection;
   } = {}) {
-    if (!targetService?.metrics_config) {
+    if (!service?.metrics_config) {
       setServiceMetrics(null);
       setServiceMetricsError("No metrics provider configured for this service.");
       return;
     }
+    setServiceMetricWindow(window);
     setServiceMetricsLoading(true);
     setServiceMetricsError(null);
-    const version = (requestVersions.current["loadServiceMetrics"] || 0) + 1;
-    requestVersions.current["loadServiceMetrics"] = version;
+    const version = ++requestVersions.current.summary;
     try {
-      const payload = await fetchServiceMetrics(targetService.service_id, {
+      const payload = await fetchServiceMetrics(service.service_id, {
         from: window.from,
         to: window.to,
         groups: serviceMetricSummaryGroups,
       });
-      if (requestVersions.current["loadServiceMetrics"] !== version) return;
+      if (requestVersions.current.summary !== version) return;
       setServiceMetrics(payload);
     } catch (fetchError) {
-      if (requestVersions.current["loadServiceMetrics"] !== version) return;
+      if (requestVersions.current.summary !== version) return;
       setServiceMetrics(null);
       setServiceMetricsError(fetchError instanceof Error ? fetchError.message : "Unable to load service metrics.");
     } finally {
-      if (requestVersions.current["loadServiceMetrics"] !== version) return;
-      setServiceMetricsLoading(false);
+      if (requestVersions.current.summary === version) setServiceMetricsLoading(false);
     }
   }
 
   async function loadPodMetrics({
-    targetService = service,
-    window = activePodMetricWindow,
+    window = refreshWindow(activePodMetricWindow),
     pods = selectedServicePods,
-    mode = podMetricWindowMode,
   }: {
-    targetService?: ServiceRecord | null;
-    window?: TimeWindow;
+    window?: WindowSelection;
     pods?: string[];
-    mode?: TimeWindowMode;
   } = {}) {
-    if (!targetService?.metrics_config) {
+    if (!service?.metrics_config) {
       setPodMetrics(null);
       setPodMetricsError("No metrics provider configured for this service.");
       return;
     }
+    setPodMetricWindow(window);
     setPodMetricsLoading(true);
     setPodMetricsError(null);
-    const version = (requestVersions.current["loadPodMetrics"] || 0) + 1;
-    requestVersions.current["loadPodMetrics"] = version;
+    const version = ++requestVersions.current.charts;
     try {
       const podFilters = pods.filter((pod) => pod.trim());
-      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, targetService)) {
-        setPodMetrics(emptyMetricsResponse(targetService, window));
+      if (!podFilters.length && hasLoadedPodsForService(servicePodsRef.current, service)) {
+        setPodMetrics(emptyMetricsResponse(service, window));
         return;
       }
       const baseQuery = {
         from: window.from,
         to: window.to,
-        step: metricStepSeconds(mode),
+        step: metricStepSeconds(window.mode),
         groups: podMetricGroups,
         split_by_pod: true,
       };
@@ -948,36 +760,39 @@ export function ServiceDetailPage() {
         ? mergeMetricResponses(
             await Promise.all(
               podFilters.map((pod) =>
-                fetchServiceMetrics(targetService.service_id, {
+                fetchServiceMetrics(service.service_id, {
                   ...baseQuery,
                   pod,
                 }),
               ),
             ),
           )
-        : await fetchServiceMetrics(targetService.service_id, baseQuery);
-      if (requestVersions.current["loadPodMetrics"] !== version) return;
+        : await fetchServiceMetrics(service.service_id, baseQuery);
+      if (requestVersions.current.charts !== version) return;
       setPodMetrics(payload);
     } catch (fetchError) {
-      if (requestVersions.current["loadPodMetrics"] !== version) return;
+      if (requestVersions.current.charts !== version) return;
       setPodMetrics(null);
       setPodMetricsError(fetchError instanceof Error ? fetchError.message : "Unable to load pod metrics.");
     } finally {
-      if (requestVersions.current["loadPodMetrics"] !== version) return;
-      setPodMetricsLoading(false);
+      if (requestVersions.current.charts === version) setPodMetricsLoading(false);
     }
   }
 
   async function testConnections() {
     if (!service || testingConnections) return;
+    const version = ++requestVersions.current.connections;
     setTestingConnections(true); setConnectionResult(null);
     const checks: Array<[string, Promise<unknown>]> = [];
     if (service.log_config) checks.push(["Logs", fetchServiceLogs(service.service_id, { limit: 1 })]);
     if (service.metrics_config) checks.push(["Metrics", fetchServiceMetrics(service.service_id, { groups: ["cpu_usage"], from: new Date(Date.now() - 300000).toISOString(), to: new Date().toISOString() })]);
     try {
       const results = await Promise.allSettled(checks.map(([, request]) => request));
+      if (version !== requestVersions.current.connections) return;
       setConnectionResult(results.map((result, index) => `${checks[index][0]}: ${result.status === "fulfilled" ? "query succeeded" : result.reason instanceof Error ? result.reason.message : "query failed"}`).join(" · ") || "Configure a log or metrics provider first.");
-    } finally { setTestingConnections(false); }
+    } finally {
+      if (version === requestVersions.current.connections) setTestingConnections(false);
+    }
   }
 
   async function handleRefreshService() {
@@ -1006,11 +821,9 @@ export function ServiceDetailPage() {
           ? `Disable '${serviceId}' in the Studio registry. Federated reads for this service will be blocked while it is disabled.`
           : `Mark '${serviceId}' as unavailable in the Studio registry. Operators will see it as unavailable until it is enabled or refreshed.`,
       confirmLabel: nextStatus === "disabled" ? "Disable Service" : "Mark Unavailable",
-      onConfirm: async () => {
-        await runConfirmedAction(async () => {
-          await servicesState.updateStatus(serviceId, nextStatus);
-        });
-      },
+      onConfirm: () => runConfirmedAction(async () => {
+        await servicesState.updateStatus(serviceId, nextStatus);
+      }),
     });
   }
 
@@ -1025,12 +838,11 @@ export function ServiceDetailPage() {
       confirmLabel: "Delete Service",
       challengeText: serviceId,
       challengeLabel: `Type ${serviceId} to confirm deletion`,
-      onConfirm: async () => {
-        await runConfirmedAction(async () => {
-          await servicesState.remove(serviceId);
-          navigate("/services");
-        });
-      },
+      onConfirm: () => runConfirmedAction(async () => {
+        await servicesState.remove(serviceId);
+        const environment = new URLSearchParams(location.search).get("environment");
+        navigate(environment ? `/services?environment=${encodeURIComponent(environment)}` : "/services");
+      }),
     });
   }
 
@@ -1069,6 +881,7 @@ export function ServiceDetailPage() {
   }
 
   if (!service) {
+    if (servicesState.loading) return <p role="status">Loading service registry…</p>;
     return <NoticeBanner tone="error">Service `{serviceId}` is not present in the Studio registry.</NoticeBanner>;
   }
 
@@ -1087,6 +900,7 @@ export function ServiceDetailPage() {
   return (
     <div className="studio-stack-lg">
       <p hidden={workspaceView === "monitor"} role="status" style={mutedTextStyle}>{streamState}</p>
+      {servicesState.mutationError ? <NoticeBanner tone="error">{servicesState.mutationError}</NoticeBanner> : null}
       {servicesState.notice ? <NoticeBanner>{servicesState.notice}</NoticeBanner> : null}
 
       <SectionCard
@@ -1135,7 +949,9 @@ export function ServiceDetailPage() {
           <details className="studio-action-menu">
             <summary>Lifecycle actions</summary>
             <div>
-              <button type="button" onClick={() => void servicesState.updateStatus(service.service_id, "registered")} style={secondaryButtonStyle}>
+              <button type="button" onClick={() => void servicesState.updateStatus(service.service_id, "registered").catch(() => {
+                // The services context displays the mutation error.
+              })} style={secondaryButtonStyle}>
                 <StudioIcon name="enable" />
                 Enable
               </button>
@@ -1158,14 +974,16 @@ export function ServiceDetailPage() {
         <ConversationCapability service={service} />
         {!service.log_config || !service.metrics_config ? <NoticeBanner>Telemetry setup is incomplete. Configure {(!service.log_config ? ["logs"] : []).concat(!service.metrics_config ? ["metrics"] : []).join(" and ")} to inspect this service. <Link to="/services">Open service settings</Link>.</NoticeBanner> : null}
         <div className="studio-action-row studio-service-observation-controls">
-          <label className="studio-filter-field"><span>Shared observation window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} defaultValue="" onChange={(event) => {
+          <label className="studio-filter-field"><span>Shared observation window ({Intl.DateTimeFormat().resolvedOptions().timeZone})</span><select style={inputStyle} value="" onChange={(event) => {
             const mode = event.target.value as TimeWindowMode;
             if (!mode) return;
-            const window = resolveWindow(mode, "", "");
-            setServiceEventWindowMode(mode); setServiceLogWindowMode(mode); setServiceMetricWindowMode(mode); setPodMetricWindowMode(mode);
-            void loadServiceEvents(serviceId, window);
-            if (service.log_config) void loadServiceLogs({ targetService: service, window });
-            if (service.metrics_config) { void loadServiceMetrics({ targetService: service, window }); void loadPodMetrics({ targetService: service, window, mode }); }
+            const window = selectWindow(mode);
+            changeEventWindow(window);
+            if (service.log_config) void loadServiceLogs({ window });
+            if (service.metrics_config) {
+              void loadServiceMetrics({ window });
+              void loadPodMetrics({ window });
+            }
           }}><option value="">Choose a shared window</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option></select></label>
           <button type="button" style={secondaryButtonStyle} disabled={testingConnections || (!service.log_config && !service.metrics_config)} onClick={() => void testConnections()}>{testingConnections ? "Testing connections…" : "Test telemetry connections"}</button>
         </div>
@@ -1263,72 +1081,7 @@ export function ServiceDetailPage() {
         }
       >
         {service.metrics_config ? <>
-        <div className="studio-log-filter-grid studio-log-window-grid">
-          <label className="studio-filter-field">
-            <span>Metrics Window</span>
-            <select
-              aria-label="Service metrics window mode"
-              value={serviceMetricWindowMode}
-              onChange={(event) => {
-                const nextMode = event.target.value as TimeWindowMode;
-                let nextManualFrom = serviceMetricManualFrom;
-                let nextManualTo = serviceMetricManualTo;
-                if (nextMode === "manual") {
-                  nextManualFrom = isoToLocalDateTime(activeServiceMetricWindow.from);
-                  nextManualTo = isoToLocalDateTime(activeServiceMetricWindow.to);
-                  setServiceMetricManualFrom(nextManualFrom);
-                  setServiceMetricManualTo(nextManualTo);
-                }
-                setServiceMetricWindowMode(nextMode);
-                void loadServiceMetrics({ window: resolveWindow(nextMode, nextManualFrom, nextManualTo) });
-              }}
-              style={inputStyle}
-            >
-              <option value="15m">Last 15 minutes</option>
-              <option value="1h">Last hour</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="manual">Custom range</option>
-            </select>
-          </label>
-          <label className="studio-filter-field">
-            <span>From</span>
-            <input
-              aria-label="Service metrics from"
-              type="datetime-local"
-              value={
-                serviceMetricWindowMode === "manual"
-                  ? serviceMetricManualFrom
-                  : isoToLocalDateTime(activeServiceMetricWindow.from)
-              }
-              onChange={(event) => {
-                const nextFrom = event.target.value;
-                setServiceMetricManualFrom(nextFrom);
-                void loadServiceMetrics({ window: resolveWindow("manual", nextFrom, serviceMetricManualTo) });
-              }}
-              disabled={serviceMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>To</span>
-            <input
-              aria-label="Service metrics to"
-              type="datetime-local"
-              value={
-                serviceMetricWindowMode === "manual"
-                  ? serviceMetricManualTo
-                  : isoToLocalDateTime(activeServiceMetricWindow.to)
-              }
-              onChange={(event) => {
-                const nextTo = event.target.value;
-                setServiceMetricManualTo(nextTo);
-                void loadServiceMetrics({ window: resolveWindow("manual", serviceMetricManualFrom, nextTo) });
-              }}
-              disabled={serviceMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-        </div>
+        <WindowFields label="Service metrics" selection={activeServiceMetricWindow} onChange={(window) => void loadServiceMetrics({ window })} />
         <div style={{ marginBottom: 12 }}>
           <strong>Service Metrics Summary</strong>
           <p style={{ ...mutedTextStyle, margin: "4px 0 0" }}>
@@ -1336,7 +1089,7 @@ export function ServiceDetailPage() {
           </p>
         </div>
         <p style={mutedTextStyle}>
-          {describeWindow(serviceMetricWindowMode, activeServiceMetricWindow.from, activeServiceMetricWindow.to)}
+          {describeWindow(activeServiceMetricWindow.mode, activeServiceMetricWindow.from, activeServiceMetricWindow.to)}
         </p>
         {serviceMetricsLoading ? <p style={mutedTextStyle}>Loading service metrics...</p> : null}
         {serviceMetricsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{serviceMetricsError}</p> : null}
@@ -1371,78 +1124,9 @@ export function ServiceDetailPage() {
             Reload Charts
           </button>
         </div>
-        <div className="studio-log-filter-grid studio-log-window-grid">
-          <label className="studio-filter-field">
-            <span>Metrics Window</span>
-            <select
-              aria-label="Pod metrics window mode"
-              value={podMetricWindowMode}
-              onChange={(event) => {
-                const nextMode = event.target.value as TimeWindowMode;
-                let nextManualFrom = podMetricManualFrom;
-                let nextManualTo = podMetricManualTo;
-                if (nextMode === "manual") {
-                  nextManualFrom = isoToLocalDateTime(activePodMetricWindow.from);
-                  nextManualTo = isoToLocalDateTime(activePodMetricWindow.to);
-                  setPodMetricManualFrom(nextManualFrom);
-                  setPodMetricManualTo(nextManualTo);
-                }
-                setPodMetricWindowMode(nextMode);
-                void loadPodMetrics({
-                  window: resolveWindow(nextMode, nextManualFrom, nextManualTo),
-                  mode: nextMode,
-                });
-              }}
-              style={inputStyle}
-            >
-              <option value="15m">Last 15 minutes</option>
-              <option value="1h">Last hour</option>
-              <option value="12h">Last 12 hours</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="1w">Last week</option>
-              <option value="1mo">Last month</option>
-              <option value="manual">Custom range</option>
-            </select>
-          </label>
-          <label className="studio-filter-field">
-            <span>From</span>
-            <input
-              aria-label="Pod metrics from"
-              type="datetime-local"
-              value={podMetricWindowMode === "manual" ? podMetricManualFrom : isoToLocalDateTime(activePodMetricWindow.from)}
-              onChange={(event) => {
-                const nextFrom = event.target.value;
-                setPodMetricManualFrom(nextFrom);
-                void loadPodMetrics({
-                  window: resolveWindow("manual", nextFrom, podMetricManualTo),
-                  mode: "manual",
-                });
-              }}
-              disabled={podMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-          <label className="studio-filter-field">
-            <span>To</span>
-            <input
-              aria-label="Pod metrics to"
-              type="datetime-local"
-              value={podMetricWindowMode === "manual" ? podMetricManualTo : isoToLocalDateTime(activePodMetricWindow.to)}
-              onChange={(event) => {
-                const nextTo = event.target.value;
-                setPodMetricManualTo(nextTo);
-                void loadPodMetrics({
-                  window: resolveWindow("manual", podMetricManualFrom, nextTo),
-                  mode: "manual",
-                });
-              }}
-              disabled={podMetricWindowMode !== "manual"}
-              style={inputStyle}
-            />
-          </label>
-        </div>
+        <WindowFields label="Pod metrics" selection={activePodMetricWindow} onChange={(window) => void loadPodMetrics({ window })} />
         <p style={mutedTextStyle}>
-          {describeWindow(podMetricWindowMode, activePodMetricWindow.from, activePodMetricWindow.to)}
+          {describeWindow(activePodMetricWindow.mode, activePodMetricWindow.from, activePodMetricWindow.to)}
         </p>
         {podMetricsLoading ? <p style={mutedTextStyle}>Loading pod metrics...</p> : null}
         {podMetricsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{podMetricsError}</p> : null}
@@ -1462,8 +1146,8 @@ export function ServiceDetailPage() {
                   </div>
                   <MetricLineChart series={series} stepSeconds={podMetrics.step_seconds} podLabel={service.metrics_config?.pod_label} />
                   {series.length ? (
-                    <div className="studio-chart-legend" aria-label={`${metricLabel(metric)} legend`}>
-                      {series.slice(0, 6).map((item, index) => (
+                    <div className="studio-chart-legend" style={{ maxHeight: 160, overflowY: "auto" }} aria-label={`${metricLabel(metric)} legend`}>
+                      {series.map((item, index) => (
                         <span key={`${item.metric}-${seriesLabel(item, service.metrics_config?.pod_label)}-${index}`} className="studio-chart-legend__item">
                           <span
                             className="studio-chart-legend__swatch"
@@ -1496,10 +1180,7 @@ export function ServiceDetailPage() {
         {service.metrics_config ? <>
         {servicePodsLoading ? <p style={mutedTextStyle}>Loading service pods...</p> : null}
         {servicePodsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{servicePodsError}</p> : null}
-        {!service.metrics_config ? (
-          <p style={mutedTextStyle}>Pod discovery is unavailable until this service sets `metrics_config`.</p>
-        ) : null}
-        {service.metrics_config && !servicePodsLoading && !servicePodsError && !servicePods?.pods.length ? (
+        {!servicePodsLoading && !servicePodsError && !servicePods?.pods.length ? (
           <p style={mutedTextStyle}>No current pods matched this service selector.</p>
         ) : null}
         {servicePods?.pods.length ? (
@@ -1511,9 +1192,7 @@ export function ServiceDetailPage() {
               type="button"
               onClick={() => {
                 const allPods = servicePods.pods.map((pod) => pod.name);
-                updateSelectedServicePods(allPods);
-                void loadServiceLogs({ pods: allPods });
-                void loadPodMetrics({ pods: allPods });
+                selectPods(allPods);
               }}
               style={secondaryButtonStyle}
             >
@@ -1523,9 +1202,7 @@ export function ServiceDetailPage() {
             <button
               type="button"
               onClick={() => {
-                updateSelectedServicePods([]);
-                void loadServiceLogs({ pods: [] });
-                void loadPodMetrics({ pods: [] });
+                selectPods([]);
               }}
               style={secondaryButtonStyle}
               disabled={!selectedServicePods.length}
@@ -1548,9 +1225,7 @@ export function ServiceDetailPage() {
                       ? selectedServicePods.filter((selectedPod) => selectedPod !== pod.name)
                       : [...selectedServicePods, pod.name];
                     const nextPods = normalizeSelectedPods(rawNextPods, servicePods.pods);
-                    updateSelectedServicePods(nextPods);
-                    void loadServiceLogs({ pods: nextPods });
-                    void loadPodMetrics({ pods: nextPods });
+                    selectPods(nextPods);
                   }}
                   style={{
                     ...secondaryButtonStyle,
@@ -1605,7 +1280,7 @@ export function ServiceDetailPage() {
           title="Recent Activity"
           subtitle="Service-scoped Studio-ingested events with live SSE updates."
           action={
-            <button type="button" onClick={() => void loadServiceEvents(service.service_id)} style={secondaryButtonStyle}>
+            <button type="button" onClick={() => void loadServiceEvents(activeServiceEventWindow)} style={secondaryButtonStyle}>
               <StudioIcon name="refresh" />
               Reload Activity
             </button>
@@ -1634,75 +1309,9 @@ export function ServiceDetailPage() {
               style={inputStyle}
             />
           </div>
-          <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
-            <label className="studio-filter-field">
-              <span>Activity Window</span>
-              <select
-                aria-label="Service event window mode"
-                value={serviceEventWindowMode}
-                onChange={(event) => {
-                  const nextMode = event.target.value as TimeWindowMode;
-                  let nextManualFrom = serviceEventManualFrom;
-                  let nextManualTo = serviceEventManualTo;
-                  if (nextMode === "manual") {
-                    nextManualFrom = isoToLocalDateTime(activeServiceEventWindow.from);
-                    nextManualTo = isoToLocalDateTime(activeServiceEventWindow.to);
-                    setServiceEventManualFrom(nextManualFrom);
-                    setServiceEventManualTo(nextManualTo);
-                  }
-                  setServiceEventWindowMode(nextMode);
-                  void loadServiceEvents(service.service_id, resolveWindow(nextMode, nextManualFrom, nextManualTo));
-                }}
-                style={inputStyle}
-              >
-                <option value="auto">Auto window</option>
-                <option value="15m">Last 15 minutes</option>
-                <option value="1h">Last hour</option>
-                <option value="24h">Last 24 hours</option>
-                <option value="manual">Custom range</option>
-              </select>
-            </label>
-            <label className="studio-filter-field">
-              <span>From</span>
-              <input
-                aria-label="Service event from"
-                type="datetime-local"
-                value={
-                  serviceEventWindowMode === "manual"
-                    ? serviceEventManualFrom
-                    : isoToLocalDateTime(activeServiceEventWindow.from)
-                }
-                onChange={(event) => {
-                  const nextFrom = event.target.value;
-                  setServiceEventManualFrom(nextFrom);
-                  void loadServiceEvents(service.service_id, resolveWindow("manual", nextFrom, serviceEventManualTo));
-                }}
-                disabled={serviceEventWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-            <label className="studio-filter-field">
-              <span>To</span>
-              <input
-                aria-label="Service event to"
-                type="datetime-local"
-                value={
-                  serviceEventWindowMode === "manual"
-                    ? serviceEventManualTo
-                    : isoToLocalDateTime(activeServiceEventWindow.to)
-                }
-                onChange={(event) => {
-                  const nextTo = event.target.value;
-                  setServiceEventManualTo(nextTo);
-                  void loadServiceEvents(service.service_id, resolveWindow("manual", serviceEventManualFrom, nextTo));
-                }}
-                disabled={serviceEventWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-          </div>
+          <WindowFields label="Service event" selection={activeServiceEventWindow} onChange={changeEventWindow} />
           <p style={mutedTextStyle}>
-            {describeWindow(serviceEventWindowMode, activeServiceEventWindow.from, activeServiceEventWindow.to)}
+            {describeWindow(activeServiceEventWindow.mode, activeServiceEventWindow.from, activeServiceEventWindow.to)}
           </p>
           {serviceEventsLoading ? <p style={mutedTextStyle}>Loading service activity...</p> : null}
           {serviceEventsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{serviceEventsError}</p> : null}
@@ -1806,75 +1415,9 @@ export function ServiceDetailPage() {
               />
             </label>
           </div>
-          <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
-            <label className="studio-filter-field">
-              <span>Log Window</span>
-              <select
-                aria-label="Service log window mode"
-                value={serviceLogWindowMode}
-                onChange={(event) => {
-                  const nextMode = event.target.value as TimeWindowMode;
-                  let nextManualFrom = serviceLogManualFrom;
-                  let nextManualTo = serviceLogManualTo;
-                  if (nextMode === "manual") {
-                    nextManualFrom = isoToLocalDateTime(activeServiceLogWindow.from);
-                    nextManualTo = isoToLocalDateTime(activeServiceLogWindow.to);
-                    setServiceLogManualFrom(nextManualFrom);
-                    setServiceLogManualTo(nextManualTo);
-                  }
-                  setServiceLogWindowMode(nextMode);
-                  void loadServiceLogs({ window: resolveWindow(nextMode, nextManualFrom, nextManualTo) });
-                }}
-                style={inputStyle}
-              >
-                <option value="auto">Auto window</option>
-                <option value="15m">Last 15 minutes</option>
-                <option value="1h">Last hour</option>
-                <option value="24h">Last 24 hours</option>
-                <option value="manual">Custom range</option>
-              </select>
-            </label>
-            <label className="studio-filter-field">
-              <span>From</span>
-              <input
-                aria-label="Service log from"
-                type="datetime-local"
-                value={
-                  serviceLogWindowMode === "manual"
-                    ? serviceLogManualFrom
-                    : isoToLocalDateTime(activeServiceLogWindow.from)
-                }
-                onChange={(event) => {
-                  const nextFrom = event.target.value;
-                  setServiceLogManualFrom(nextFrom);
-                  void loadServiceLogs({ window: resolveWindow("manual", nextFrom, serviceLogManualTo) });
-                }}
-                disabled={serviceLogWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-            <label className="studio-filter-field">
-              <span>To</span>
-              <input
-                aria-label="Service log to"
-                type="datetime-local"
-                value={
-                  serviceLogWindowMode === "manual"
-                    ? serviceLogManualTo
-                    : isoToLocalDateTime(activeServiceLogWindow.to)
-                }
-                onChange={(event) => {
-                  const nextTo = event.target.value;
-                  setServiceLogManualTo(nextTo);
-                  void loadServiceLogs({ window: resolveWindow("manual", serviceLogManualFrom, nextTo) });
-                }}
-                disabled={serviceLogWindowMode !== "manual"}
-                style={inputStyle}
-              />
-            </label>
-          </div>
+          <WindowFields label="Service log" selection={activeServiceLogWindow} onChange={(window) => void loadServiceLogs({ window })} />
           <p style={mutedTextStyle}>
-            {describeWindow(serviceLogWindowMode, activeServiceLogWindow.from, activeServiceLogWindow.to)}
+            {describeWindow(activeServiceLogWindow.mode, activeServiceLogWindow.from, activeServiceLogWindow.to)}
           </p>
           {serviceLogSourceOptions.length ? (
             <datalist id={`service-log-sources-${service.service_id}`}>

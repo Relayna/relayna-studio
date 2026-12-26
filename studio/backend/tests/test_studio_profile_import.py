@@ -76,7 +76,8 @@ def imported(monkeypatch):
     )
     records = {}
 
-    async def save(service_id, env, profile):
+    async def save(service_id, env, profile, *, expected_base_url):
+        assert expected_base_url == "http://translation.internal"
         key = (service_id, env, profile["id"])
         if key in records and records[key] != profile:
             raise HTTPException(409, "Already imported")
@@ -122,6 +123,8 @@ def test_import_preview_save_retry_delete_without_execution(imported):
     assert "config" not in preview and "repo" not in preview
     assert preview["input_schema"]["properties"]["text"]["type"] == "string"
     assert preview["environment"] == "staging"
+    assert "chamber_origin" not in preview
+    assert (preview["max_vus"], preview["max_iterations"], preview["max_duration_seconds"]) == (4, 20, 300)
     payload = save_payload(preview)
     saved = client.post(BASE, json=payload)
     assert saved.status_code == 201, saved.text
@@ -209,7 +212,7 @@ def test_import_discards_sensitive_inputs_and_execution_extras(imported):
 async def test_merged_profiles_follow_environment(imported):
     _, bridge, service, *_ = imported
     bridge.profiles = {"svc": {"environment": "staging", "profiles": [{"id": "deployment"}]}}
-    await bridge.profile_store.save("svc", "staging", {"id": "saved"})
+    await bridge.profile_store.save("svc", "staging", {"id": "saved"}, expected_base_url=service.base_url)
     assert [p["id"] for p in (await bridge.settings("svc", "staging"))["profiles"]] == ["deployment", "saved"]
     assert (await bridge.settings("svc", "production"))["profiles"] == []
 
@@ -273,6 +276,5 @@ def test_import_uses_configured_openapi_path(imported):
 def test_connection_edit_invalidates_import_preview_and_foreign_endpoint_profiles(imported):
     client, bridge, *_ = imported
     preview = client.post(BASE + "/preview", json={"run_id": "run-1"}).json()
-    bridge.url = "http://other.internal"
-    bridge.connections.deployment_url = bridge.url
+    bridge.connections.deployment_url = "http://other.internal"
     assert client.post(BASE, json=save_payload(preview)).status_code == 409

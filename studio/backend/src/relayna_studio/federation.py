@@ -1285,12 +1285,12 @@ class StudioFederationService:
         history: dict[str, Any] | None,
         execution_graph: dict[str, Any] | None,
     ) -> StudioTaskRef:
-        correlations: list[str] = []
+        correlations: list[str | None] = []
         parent_refs: list[StudioTaskPointer] = []
         child_refs: list[StudioTaskPointer] = []
 
         latest_ref = _task_ref_from_payload(latest_status)
-        if latest_ref is not None and latest_ref.correlation_id is not None:
+        if latest_ref is not None:
             correlations.append(latest_ref.correlation_id)
             parent_refs.extend(latest_ref.parent_refs)
 
@@ -1298,8 +1298,7 @@ class StudioFederationService:
             event_ref = _task_ref_from_payload(event)
             if event_ref is None or event_ref.task_id != task_id:
                 continue
-            if event_ref.correlation_id is not None:
-                correlations.append(event_ref.correlation_id)
+            correlations.append(event_ref.correlation_id)
             parent_refs.extend(event_ref.parent_refs)
 
         if execution_graph is not None:
@@ -1311,10 +1310,10 @@ class StudioFederationService:
                 node_ref = _task_ref_from_payload(node)
                 if node_ref is None:
                     continue
-                if node_ref.task_id == task_id and node_ref.correlation_id is not None:
+                if node_ref.task_id == task_id:
                     correlations.append(node_ref.correlation_id)
                     parent_refs.extend(node_ref.parent_refs)
-                if node_ref.task_id != task_id and str(node.get("kind") or "") == "aggregation_child":
+                elif str(node.get("kind") or "") == "aggregation_child":
                     child_refs.append(build_task_pointer(service.service_id, node_ref.task_id))
 
         return build_task_ref(

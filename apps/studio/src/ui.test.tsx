@@ -48,6 +48,9 @@ describe("shared UI helpers", () => {
       {(["healthy", "degraded", "stale", "unreachable", "disabled", "unknown"] as const).map((status) => <HealthBadge key={status} status={status} />)}
     </div>);
     expect(screen.getAllByText("healthy")).toHaveLength(2);
+    expect(screen.getByText("unavailable")).toHaveStyle({ color: "var(--rn-color-warning)" });
+    expect(screen.getByText("unreachable")).toHaveStyle({ color: "var(--rn-color-error)" });
+    expect(screen.getByText("unknown")).toHaveStyle({ color: "var(--rn-color-neutral)" });
   });
 
   it("covers limits, timestamps, labels, events, and capability checks", () => {
@@ -57,8 +60,10 @@ describe("shared UI helpers", () => {
     expect(parseLimit("25", 50)).toBe(25);
     expect(formatTimestamp()).toBe("Never");
     expect(formatTimestamp("2026-01-01T00:00:00Z")).not.toBe("Never");
+    expect(formatLogLevel("")).toBe("unlabeled");
     expect(formatLogLevel()).toBe("unlabeled");
     expect(formatLogLevel("error")).toBe("error");
+    expect(formatLogSource("")).toBe("unknown");
     expect(formatLogSource()).toBe("unknown");
     expect(formatLogSource("worker")).toBe("worker");
     expect(formatDuration(null)).toBe("n/a");
@@ -99,8 +104,8 @@ describe("shared UI helpers", () => {
       summary: { graph_completeness: "complete" },
     };
     const mermaid = buildMermaid(graph);
-    expect(mermaid).toContain("node_node_");
-    expect(mermaid).toContain("node_node_2");
+    expect(mermaid).toContain("node_node[");
+    expect(mermaid).toContain("node_node_2[");
     expect(mermaid).toContain("node_item");
     expect(mermaid).toContain('Quoted \\"task\\"');
     expect(mermaid).not.toContain("dangling");
@@ -118,7 +123,47 @@ describe("shared UI helpers", () => {
     rerender(<LogMessage message={'\u001b[1;31mbold red\u001b[22;39m plain\u001b[0m\u001b[999m'} />);
     expect(screen.getByText("bold red")).toHaveStyle({ fontWeight: "700", color: "var(--studio-ansi-red)" });
     expect(screen.getByText("plain").style.color).toBe("");
-    expect(screen.getByText("plain")).toBeInTheDocument();
+  });
+
+  it("keeps focus inside a pending confirmation and restores the opener on close", () => {
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+    const view = (pending: boolean) => (
+      <ConfirmationDialog title="Disable service" body="Confirm change" confirmLabel="Disable"
+        pending={pending} onCancel={onCancel} onConfirm={onConfirm} />
+    );
+    render(<button>Open</button>);
+    const opener = screen.getByRole("button", { name: "Open" });
+    opener.focus();
+    const { rerender, unmount } = render(view(false));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    const confirm = screen.getByRole("button", { name: "Disable" });
+    expect(cancel).toHaveFocus();
+    expect(confirm.style.boxShadow).toBe("");
+    confirm.focus();
+    fireEvent.click(confirm);
+    expect(onConfirm).toHaveBeenCalledOnce();
+
+    rerender(view(true));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveFocus();
+    expect(cancel).toBeDisabled();
+    expect(confirm).toBeDisabled();
+    for (const shiftKey of [false, true]) {
+      expect(fireEvent.keyDown(dialog, { key: "Tab", shiftKey })).toBe(false);
+      expect(dialog).toHaveFocus();
+    }
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(confirm);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onConfirm).toHaveBeenCalledOnce();
+
+    rerender(view(false));
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(confirm).toHaveFocus();
+    unmount();
+    expect(opener).toHaveFocus();
   });
 
   it("covers confirmation focus, challenge, pending, keyboard, and visual defaults", () => {
@@ -151,6 +196,7 @@ describe("shared UI helpers", () => {
       <ConfirmationDialog title="Pending" body="Body" confirmLabel="Save" challengeLabel="Exact value" challengeText="x" pending onCancel={cancel} onConfirm={confirm} />,
     );
     expect(screen.getByText("Working...")).toBeDisabled();
+    expect(screen.getByLabelText("Exact value")).toHaveFocus();
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Tab" });
   });

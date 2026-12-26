@@ -10,12 +10,13 @@ from datetime import UTC, datetime
 from itertools import batched
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
-from redis.exceptions import NoPermissionError
+from redis.exceptions import NoPermissionError, RedisError
 
 from relayna.api import EVENTS_FEED_ROUTE_ID, CapabilityDocument, sse_response
 from relayna.observability import (
@@ -26,13 +27,14 @@ from relayna.observability import (
 )
 
 from ._diagnostic_observations import _record
+from .registry import OutboundUrlPolicyError as OutboundUrlPolicyError
 from .registry import (
-    OutboundUrlPolicyError,
     ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     ServiceStatus,
     StudioOutboundUrlPolicy,
+    _validate_service_url,
 )
 
 if TYPE_CHECKING:
@@ -76,8 +78,6 @@ def _timestamp_key(value: str | None) -> tuple[int, datetime]:
 
 
 def _decode_optional(value: str | bytes | None) -> str | None:
-    if value is None:
-        return None
     return value.decode() if isinstance(value, bytes) else value
 
 
@@ -130,6 +130,26 @@ class StudioControlPlaneEvent(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+def _normalize_event(envelope: StudioEventEnvelope, dedupe_key: str, *, out_of_order: bool) -> StudioControlPlaneEvent:
+    event = envelope.event
+    return StudioControlPlaneEvent(
+        service_id=envelope.service_id,
+        ingest_method=envelope.ingest_method,
+        ingested_at=_utcnow().isoformat(),
+        dedupe_key=dedupe_key,
+        out_of_order=out_of_order,
+        task_id=event.task_id,
+        event_type=event.event_type,
+        source_kind=event.source_kind,
+        component=event.component,
+        timestamp=event.timestamp,
+        event_id=event.event_id,
+        correlation_id=event.correlation_id,
+        parent_task_id=event.parent_task_id,
+        payload=event.payload,
+    )
+
+
 class StudioEventListResponse(BaseModel):
     count: int
     items: list[StudioControlPlaneEvent] = Field(default_factory=list)
@@ -179,6 +199,14 @@ class StudioEventStore(Protocol):
     def task_channel(self, service_id: str, task_id: str) -> str: ...
 
 
+def _task_key_part(service_id: str, task_id: str) -> str:
+    # Every legacy pair contains a colon. Use a colon-free representation only
+    # for ambiguous pairs so existing unambiguous keys and channels still work.
+    if ":" in service_id or ":" in task_id:
+        return f"{quote(service_id, safe='')}|{quote(task_id, safe='')}"
+    return f"{service_id}:{task_id}"
+
+
 class RedisStudioEventStore:
     def __init__(
         self,
@@ -200,10 +228,10 @@ class RedisStudioEventStore:
         return f"{self.prefix}:service:{service_id}:history"
 
     def task_history_key(self, service_id: str, task_id: str) -> str:
-        return f"{self.prefix}:task:{service_id}:{task_id}:history"
+        return f"{self.prefix}:task:{_task_key_part(service_id, task_id)}:history"
 
     def task_latest_timestamp_key(self, service_id: str, task_id: str) -> str:
-        return f"{self.prefix}:task:{service_id}:{task_id}:latest-timestamp"
+        return f"{self.prefix}:task:{_task_key_part(service_id, task_id)}:latest-timestamp"
 
     def service_latest_status_timestamp_key(self, service_id: str) -> str:
         return f"{self.prefix}:service:{service_id}:latest-status-timestamp"
@@ -221,7 +249,7 @@ class RedisStudioEventStore:
         return f"{self.prefix}:channel:service:{service_id}"
 
     def task_channel(self, service_id: str, task_id: str) -> str:
-        return f"{self.prefix}:channel:task:{service_id}:{task_id}"
+        return f"{self.prefix}:channel:task:{_task_key_part(service_id, task_id)}"
 
     async def _replay_task_evidence(self, envelopes: Iterable[StudioEventEnvelope]) -> None:
         for batch in batched(envelopes, _REPLAY_BATCH_SIZE):
@@ -243,93 +271,70 @@ class RedisStudioEventStore:
     async def insert_event(self, envelope: StudioEventEnvelope) -> bool:
         event = envelope.event
         dedupe_key = _event_dedupe_key(envelope.service_id, event)
-        latest_timestamp, latest_service_status_timestamp, latest_service_observation_timestamp = await cast(
-            Awaitable[list[str | bytes | None]],
-            self.redis.mget(
-                [
-                    self.task_latest_timestamp_key(envelope.service_id, event.task_id),
-                    self.service_latest_status_timestamp_key(envelope.service_id),
-                    self.service_latest_observation_timestamp_key(envelope.service_id),
-                ]
-            ),
+        service_id = envelope.service_id
+        event_key = self.event_key(dedupe_key)
+        task_timestamp = self.task_latest_timestamp_key(service_id, event.task_id)
+        service_timestamp = (
+            self.service_latest_status_timestamp_key(service_id)
+            if event.source_kind == ServiceEventSourceKind.STATUS
+            else self.service_latest_observation_timestamp_key(service_id)
         )
-        latest_timestamp_value = latest_timestamp.decode() if isinstance(latest_timestamp, bytes) else latest_timestamp
-        latest_service_status_timestamp_value = (
-            latest_service_status_timestamp.decode()
-            if isinstance(latest_service_status_timestamp, bytes)
-            else latest_service_status_timestamp
-        )
-        latest_service_observation_timestamp_value = (
-            latest_service_observation_timestamp.decode()
-            if isinstance(latest_service_observation_timestamp, bytes)
-            else latest_service_observation_timestamp
-        )
-        normalized = StudioControlPlaneEvent(
-            service_id=envelope.service_id,
-            ingest_method=envelope.ingest_method,
-            ingested_at=_utcnow().isoformat(),
-            dedupe_key=dedupe_key,
-            out_of_order=(
-                latest_timestamp_value is not None
-                and event.timestamp is not None
-                and _timestamp_key(event.timestamp) < _timestamp_key(latest_timestamp_value)
-            ),
-            task_id=event.task_id,
-            event_type=event.event_type,
-            source_kind=event.source_kind,
-            component=event.component,
-            timestamp=event.timestamp,
-            event_id=event.event_id,
-            correlation_id=event.correlation_id,
-            parent_task_id=event.parent_task_id,
-            payload=event.payload,
-        )
-        serialized = normalized.model_dump_json()
-        set_kwargs: dict[str, Any] = {"nx": True}
-        if self.ttl_seconds:
-            set_kwargs["ex"] = self.ttl_seconds
-        inserted = await self.redis.set(self.event_key(dedupe_key), serialized, **set_kwargs)
-        if not inserted:
-            return False
+        keys = [event_key, task_timestamp, service_timestamp]
 
-        pipe = self.redis.pipeline()
-        service_history_key = self.service_history_key(envelope.service_id)
-        task_history_key = self.task_history_key(envelope.service_id, event.task_id)
-        pipe.lpush(service_history_key, dedupe_key)
-        pipe.ltrim(service_history_key, 0, self.history_maxlen - 1)
-        pipe.lpush(task_history_key, dedupe_key)
-        pipe.ltrim(task_history_key, 0, self.history_maxlen - 1)
-        if self.ttl_seconds:
-            pipe.expire(service_history_key, self.ttl_seconds)
-            pipe.expire(task_history_key, self.ttl_seconds)
-        if event.timestamp is not None and (
-            latest_timestamp_value is None or _timestamp_key(event.timestamp) > _timestamp_key(latest_timestamp_value)
-        ):
-            pipe.set(self.task_latest_timestamp_key(envelope.service_id, event.task_id), event.timestamp)
-            if self.ttl_seconds:
-                pipe.expire(self.task_latest_timestamp_key(envelope.service_id, event.task_id), self.ttl_seconds)
-        if event.timestamp is not None:
-            if event.source_kind == ServiceEventSourceKind.STATUS and (
-                latest_service_status_timestamp_value is None
-                or _timestamp_key(event.timestamp) > _timestamp_key(latest_service_status_timestamp_value)
-            ):
-                pipe.set(self.service_latest_status_timestamp_key(envelope.service_id), event.timestamp)
+        async def insert(pipe: Any) -> bool:
+            existing, task_latest, service_latest = await pipe.mget(keys)
+            if existing is not None:
+                return False
+            latest = _decode_optional(task_latest)
+            if latest is None and (":" in service_id or ":" in event.task_id):
+                # The old timestamp alone cannot identify its owner.
+                legacy = f"{self.prefix}:task:{service_id}:{event.task_id}:history"
+                latest = max(
+                    (
+                        item.timestamp
+                        for item in await self._load_history(legacy, client=pipe)
+                        if item.service_id == service_id and item.task_id == event.task_id
+                    ),
+                    key=_timestamp_key,
+                    default=None,
+                )
+            out_of_order = (
+                latest is not None
+                and event.timestamp is not None
+                and _timestamp_key(event.timestamp) < _timestamp_key(latest)
+            )
+            normalized = _normalize_event(envelope, dedupe_key, out_of_order=out_of_order)
+            serialized = normalized.model_dump_json()
+
+            def save(key: str, value: str) -> None:
+                pipe.set(key, value)
                 if self.ttl_seconds:
-                    pipe.expire(self.service_latest_status_timestamp_key(envelope.service_id), self.ttl_seconds)
-            elif event.source_kind == ServiceEventSourceKind.OBSERVATION and (
-                latest_service_observation_timestamp_value is None
-                or _timestamp_key(event.timestamp) > _timestamp_key(latest_service_observation_timestamp_value)
-            ):
-                pipe.set(self.service_latest_observation_timestamp_key(envelope.service_id), event.timestamp)
+                    pipe.expire(key, self.ttl_seconds)
+
+            # WATCH retries competing inserts. No payload is visible to replay
+            # or deduplication until EXEC also commits history and publication.
+            pipe.multi()
+            save(event_key, serialized)
+            for key in (self.service_history_key(service_id), self.task_history_key(service_id, event.task_id)):
+                pipe.lpush(key, dedupe_key)
+                pipe.ltrim(key, 0, self.history_maxlen - 1)
                 if self.ttl_seconds:
-                    pipe.expire(self.service_latest_observation_timestamp_key(envelope.service_id), self.ttl_seconds)
-        pipe.set(self.service_latest_ingested_timestamp_key(envelope.service_id), normalized.ingested_at)
-        if self.ttl_seconds:
-            pipe.expire(self.service_latest_ingested_timestamp_key(envelope.service_id), self.ttl_seconds)
-        pipe.publish(self.service_channel(envelope.service_id), serialized)
-        pipe.publish(self.task_channel(envelope.service_id, event.task_id), serialized)
-        await pipe.execute()
-        return True
+                    pipe.expire(key, self.ttl_seconds)
+            if event.timestamp is not None:
+                if latest is None or _timestamp_key(event.timestamp) > _timestamp_key(latest):
+                    save(task_timestamp, event.timestamp)
+                elif task_latest is None:
+                    save(task_timestamp, latest)
+                if service_latest is None or _timestamp_key(event.timestamp) > _timestamp_key(
+                    _decode_optional(service_latest)
+                ):
+                    save(service_timestamp, event.timestamp)
+            save(self.service_latest_ingested_timestamp_key(service_id), normalized.ingested_at)
+            pipe.publish(self.service_channel(service_id), serialized)
+            pipe.publish(self.task_channel(service_id, event.task_id), serialized)
+            return True
+
+        return await self.redis.transaction(insert, *keys, value_from_callable=True)
 
     async def list_service_events(
         self,
@@ -349,12 +354,14 @@ class RedisStudioEventStore:
         filtered = [
             item
             for item in items
-            if (task_id is None or item.task_id == task_id)
+            if item.service_id == service_id
+            and (task_id is None or item.task_id == task_id)
             and (source_kind is None or item.source_kind == source_kind)
             and (event_type is None or item.event_type == event_type)
             and (from_dt is None or _event_filter_timestamp(item) >= from_dt)
             and (to_dt is None or _event_filter_timestamp(item) <= to_dt)
         ]
+        filtered.sort(key=_event_order, reverse=True)
         return _page_events(filtered, before=before, limit=limit)
 
     async def list_task_events(
@@ -365,14 +372,24 @@ class RedisStudioEventStore:
         before: str | None = None,
         limit: int = 100,
     ) -> StudioEventListResponse:
-        items = await self._load_history(self.task_history_key(service_id, task_id))
-        return _page_events(items, before=before, limit=limit)
+        key = self.task_history_key(service_id, task_id)
+        items = await self._load_history(key)
+        legacy = f"{self.prefix}:task:{service_id}:{task_id}:history"
+        if key != legacy:
+            # Old lists may contain several pairs. Apply the retention cap in
+            # ingestion order across both lists before sorting for display.
+            items.extend(await self._load_history(legacy))
+            items.sort(key=lambda item: item.ingested_at, reverse=True)
+        matching = {
+            item.dedupe_key: item for item in items if item.service_id == service_id and item.task_id == task_id
+        }
+        retained = list(matching.values())[: self.history_maxlen]
+        retained.sort(key=_event_order, reverse=True)
+        return _page_events(retained, before=before, limit=limit)
 
     async def get_pull_cursor(self, service_id: str) -> str | None:
         value = await cast(Awaitable[str | bytes | None], self.redis.get(self.pull_cursor_key(service_id)))
-        if value is None:
-            return None
-        return value.decode() if isinstance(value, bytes) else str(value)
+        return _decode_optional(value)
 
     async def set_pull_cursor(self, service_id: str, cursor: str) -> None:
         await self.redis.set(self.pull_cursor_key(service_id), cursor)
@@ -407,14 +424,18 @@ class RedisStudioEventStore:
             )
         return snapshots
 
-    async def _load_history(self, key: str) -> list[StudioControlPlaneEvent]:
-        ids = await cast(Awaitable[list[str | bytes]], self.redis.lrange(key, 0, max(0, self.history_maxlen - 1)))
+    async def _load_history(self, key: str, *, client: Any = None) -> list[StudioControlPlaneEvent]:
+        client = self.redis if client is None else client
+        ids = await cast(Awaitable[list[str | bytes]], client.lrange(key, 0, max(0, self.history_maxlen - 1)))
         if not ids:
             return []
-        event_keys = [
-            self.event_key(item_id.decode() if isinstance(item_id, bytes) else str(item_id)) for item_id in ids
-        ]
-        payloads = await cast(Awaitable[list[str | bytes | None]], self.redis.mget(event_keys))
+        # Replaying an expired payload can leave the same cursor twice in a live history list.
+        event_keys = list(
+            dict.fromkeys(
+                self.event_key(item_id.decode() if isinstance(item_id, bytes) else item_id) for item_id in ids
+            )
+        )
+        payloads = await cast(Awaitable[list[str | bytes | None]], client.mget(event_keys))
         items: list[StudioControlPlaneEvent] = []
         for payload in payloads:
             if payload is None:
@@ -423,8 +444,17 @@ class RedisStudioEventStore:
                 items.append(StudioControlPlaneEvent.model_validate_json(payload))
             except ValidationError:
                 continue
-        items.sort(key=lambda item: (_timestamp_key(item.timestamp), item.ingested_at, item.dedupe_key), reverse=True)
         return items
+
+
+def _event_order(item: StudioControlPlaneEvent) -> tuple[tuple[int, datetime], str, str]:
+    return _timestamp_key(item.timestamp), item.ingested_at, item.dedupe_key
+
+
+class _PullProgress(BaseModel):
+    previous: str | None
+    head: str
+    after: str
 
 
 @dataclass(slots=True)
@@ -436,6 +466,7 @@ class StudioEventIngestService:
     outbound_policy: StudioOutboundUrlPolicy | None = None
     pull_page_limit: int = 200
     pull_max_pages: int = 25
+    _local_progress: dict[str, _PullProgress] = field(default_factory=dict, init=False, repr=False)
 
     async def ingest_request(self, request: StudioEventIngestRequest) -> StudioEventIngestResponse:
         return await self.ingest_events(request.events)
@@ -445,29 +476,16 @@ class StudioEventIngestService:
         for envelope in events:
             try:
                 service = await self.registry_service.get_service(envelope.service_id)
+                inserted = await self.event_store.insert_event(envelope)
             except ServiceNotFoundError:
                 response.invalid += 1
                 continue
-            inserted = await self.event_store.insert_event(envelope)
             if inserted:
                 if self.search_indexer is not None:
                     await self.search_indexer.upsert_task_document(
                         service,
-                        StudioControlPlaneEvent(
-                            service_id=envelope.service_id,
-                            ingest_method=envelope.ingest_method,
-                            ingested_at=_utcnow().isoformat(),
-                            dedupe_key=_event_dedupe_key(envelope.service_id, envelope.event),
-                            out_of_order=False,
-                            task_id=envelope.event.task_id,
-                            event_type=envelope.event.event_type,
-                            source_kind=envelope.event.source_kind,
-                            component=envelope.event.component,
-                            timestamp=envelope.event.timestamp,
-                            event_id=envelope.event.event_id,
-                            correlation_id=envelope.event.correlation_id,
-                            parent_task_id=envelope.event.parent_task_id,
-                            payload=envelope.event.payload,
+                        _normalize_event(
+                            envelope, _event_dedupe_key(envelope.service_id, envelope.event), out_of_order=False
                         ),
                     )
                 response.inserted += 1
@@ -541,7 +559,20 @@ class StudioEventIngestService:
     async def _sync_service(self, service: ServiceRecord) -> None:
         self._validate_service_base_url(service)
         stored_cursor = await self.event_store.get_pull_cursor(service.service_id)
-        if stored_cursor is not None:
+        # This continuation is disposable. Losing it restarts the walk from
+        # the head without changing the authoritative (possibly PostgreSQL) cursor.
+        redis = getattr(self.event_store, "redis", None)
+        progress_key = f"{getattr(self.event_store, 'prefix', 'studio:events')}:pull-progress:{service.service_id}"
+        progress = self._local_progress.get(service.service_id)
+        if redis is not None:
+            try:
+                raw = await redis.get(progress_key)
+                progress = _PullProgress.model_validate_json(raw) if raw is not None else None
+            except (RedisError, ValidationError):
+                LOGGER.warning("Could not read pull progress for %s. Restarting from the head.", service.service_id)
+        if progress is not None and progress.previous != stored_cursor:
+            progress = None
+        if progress is None and stored_cursor is not None:
             probe_response = await self.http_client.get(
                 f"{service.base_url.rstrip('/')}/events/feed",
                 params={"limit": 1},
@@ -551,18 +582,16 @@ class StudioEventIngestService:
             if not probe.items or probe.items[0].cursor == stored_cursor:
                 return
 
-        newest_cursor: str | None = None
-        next_after: str | None = None
-        for page_index in range(self.pull_max_pages):
+        newest_cursor = progress.head if progress else None
+        next_after = progress.after if progress else None
+        for _ in range(self.pull_max_pages):
             response = await self.http_client.get(
                 f"{service.base_url.rstrip('/')}/events/feed",
                 params={"limit": self.pull_page_limit, **({"after": next_after} if next_after is not None else {})},
             )
             response.raise_for_status()
             payload = RelaynaServiceEventFeedResponse.model_validate(response.json())
-            if not payload.items:
-                break
-            if page_index == 0:
+            if payload.items and newest_cursor is None:
                 newest_cursor = payload.items[0].cursor
             batch: list[StudioEventEnvelope] = []
             encountered_existing = False
@@ -577,22 +606,30 @@ class StudioEventIngestService:
                         event=item,
                     )
                 )
-            if batch:
-                await self.ingest_events(batch)
-            if stored_cursor is not None and encountered_existing:
-                break
-            if payload.next_cursor is None or page_index == self.pull_max_pages - 1:
-                break
+            if batch and (await self.ingest_events(batch)).invalid:
+                raise RuntimeError("Service disappeared during event ingestion")
+            if encountered_existing or payload.next_cursor is None:
+                if newest_cursor is not None:
+                    await self.event_store.set_pull_cursor(service.service_id, newest_cursor)
+                if progress is not None:
+                    if redis is None:
+                        self._local_progress.pop(service.service_id, None)
+                    else:
+                        await redis.delete(progress_key)
+                return
+            if not payload.items or payload.next_cursor == next_after:
+                raise RuntimeError("Event feed continuation did not advance")
             next_after = payload.next_cursor
-        if newest_cursor is not None:
-            await self.event_store.set_pull_cursor(service.service_id, newest_cursor)
+
+        if newest_cursor is not None and next_after is not None:
+            pending = _PullProgress(previous=stored_cursor, head=newest_cursor, after=next_after)
+            if redis is None:
+                self._local_progress[service.service_id] = pending
+            else:
+                await redis.set(progress_key, pending.model_dump_json(), ex=86400)
 
     def _validate_service_base_url(self, service: ServiceRecord) -> None:
-        policy = self.outbound_policy or StudioOutboundUrlPolicy()
-        try:
-            policy.validate_url(service.base_url, label=f"Service '{service.service_id}' base_url")
-        except OutboundUrlPolicyError as exc:
-            raise RuntimeError(str(exc)) from exc
+        _validate_service_url(service, self.outbound_policy or StudioOutboundUrlPolicy())
 
 
 @dataclass(slots=True)
@@ -600,10 +637,7 @@ class StudioPullSyncWorker:
     ingest_service: StudioEventIngestService
     interval_seconds: float = 5.0
     coordinator: Any | None = None
-    _stopped: asyncio.Event = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self._stopped = asyncio.Event()
+    _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -630,21 +664,27 @@ class StudioEventStream:
         self._event_store = event_store
         self._keepalive_interval_seconds = keepalive_interval_seconds
 
-    async def stream_service(self, service_id: str) -> AsyncIterator[bytes]:
-        yield b"event: ready\ndata: {}\n\n"
-        async for chunk in self._stream(self._event_store.service_channel(service_id)):
-            yield chunk
+    def stream_service(self, service_id: str) -> AsyncIterator[bytes]:
+        return self._stream(self._event_store.service_channel(service_id), service_id=service_id)
 
-    async def stream_task(self, service_id: str, task_id: str) -> AsyncIterator[bytes]:
-        yield b"event: ready\ndata: {}\n\n"
-        async for chunk in self._stream(self._event_store.task_channel(service_id, task_id)):
-            yield chunk
+    def stream_task(self, service_id: str, task_id: str) -> AsyncIterator[bytes]:
+        channels = [self._event_store.task_channel(service_id, task_id)]
+        if ":" in service_id or ":" in task_id:
+            # Rolling upgrades and previously queued PostgreSQL outbox rows.
+            channels.append(f"{self._event_store.prefix}:channel:task:{service_id}:{task_id}")
+        return self._stream(*channels, service_id=service_id, task_id=task_id)
 
-    async def _stream(self, channel: str) -> AsyncIterator[bytes]:
+    async def _stream(self, *channels: str, service_id: str, task_id: str | None = None) -> AsyncIterator[bytes]:
         pubsub = self._event_store.redis.pubsub()
         try:
-            await pubsub.subscribe(channel)
+            await pubsub.subscribe(*channels)
             iterator = pubsub.listen().__aiter__()
+            # subscribe() sends one command. Redis acknowledges each channel in order.
+            for channel in channels:
+                reply = await anext(iterator)
+                if reply.get("type") != "subscribe" or _decode_optional(reply.get("channel")) != channel:
+                    raise RuntimeError("Redis did not confirm the event subscription")
+            yield b"event: ready\ndata: {}\n\n"
             while True:
                 message = await self._next_message(pubsub, iterator)
                 if message is None:
@@ -659,9 +699,11 @@ class StudioEventStream:
                     payload = StudioControlPlaneEvent.model_validate_json(data_raw)
                 except ValidationError:
                     continue
+                if payload.service_id != service_id or (task_id is not None and payload.task_id != task_id):
+                    continue
                 yield _sse_event(payload)
         finally:
-            await pubsub.unsubscribe(channel)
+            await pubsub.unsubscribe(*channels)
             await pubsub.close()
 
     async def _next_message(self, pubsub: Any, iterator: AsyncIterator[dict[str, Any]]) -> dict[str, Any] | None:

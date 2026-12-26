@@ -65,10 +65,7 @@ from .auth import (
     StudioRole,
     StudioUserUpdate,
     _iso,
-    _LoginTransaction,
-    _now,
-    _Session,
-    _token_digest,
+    _RedisSessions,
 )
 from .config import DEFAULT_DATABASE_POOL_MAX_OVERFLOW, DEFAULT_DATABASE_POOL_SIZE
 from .events import (
@@ -78,6 +75,7 @@ from .events import (
     StudioServiceActivitySnapshot,
     _event_dedupe_key,
     _parse_timestamp,
+    _task_key_part,
 )
 from .failed_task_notifications import FailedTaskEmailRuntimeSettings, _normalize_batch_wait_seconds
 from .health import StudioServiceHealthDocument
@@ -455,8 +453,6 @@ def _dt(value: str | datetime | None) -> datetime | None:
 
 
 def _json_model(value: Any) -> Any:
-    if value is None:
-        return None
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
     return value
@@ -577,26 +573,13 @@ def _service_values(record: ServiceRecord) -> dict[str, Any]:
 
 
 def _service_from_row(row: RowMapping) -> ServiceRecord:
-    return ServiceRecord.model_validate(
-        {
-            "service_id": row["service_id"],
-            "name": row["name"],
-            "base_url": row["base_url"],
-            "environment": row["environment"],
-            "tags": row["tags"] or [],
-            "auth_mode": row["auth_mode"],
-            "status": row["status"],
-            "capabilities": row["capabilities"],
-            "last_seen_at": row["last_seen_at"],
-            "log_config": row["log_config"],
-            "metrics_config": row["metrics_config"],
-            "trace_config": row["trace_config"],
-        }
-    )
+    record = ServiceRecord.model_validate({**row, "tags": row["tags"] or []})
+    record._revision = row["updated_at"]
+    return record
 
 
 async def _upsert_service_projection(
-    session: AsyncSession, record: ServiceRecord, *, update_task_metadata: bool = True
+    session: AsyncSession, record: ServiceRecord, *, update_task_metadata: bool = True, reset_health: bool = False
 ) -> None:
     values = {
         "service_id": record.service_id,
@@ -614,10 +597,8 @@ async def _upsert_service_projection(
         .values(**values)
         .on_conflict_do_update(
             index_elements=[service_projections.c.service_id],
-            # Health owns this column in its own transaction. Omitting it from
-            # registry updates prevents a stale pre-lock read from overwriting
-            # a newer health refresh.
-            set_={key: value for key, value in values.items() if key != "health_status"},
+            # Preserve concurrent health updates unless the binding itself changed.
+            set_={key: value for key, value in values.items() if reset_health or key != "health_status"},
         )
     )
     if update_task_metadata:
@@ -632,6 +613,24 @@ async def _upsert_service_projection(
             )
             .values(service_name=record.name, environment=record.environment)
         )
+
+
+async def _lock_service(session: AsyncSession, service_id: str, expected: ServiceRecord | None) -> RowMapping:
+    # A rebind and a late refresh must serialize on the same row, including
+    # health writes after worker I/O. Never hold the lock during the request.
+    result = await session.execute(
+        select(
+            services.c.name, services.c.environment, services.c.base_url, services.c.auth_mode, services.c.updated_at
+        )
+        .where(services.c.service_id == service_id, services.c.deleted_at.is_(None))
+        .with_for_update()
+    )
+    row = result.mappings().one_or_none()
+    if row is None:
+        raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+    if expected is not None:
+        expected._check_revision(row["updated_at"], (row["base_url"], row["environment"], row["auth_mode"]))
+    return row
 
 
 class PostgresServiceRegistryStore:
@@ -653,13 +652,15 @@ class PostgresServiceRegistryStore:
                 ).one_or_none()
                 if existing is not None and existing.deleted_at is None:
                     raise DuplicateServiceError(f"Service '{record.service_id}' is already registered.")
+                values = _service_values(record)
                 if existing is None:
-                    await session.execute(insert(services).values(**_service_values(record)))
+                    await session.execute(insert(services).values(**values))
                 else:
                     await session.execute(
-                        update(services)
-                        .where(services.c.service_id == record.service_id)
-                        .values(**_service_values(record))
+                        delete(health_current).where(health_current.c.service_id == record.service_id)
+                    )
+                    await session.execute(
+                        update(services).where(services.c.service_id == record.service_id).values(**values)
                     )
                 await _upsert_service_projection(session, record)
                 await _append_audit(
@@ -676,6 +677,7 @@ class PostgresServiceRegistryStore:
                     f"and base_url '{record.base_url}'."
                 ) from exc
             raise DuplicateServiceError(f"Service '{record.service_id}' is already registered.") from exc
+        record._revision = values["updated_at"]
         return record
 
     async def list_records(self) -> list[ServiceRecord]:
@@ -700,33 +702,30 @@ class PostgresServiceRegistryStore:
             )
             return _service_from_row(row) if row else None
 
-    async def update(self, service_id: str, record: ServiceRecord) -> ServiceRecord:
+    async def update(
+        self, service_id: str, record: ServiceRecord, *, expected: ServiceRecord | None = None
+    ) -> ServiceRecord:
         try:
             async with self.database.transaction() as session:
                 from ._observability_profiles import _validate_profile_bindings
 
                 record = await _validate_profile_bindings(session, record)
-                # Compare while owning the same service row lock as the write:
-                # concurrent capability refreshes must not use stale metadata
-                # to decide whether task projections need to be rewritten.
-                existing = (
-                    await session.execute(
-                        select(services.c.name, services.c.environment)
-                        .where(services.c.service_id == service_id, services.c.deleted_at.is_(None))
-                        .with_for_update()
-                    )
-                ).one_or_none()
-                if existing is None:
-                    raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+                existing = await _lock_service(session, service_id, expected)
+                reset_health = record._binding != (existing["base_url"], existing["environment"], existing["auth_mode"])
+                if reset_health:
+                    await session.execute(delete(health_current).where(health_current.c.service_id == service_id))
+                values = _service_values(record)
                 await session.execute(
                     update(services)
                     .where(services.c.service_id == service_id, services.c.deleted_at.is_(None))
-                    .values(**_service_values(record))
+                    .values(**values)
                 )
                 await _upsert_service_projection(
                     session,
                     record,
-                    update_task_metadata=existing.name != record.name or existing.environment != record.environment,
+                    reset_health=reset_health,
+                    update_task_metadata=existing["name"] != record.name
+                    or existing["environment"] != record.environment,
                 )
                 await _append_audit(
                     session,
@@ -744,6 +743,7 @@ class PostgresServiceRegistryStore:
                 f"A service is already registered for environment '{record.environment}' "
                 f"and base_url '{record.base_url}'."
             ) from exc
+        record._revision = values["updated_at"]
         return record
 
     async def delete(self, service_id: str) -> None:
@@ -755,6 +755,7 @@ class PostgresServiceRegistryStore:
             )
             if getattr(result, "rowcount", 0) == 0:
                 raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+            await session.execute(delete(health_current).where(health_current.c.service_id == service_id))
             await session.execute(delete(_load_profiles).where(_load_profiles.c.service_id == service_id))
             await session.execute(delete(service_projections).where(service_projections.c.service_id == service_id))
             await session.execute(delete(task_projections).where(task_projections.c.service_id == service_id))
@@ -882,7 +883,7 @@ class PostgresStudioEventStore:
         return f"{self.prefix}:channel:service:{service_id}"
 
     def task_channel(self, service_id: str, task_id: str) -> str:
-        return f"{self.prefix}:channel:task:{service_id}:{task_id}"
+        return f"{self.prefix}:channel:task:{_task_key_part(service_id, task_id)}"
 
     async def insert_event(self, envelope: StudioEventEnvelope) -> bool:
         event = envelope.event
@@ -945,11 +946,15 @@ class PostgresStudioEventStore:
                 )
                 service_row = (
                     await session.execute(
-                        select(services.c.name, services.c.environment).where(
-                            services.c.service_id == envelope.service_id
-                        )
+                        # The FK lock permits a soft delete. Keep the active binding
+                        # stable until its task projection and outbox commit.
+                        select(services.c.name, services.c.environment)
+                        .where(services.c.service_id == envelope.service_id, services.c.deleted_at.is_(None))
+                        .with_for_update(read=True)
                     )
-                ).one()
+                ).one_or_none()
+                if service_row is None:
+                    raise ServiceNotFoundError(f"Service '{envelope.service_id}' was not found.")
                 await _upsert_task_projection(
                     session,
                     normalized,
@@ -1357,17 +1362,7 @@ class PostgresStudioSearchStore:
         return {_task_document_id(row.service_id, row.task_id) for row in rows}
 
     async def get_service_document(self, service_id: str) -> StudioServiceSearchDocument | None:
-        async with self.database.sessions() as session:
-            row = (
-                (
-                    await session.execute(
-                        select(service_projections).where(service_projections.c.service_id == service_id)
-                    )
-                )
-                .mappings()
-                .one_or_none()
-            )
-        return _service_projection_from_row(row) if row else None
+        return (await self.get_service_documents([service_id])).get(service_id)
 
     async def get_service_documents(self, service_ids: list[str]) -> dict[str, StudioServiceSearchDocument]:
         if not service_ids:
@@ -1481,6 +1476,7 @@ class PostgresStudioSearchStore:
                 func.lower(service_projections.c.service_id).like(pattern),
                 func.lower(service_projections.c.environment).like(pattern),
                 func.lower(service_projections.c.base_url).like(pattern),
+                func.lower(sql_cast(service_projections.c.tags, Text)).like(pattern),
             )
         )
 
@@ -1510,23 +1506,10 @@ def _task_values(document: StudioTaskSearchDocument) -> dict[str, Any]:
 
 
 def _task_from_row(row: RowMapping) -> StudioTaskSearchDocument:
-    return StudioTaskSearchDocument(
-        service_id=row["service_id"],
-        service_name=row["service_name"],
-        environment=row["environment"],
-        task_id=row["task_id"],
-        correlation_id=row["correlation_id"],
-        status=row["status"],
-        stage=row["stage"],
-        first_seen_at=_iso_or_none(row["first_seen_at"]),
-        last_seen_at=_iso_or_none(row["last_seen_at"]),
-        latest_event_type=row["latest_event_type"],
-        latest_event_at=_iso_or_none(row["latest_event_at"]),
-        latest_ingested_at=_iso_or_none(row["latest_ingested_at"]),
-        detail_path=row["detail_path"],
-        expires_at=_iso_or_none(row["expires_at"]),
-        source=row["source"],
-    )
+    values = dict(row)
+    for key in ("first_seen_at", "last_seen_at", "latest_event_at", "latest_ingested_at", "expires_at"):
+        values[key] = _iso_or_none(row[key])
+    return StudioTaskSearchDocument.model_validate(values)
 
 
 def _service_projection_values(document: StudioServiceSearchDocument) -> dict[str, Any]:
@@ -1544,16 +1527,8 @@ def _service_projection_values(document: StudioServiceSearchDocument) -> dict[st
 
 
 def _service_projection_from_row(row: RowMapping) -> StudioServiceSearchDocument:
-    return StudioServiceSearchDocument(
-        service_id=row["service_id"],
-        name=row["name"],
-        environment=row["environment"],
-        tags=row["tags"] or [],
-        status=row["status"],
-        health_status=row["health_status"],
-        base_url=row["base_url"],
-        auth_mode=row["auth_mode"],
-        last_seen_at=_iso_or_none(row["last_seen_at"]),
+    return StudioServiceSearchDocument.model_validate(
+        {**row, "tags": row["tags"] or [], "last_seen_at": _iso_or_none(row["last_seen_at"])}
     )
 
 
@@ -1603,7 +1578,9 @@ class PostgresStudioHealthStore:
             )
         return StudioServiceHealthDocument.model_validate(payload) if payload else None
 
-    async def set_health(self, service_id: str, document: StudioServiceHealthDocument) -> StudioServiceHealthDocument:
+    async def set_health(
+        self, service_id: str, document: StudioServiceHealthDocument, *, expected: ServiceRecord | None = None
+    ) -> StudioServiceHealthDocument:
         payload = document.model_dump(mode="json")
         checked_at = document.last_checked_at or _utcnow()
         values = {
@@ -1614,6 +1591,8 @@ class PostgresStudioHealthStore:
             "updated_at": _utcnow(),
         }
         async with self.database.transaction() as session:
+            if expected is not None:
+                await _lock_service(session, service_id, expected)
             await session.execute(
                 pg_insert(health_current)
                 .values(**values)
@@ -1635,7 +1614,7 @@ class PostgresStudioHealthStore:
         return document
 
 
-def _member_from_row(row: RowMapping) -> StudioMember:
+def _member_from_row(row: RowMapping | dict[str, Any]) -> StudioMember:
     return StudioMember(
         user_id=row["user_id"],
         tenant_id=row["tenant_id"],
@@ -1650,13 +1629,12 @@ def _member_from_row(row: RowMapping) -> StudioMember:
     )
 
 
-class HybridStudioAuthStore:
+class HybridStudioAuthStore(_RedisSessions):
     """PostgreSQL members plus Redis-only OIDC transactions and sessions."""
 
     def __init__(self, database: StudioDatabase, redis: Redis, *, prefix: str) -> None:
+        super().__init__(redis, prefix=prefix)
         self.database = database
-        self.redis = redis
-        self.prefix = prefix.rstrip(":")
 
     async def initialize(self, config: StudioEntraConfig) -> None:
         async with self.database.sessions() as session:
@@ -1676,7 +1654,7 @@ class HybridStudioAuthStore:
         tenant_id = str(claims["tid"]).strip().lower()
         user_id = f"{tenant_id}:{object_id}"
         email = str(claims["email"]).strip().lower()
-        now = _now()
+        now = _utcnow()
         async with self.database.transaction() as session:
             existing_row = (
                 (await session.execute(select(members).where(members.c.user_id == user_id).with_for_update()))
@@ -1684,10 +1662,9 @@ class HybridStudioAuthStore:
                 .one_or_none()
             )
             if existing_row:
-                current = _member_from_row(existing_row)
-                role = current.role.value
-                status = current.status.value
-                created_at = _dt(current.created_at) or now
+                role = existing_row["role"]
+                status = existing_row["status"]
+                created_at = existing_row["created_at"]
             else:
                 bootstrap = email in config.admin_emails and object_id in config.admin_object_ids
                 role = StudioRole.ADMIN.value if bootstrap else StudioRole.READONLY.value
@@ -1719,18 +1696,7 @@ class HybridStudioAuthStore:
                     target_id=user_id,
                     details={"role": role, "status": status},
                 )
-        return StudioMember(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            object_id=object_id,
-            email=email,
-            display_name=values["display_name"],
-            role=StudioRole(role),
-            status=StudioMemberStatus(status),
-            created_at=_iso(created_at),
-            updated_at=_iso(now),
-            last_sign_in_at=_iso(now),
-        )
+        return _member_from_row(values)
 
     async def get_member(self, user_id: str) -> StudioMember | None:
         async with self.database.sessions() as session:
@@ -1804,23 +1770,6 @@ class HybridStudioAuthStore:
             )
         return current.model_copy(update={"role": next_role, "status": next_status, "updated_at": _iso(now)})
 
-    async def save_login(self, raw_token: str, transaction: _LoginTransaction, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:login:{_token_digest(raw_token)}", transaction.dump(), ex=ttl, nx=True)
-
-    async def consume_login(self, raw_token: str) -> _LoginTransaction | None:
-        raw = await self.redis.getdel(f"{self.prefix}:login:{_token_digest(raw_token)}")
-        return _LoginTransaction.load(raw) if raw else None
-
-    async def save_session(self, raw_token: str, session: _Session, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:session:{_token_digest(raw_token)}", session.dump(), ex=ttl)
-
-    async def get_session(self, raw_token: str) -> _Session | None:
-        raw = await self.redis.get(f"{self.prefix}:session:{_token_digest(raw_token)}")
-        return _Session.load(raw) if raw else None
-
-    async def delete_session(self, raw_token: str) -> None:
-        await self.redis.delete(f"{self.prefix}:session:{_token_digest(raw_token)}")
-
 
 class PostgresFailedTaskEmailSettingsStore:
     KEY = "failed_task_email"
@@ -1841,6 +1790,9 @@ class PostgresFailedTaskEmailSettingsStore:
             value = await session.scalar(
                 select(operator_settings.c.value).where(operator_settings.c.setting_key == self.KEY)
             )
+        return self._settings(value)
+
+    def _settings(self, value: Any) -> FailedTaskEmailRuntimeSettings:
         if not isinstance(value, dict):
             return FailedTaskEmailRuntimeSettings(
                 enabled=self.default_enabled, batch_wait_seconds=self.default_batch_wait_seconds
@@ -1855,27 +1807,25 @@ class PostgresFailedTaskEmailSettingsStore:
     async def update(
         self, *, enabled: bool | None = None, batch_wait_seconds: int | None = None
     ) -> FailedTaskEmailRuntimeSettings:
-        current = await self.get()
-        next_settings = FailedTaskEmailRuntimeSettings(
-            enabled=current.enabled if enabled is None else enabled,
-            batch_wait_seconds=current.batch_wait_seconds
-            if batch_wait_seconds is None
-            else _normalize_batch_wait_seconds(batch_wait_seconds),
-        )
-        value = {"enabled": next_settings.enabled, "batch_wait_seconds": next_settings.batch_wait_seconds}
         async with self.database.transaction() as session:
+            # Ensure even concurrent first writes have a row to lock before merging.
             await session.execute(
-                pg_insert(operator_settings)
-                .values(
-                    setting_key=self.KEY,
-                    value=value,
-                    updated_at=_utcnow(),
-                    updated_by=current_actor_user_id(),
-                )
-                .on_conflict_do_update(
-                    index_elements=[operator_settings.c.setting_key],
-                    set_={"value": value, "updated_at": _utcnow(), "updated_by": current_actor_user_id()},
-                )
+                pg_insert(operator_settings).values(setting_key=self.KEY, value={}).on_conflict_do_nothing()
+            )
+            key = operator_settings.c.setting_key == self.KEY
+            current = self._settings(
+                await session.scalar(select(operator_settings.c.value).where(key).with_for_update())
+            )
+            value = {
+                "enabled": current.enabled if enabled is None else enabled,
+                "batch_wait_seconds": current.batch_wait_seconds
+                if batch_wait_seconds is None
+                else _normalize_batch_wait_seconds(batch_wait_seconds),
+            }
+            await session.execute(
+                update(operator_settings)
+                .where(key)
+                .values(value=value, updated_at=_utcnow(), updated_by=current_actor_user_id())
             )
             await _append_audit(
                 session,
@@ -1884,7 +1834,7 @@ class PostgresFailedTaskEmailSettingsStore:
                 target_id=self.KEY,
                 details=value,
             )
-        return next_settings
+        return self._settings(value)
 
 
 class PostgresNotificationHistoryStore:
@@ -2131,7 +2081,10 @@ class StudioMutationAuditMiddleware(BaseHTTPMiddleware):
             r"/studio/services/(?P<service_id>[^/]+)/load-tests/chamber/(?P<operation>.+)", request.url.path
         )
         if chamber_match is not None and request.method in {"POST", "PUT", "DELETE"}:
-            operation = chamber_match.group("operation").replace("/", ".")
+            # Keep variable run and job IDs in details.path, outside the bounded action column.
+            operation = re.sub(r"^(runs|jobs)/[^/]+/", r"\1/", chamber_match.group("operation")).replace("/", ".")
+            if len(f"chamber.{operation}.requested") > 128:
+                operation = "unknown"
             target_type = "chamber"
             target_id = chamber_match.group("service_id")
         elif profile_match is not None and request.method in {"POST", "DELETE"}:

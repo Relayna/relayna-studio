@@ -9,10 +9,10 @@ export function AccessPage() {
   const auth = useStudioAuth();
   const [users, setUsers] = useState<StudioMember[]>([]);
   const [loading, setLoading] = useState(true);
+  const [updating, setUpdating] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   async function load() {
-    if (!auth.isAdmin) return;
     setLoading(true);
     try {
       const payload = await listStudioUsers();
@@ -30,12 +30,16 @@ export function AccessPage() {
   }, [auth.isAdmin]);
 
   async function update(user: StudioMember, updatePayload: { role?: StudioRole; status?: StudioMemberStatus }) {
+    if (loading || updating.includes(user.user_id)) return;
+    setUpdating((current) => [...current, user.user_id]);
     try {
       const updated = await updateStudioUser(user.user_id, updatePayload);
       setUsers((current) => current.map((item) => (item.user_id === updated.user_id ? updated : item)));
       setError(null);
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : "Unable to update the Studio user.");
+    } finally {
+      setUpdating((current) => current.filter((id) => id !== user.user_id));
     }
   }
 
@@ -46,11 +50,13 @@ export function AccessPage() {
   return (
     <div className="studio-stack-lg">
       {error ? <NoticeBanner tone="error">{error}</NoticeBanner> : null}
-      <SectionCard title="Studio Access" subtitle="Approve Entra identities and assign the minimum required role.">
+      <SectionCard title="Studio Access" subtitle="Approve Entra identities and assign the minimum required role."
+        action={<button type="button" style={secondaryButtonStyle} disabled={loading || updating.length > 0} onClick={() => void load()}>Refresh</button>}
+      >
         {loading ? <p style={mutedTextStyle}>Loading Studio users…</p> : null}
         <div className="studio-stack-sm">
           {users.map((user) => {
-            const self = user.user_id === auth.user.user_id;
+            const disabled = loading || user.user_id === auth.user.user_id || updating.includes(user.user_id);
             return (
               <article className="studio-subcard studio-access-user" key={user.user_id}>
                 <div>
@@ -60,20 +66,19 @@ export function AccessPage() {
                 </div>
                 <label>
                   Role
-                  <select value={user.role} disabled={self} style={inputStyle} onChange={(event) => void update(user, { role: event.target.value as StudioRole })}>
+                  <select value={user.role} disabled={disabled} style={inputStyle} onChange={(event) => void update(user, { role: event.target.value as StudioRole })}>
                     <option value="readonly">Read-only</option>
                     <option value="admin">Admin</option>
                   </select>
                 </label>
                 <label>
                   Status
-                  <select value={user.status} disabled={self} style={inputStyle} onChange={(event) => void update(user, { status: event.target.value as StudioMemberStatus })}>
+                  <select value={user.status} disabled={disabled} style={inputStyle} onChange={(event) => void update(user, { status: event.target.value as StudioMemberStatus })}>
                     <option value="pending">Pending</option>
                     <option value="active">Active</option>
                     <option value="blocked">Blocked</option>
                   </select>
                 </label>
-                <button type="button" style={secondaryButtonStyle} onClick={() => void load()}>Refresh</button>
               </article>
             );
           })}

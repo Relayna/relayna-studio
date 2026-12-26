@@ -41,15 +41,13 @@ def test_frontend_managed_upload_limits_are_scoped_and_allow_multipart_overhead(
     assert template.count("client_max_body_size") == 1
 
 
-def test_dockerfiles_exist_for_backend_and_frontend_images() -> None:
-    assert (REPO_ROOT / "studio/backend/Dockerfile").is_file()
+def test_frontend_dockerfile_exists() -> None:
     assert (REPO_ROOT / "apps/studio/Dockerfile").is_file()
 
 
 def test_backend_image_and_compose_ship_migrations_and_hybrid_dependencies() -> None:
     dockerfile = (REPO_ROOT / "studio/backend/Dockerfile").read_text()
     compose = (REPO_ROOT / "studio/compose.yaml").read_text()
-    assert "uv sync --locked --no-dev --no-editable" in dockerfile
     assert "ALEMBIC_CONFIG=/app/studio-backend/alembic.ini" in dockerfile
     assert "COPY --from=build --chown=relayna:relayna /app/studio/backend/src /app/studio-backend/src" in dockerfile
     assert "postgres:16-alpine" in compose

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -10,6 +11,7 @@ from typing import Any, Protocol
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from redis.exceptions import LockNotOwnedError
 
 from ._diagnostic_observations import _record
 from .federation import StudioFederationService
@@ -17,6 +19,7 @@ from .registry import OutboundUrlPolicyError, StudioOutboundUrlPolicy
 
 LOGGER = logging.getLogger(__name__)
 MAX_BATCH_WAIT_SECONDS = 604800
+NOTIFIED_PAIR_NAMESPACE = "notified-v2"
 
 
 class FailedTaskEmailNotificationError(RuntimeError):
@@ -201,22 +204,47 @@ class FailedTaskEmailNotificationService:
         if not settings.enabled:
             return 0
         # PostgreSQL-backed history is invoked by a database-coordinated worker.
-        # Keep the legacy Redis lock only for the Redis-only compatibility path;
-        # it cannot provide ownership-safe unlocks after a lease expires.
         if self.history_store is not None:
             return await self._notify_new_failed_tasks(settings)
+
         lock_key = f"{self.config.redis_prefix}:batch:lock"
-        lock_ttl = max(1, int(self.config.timeout_seconds + 30))
-        acquired = await self.redis.set(lock_key, _utc_now(), nx=True, ex=lock_ttl)
-        if not acquired:
+        lock = self.redis.lock(lock_key, timeout=self.config.timeout_seconds + 30, blocking=False)
+        if not await lock.acquire():
             return 0
+
+        async def renew() -> None:
+            # A paged scan and serial sends can span many leases. Stop work if
+            # Redis cannot confirm ownership before the current lease expires.
+            interval = lock.timeout / 3
+            while True:
+                await asyncio.sleep(interval)
+                async with asyncio.timeout(interval):
+                    await lock.reacquire()
+
         try:
-            return await self._notify_new_failed_tasks(settings)
+            async with asyncio.TaskGroup() as group:
+                renewal = group.create_task(renew())
+                result = await self._notify_new_failed_tasks(settings)
+                renewal.cancel()
+                return result
         finally:
-            await self.redis.delete(lock_key)
+            # redis-py compares the acquisition token atomically on renewal and release.
+            with suppress(LockNotOwnedError):
+                await lock.release()
 
     async def _notify_new_failed_tasks(self, settings: FailedTaskEmailRuntimeSettings) -> int:
         pending = await self._load_pending_batch()
+        # A crash can leave the batch in place after individual delivery markers commit.
+        if pending["items"]:
+            retries = []
+            for item in pending["items"]:
+                service_id = _string_field(item, "service_id")
+                failure_id = _string_field(item, "failure_id")
+                if service_id and failure_id and not await self._is_notified(service_id, failure_id):
+                    retries.append(item)
+            pending["items"] = retries
+            if not retries:
+                pending["started_at"] = _utc_now()
         await self._queue_new_items(pending)
         if not pending["items"]:
             await self._clear_pending_batch()
@@ -225,25 +253,24 @@ class FailedTaskEmailNotificationService:
             return await self._send_immediate_notifications(pending["items"])
         started_at = _parse_datetime(str(pending["started_at"]))
         if datetime.now(UTC) < started_at + timedelta(seconds=settings.batch_wait_seconds):
+            pending["started_at"] = started_at.isoformat()
             await self._save_pending_batch(pending)
             return 0
         return await self._send_batch_notification(pending["items"])
 
     async def _queue_new_items(self, pending: dict[str, Any]) -> None:
-        pending_keys: set[str] | None = None
+        pending_keys: set[tuple[str, str]] | None = None
         for item in await self._list_unreviewed_failed_task_items():
-            if not isinstance(item, dict):
-                continue
             service_id = _string_field(item, "service_id")
             failure_id = _string_field(item, "failure_id")
             if not service_id or not failure_id:
                 continue
-            if await self._is_notified(service_id, failure_id):
-                continue
             if pending_keys is None:
                 pending_keys = {_item_key(existing) for existing in pending["items"]}
-            key = _item_key(item)
+            key = (service_id, failure_id)
             if key in pending_keys:
+                continue
+            if await self._is_notified(service_id, failure_id):
                 continue
             if not pending.get("started_at"):
                 pending["started_at"] = _utc_now()
@@ -340,6 +367,11 @@ class FailedTaskEmailNotificationService:
         return bool(await self.redis.get(self._notified_key(service_id, failure_id)))
 
     def _notified_key(self, service_id: str, failure_id: str) -> str:
+        # A legacy marker with extra colons stores only a timestamp. It cannot
+        # prove which pair was delivered, so let it expire without suppressing either.
+        if ":" in service_id or ":" in failure_id:
+            identity = json.dumps([service_id, failure_id], separators=(",", ":"))
+            return f"{self.config.redis_prefix}:{NOTIFIED_PAIR_NAMESPACE}:{identity}"
         return f"{self.config.redis_prefix}:notified:{service_id}:{failure_id}"
 
     async def _load_pending_batch(self) -> dict[str, Any]:
@@ -380,10 +412,7 @@ class FailedTaskEmailNotificationWorker:
     notification_service: FailedTaskEmailNotificationService
     interval_seconds: float = 30.0
     coordinator: Any | None = None
-    _stopped: asyncio.Event = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self._stopped = asyncio.Event()
+    _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -480,20 +509,11 @@ def _settings_response(
         configured=configured,
         enabled=settings.enabled if configured else False,
         batch_wait_seconds=settings.batch_wait_seconds,
-        max_batch_wait_seconds=MAX_BATCH_WAIT_SECONDS,
         receivers=list(receivers) if configured else [],
     )
 
 
-def _string_field(item: dict[str, Any], key: str) -> str | None:
-    value = item.get(key)
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _string_payload_field(payload: dict[str, Any], key: str) -> str | None:
+def _string_field(payload: dict[str, Any], key: str) -> str | None:
     value = payload.get(key)
     if value is None:
         return None
@@ -501,8 +521,11 @@ def _string_payload_field(payload: dict[str, Any], key: str) -> str | None:
     return text or None
 
 
-def _item_key(item: dict[str, Any]) -> str:
-    return f"{_string_field(item, 'service_id') or ''}:{_string_field(item, 'failure_id') or ''}"
+def _item_key(item: dict[str, Any]) -> tuple[str, str]:
+    return _string_field(item, "service_id") or "", _string_field(item, "failure_id") or ""
+
+
+_string_payload_field = _string_field
 
 
 def _normalize_batch_wait_seconds(value: Any) -> int:

@@ -19,7 +19,7 @@ deployment. Studio reads portable history over the registered HTTP service.
 | Operator audit log | PostgreSQL | A database trigger rejects updates and deletes. |
 | Incident identity, owner/lifecycle, grouping corrections and history | PostgreSQL | Counts/evidence are live reads; history and audit writes commit with state changes. |
 | Browser sessions and OIDC login transactions | Redis | Opaque-token hashes retain the existing fixed TTL behavior. |
-| SSE/pub-sub delivery | Redis | PostgreSQL outbox rows publish the existing event payloads and channel names after commit. |
+| SSE/pub-sub delivery | Redis | PostgreSQL outbox rows publish event payloads after commit. See task channel compatibility below. |
 | Caches and short-lived coordination | Redis | No durable Studio state should rely solely on these keys. |
 | SDK status, leases, workflows, dedupe and runtime stores | Redis | Unchanged; no SDK PostgreSQL dependency was added. |
 
@@ -117,6 +117,26 @@ open during upstream requests. An error during lock acquisition or release
 invalidates that connection so an uncertain session lock cannot return to the
 pool. These changes require no schema migration or configuration changes.
 
+### Event ingestion and task channel compatibility
+
+Pull sync reads up to 25 pages of 200 events per pass. If a feed has more
+pages, Studio saves the original head and continuation in Redis for 24 hours.
+The completed cursor advances only after reaching the previous cursor or the
+end of the retained feed. Losing the continuation restarts the walk from the
+head. New arrivals are picked up after the current walk finishes.
+
+Compared with Studio 1.18.1, task channels and Redis task keys change only
+when the service or task ID contains a colon. Upgraded readers filter retained
+history and queued publications by both IDs. Finish upgrading all readers
+before relying on isolation. Older readers can miss new publications for
+these pairs and can still mix older events. HTTP cursors, SSE event payloads
+and the PostgreSQL schema are unchanged.
+
+Redis-only stores use `WATCH` and `MULTI`/`EXEC` for event writes. Check
+restricted Redis ACLs for transaction support. Existing payloads without
+history from an interrupted 1.18.1 write remain subject to their original
+deduplication lifetime.
+
 ### Startup and readiness
 
 Since 1.13.0, the backend automatically runs its bundled Alembic migrations to `head` during
@@ -165,7 +185,10 @@ exercise `upgrade head`, the supported downgrade, and `upgrade head` again on
 real PostgreSQL. Never edit a revision after it has shipped.
 
 The initial downgrade removes every Studio PostgreSQL table and is therefore
-destructive. `make db-migration-cycle` is reserved for disposable databases.
+destructive. For `make db-migration-cycle`, set `RELAYNA_STUDIO_TEST_DATABASE_URL`
+to a disposable database. All three steps use that URL even when
+`RELAYNA_STUDIO_DATABASE_URL` points elsewhere. Direct Alembic commands require
+`RELAYNA_STUDIO_DATABASE_URL` and no longer default to a local database.
 
 ## Release 1.12.0 schema upgrade and rollback
 
@@ -275,7 +298,13 @@ window.
 2. Save a Redis snapshot and a PostgreSQL backup. Record image digests and the
    exact Redis database/prefixes.
 3. Run `alembic upgrade head` against the new PostgreSQL database.
-4. Validate the frozen Redis source without writing PostgreSQL:
+4. If the old deployment used custom prefixes, export the same
+   `RELAYNA_STUDIO_REGISTRY_PREFIX`, `RELAYNA_STUDIO_EVENT_STORE_PREFIX`,
+   `RELAYNA_STUDIO_HEALTH_STORE_PREFIX` and
+   `RELAYNA_STUDIO_TASK_SEARCH_INDEX_PREFIX` for both commands. The importer
+   treats prefixes literally. Members and email notifications still use
+   `studio:auth` and `studio:failed_task_email`. Validate the frozen Redis
+   source without writing PostgreSQL:
 
    ```bash
    relayna-studio-migrate-redis \
@@ -284,11 +313,13 @@ window.
      --validate-only
    ```
 
-5. Resolve every malformed record. `--allow-invalid` is an explicit emergency
+5. Check the counts against the intended namespace. Review any
+   `stale_history_references` in the JSON output. These warnings identify
+   missing events whose history lists can outlive their individual keys.
+   Resolve every malformed record. `--allow-invalid` is an explicit emergency
    override and reports every skipped key; do not use it silently.
 6. Run the same command without `--validate-only`. The importer reads only the
-   configured `studio:*` control-plane families. It never scans or migrates SDK
-   runtime keys.
+   configured control-plane families. Keep them separate from SDK runtime keys.
 7. Record the returned source fingerprint, checksum, counts, invalid-key list,
    and tombstone-service count. Run the importer again and require
    `already_imported` with the same checksum.
@@ -300,7 +331,35 @@ The importer is transactional and idempotent. It preserves event and task
 history for deleted services by creating non-visible service tombstones. If
 the Redis source changes after a completed import, a rerun fails rather than
 silently combining snapshots. Backfilled event rows preserve each Redis event
-key's remaining expiry; keys configured without expiry remain unbounded.
+key's remaining expiry. Event keys without expiry remain unbounded. The
+importer uses ingestion time to order events for capped histories and
+preserves the remaining lifetime of expiring email deduplication markers.
+
+### Failed-task email markers
+
+PostgreSQL already stores the service ID and failure ID separately. Upgrading
+from Studio 1.18.1 requires no schema change or rewrite of pending batches.
+
+The Redis-only compatibility worker keeps `notified:<service>:<failure>` when
+neither ID contains a colon. Otherwise it uses `notified-v2:` followed by a
+JSON array of the two IDs under the configured email prefix. The timestamp
+and expiry policy are unchanged. An old marker such as `notified:a:b:c`
+cannot tell the worker whether service `a` or `a:b` received the alert. The
+worker leaves it to expire and may repeat an alert once after upgrade.
+Older workers ignore the new markers, so rollback can also repeat alerts.
+
+Backfill reads both formats. When both identify the same pair, the exact
+marker supplies the delivery time and remaining TTL. An exact marker without
+an expiry uses the importer's default deduplication window. Markers that
+disappear during the scan are skipped.
+
+A legacy key must match exactly one service prefix in the snapshot.
+If validation reports an ambiguous key, check the
+delivery log before importing. On a working copy of the snapshot, replace
+the key with an exact marker such as `notified-v2:["a:b","c"]` only if the
+log confirms that pair. Preserve the timestamp and remaining TTL. If the
+owner is unknown, let the marker expire and expect a possible repeat email.
+Validate the revised snapshot again before import.
 
 ## Backup, restore, and rollback
 

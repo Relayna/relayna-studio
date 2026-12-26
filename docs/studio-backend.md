@@ -203,6 +203,15 @@ revision. Cancellation sends `{"mode":"graceful"}`. The SDK cancellation
 route has no conditional revision field. A task may finish between the
 check and the command. A 202 acknowledges receipt only.
 
+To bind a decision to the text an operator reviewed, request
+`GET /studio/tasks/{service_id}/{task_id}/actions?include_prompt=true`.
+For an available approval or denial, compare the returned `question_prompt`
+with the prompt in both latest status and history. Include that exact
+`question_prompt` in the decision body. Studio rejects a changed prompt
+with 409 before reserving the task. The prompt stays out of the audit log
+and upstream command. Older clients can omit the field and retain the
+event, question ID and revision checks.
+
 Studio records a `task_action.reserved` audit entry before sending and
 records `task_action.received`, `task_action.denied` or `task_action.unknown`
 with the operation ID. The immutable reservation allows **one dispatch
@@ -546,6 +555,17 @@ Operational expectations:
   fragments, or user info
 - `environment` should be meaningful to operators, not incidental
 - `auth_mode` should reflect how the backend is expected to reach the service
+
+When creating or updating a registration, Studio trims whitespace and accepts
+up to 255 characters for `name`, 128 for `environment`, and 64 for `auth_mode`.
+Longer values return HTTP 422.
+
+For registry reads, updates, deletion, and capability refresh, encode the
+service ID as a single URL segment. For example, use
+`/studio/services/team%2Forders` for `team/orders`. Proxies must preserve
+encoded slashes. To read a service named `search`, use
+`GET /studio/services/search/record` because `GET /studio/services/search`
+queries the search index.
 
 Studio backend egress guardrails:
 
@@ -1008,6 +1028,7 @@ The main operator surfaces are:
 - registry CRUD
   - `/studio/services`
   - `/studio/services/{service_id}`
+  - `GET /studio/services/{service_id}/record`
   - `/studio/services/{service_id}/refresh`
 - health
   - `/studio/services/{service_id}/health/refresh`
@@ -1131,8 +1152,9 @@ Field mapping:
 `studio_service_id` maps to the Studio registry `service_id`. `name` is a
 lowercase URL-safe Gateway service-name suggestion derived from `service_id`.
 When two Studio IDs normalize to the same Gateway-safe name, Studio appends a
-stable short fingerprint so each `name` and `default_route_pattern` remains
-unique in the export response.
+stable short fingerprint. If the generated name is already taken, Studio
+adds a numeric suffix to keep each `name` and `default_route_pattern` unique
+in the export response.
 
 Gateway remains responsible for virtual-key authorization, upstream credentials
 or secret references, enabled traffic state, timeout, max body bytes, fallback

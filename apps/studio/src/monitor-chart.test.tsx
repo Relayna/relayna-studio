@@ -66,7 +66,20 @@ it("preserves memory gaps and ignores invalid values", () => {
   );
   const chart = screen.getByRole("img", { name: "Pod memory in MiB" });
   expect(chart.querySelector("path")?.getAttribute("d")).toMatch(/^M48,65\s+M978,30$/);
+  const dots = chart.querySelectorAll("circle");
+  expect(Array.from(dots, dot => [dot.getAttribute("cx"), dot.getAttribute("cy")])).toEqual([
+    ["48", "65"], ["978", "30"],
+  ]);
   expect(within(chart).getByText("512.0")).toBeInTheDocument();
+});
+
+it.each(["invalid", "2026-10-02T07:31:00Z"])("marks a single zero sample but does not announce an invisible event at %s", selectedTime => {
+  render(<MonitorResourceChart metric="cpu_usage"
+    series={[{ ...series[0], points: [{ timestamp: from, value: 0 }] }]}
+    from={from} to={to} selectedTime={selectedTime} />);
+  const chart = screen.getByRole("img", { name: "Pod CPU in cores" });
+  expect(chart.querySelector("circle")).toHaveAttribute("cy", "100");
+  expect(within(chart).queryByText("Selected event")).toBeNull();
 });
 
 it("reduces time ticks after container resize and disconnects observation on unmount", () => {

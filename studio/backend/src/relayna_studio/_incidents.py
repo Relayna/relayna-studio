@@ -15,6 +15,8 @@ from .database import StudioDatabase
 from .federation import StudioFederationError, StudioFederationService
 from .registry import ServiceStatus
 
+_TRIAGE_FIELDS = ("task_id", "queue_name", "source_queue_name", "stage", "error_type", "error_message", "failed_at")
+
 
 class _Change(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -90,16 +92,7 @@ class _IncidentService:
                             ):
                                 raise ValueError("Failure feed returned a record without a failure ID.")
                             if any(
-                                item.get(key) is not None and not isinstance(item[key], str)
-                                for key in (
-                                    "task_id",
-                                    "queue_name",
-                                    "source_queue_name",
-                                    "stage",
-                                    "error_type",
-                                    "error_message",
-                                    "failed_at",
-                                )
+                                item.get(key) is not None and not isinstance(item[key], str) for key in _TRIAGE_FIELDS
                             ):
                                 raise ValueError("Failure feed returned malformed evidence fields.")
                             # Keep only triage evidence; never copy bodies or payloads.
@@ -107,18 +100,7 @@ class _IncidentService:
                                 "failure_id": item["failure_id"],
                                 "service_id": service.service_id,
                                 "environment": service.environment,
-                                **{
-                                    key: item.get(key)
-                                    for key in (
-                                        "task_id",
-                                        "queue_name",
-                                        "source_queue_name",
-                                        "stage",
-                                        "error_type",
-                                        "error_message",
-                                        "failed_at",
-                                    )
-                                },
+                                **{key: item.get(key) for key in _TRIAGE_FIELDS},
                             }
                         following = payload.get("next_cursor")
                         if following is None or following == "":

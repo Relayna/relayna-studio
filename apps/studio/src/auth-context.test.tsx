@@ -1,14 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { act, fireEvent, render as renderWithoutTheme, screen, waitFor } from "@testing-library/react";
+import { useEffect, useState } from "react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setStudioCsrfToken, updateStudioUser } from "./api";
-import { StudioAuthProvider, useStudioAuth } from "./auth-context";
+import { SignOutButton, StudioAuthProvider, useStudioAuth } from "./auth-context";
 import { StudioThemeToggle } from "./studio-theme";
-
-function render(children: ReactNode) {
-  return renderWithoutTheme(children);
-}
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -43,6 +39,7 @@ afterEach(() => {
   fetchMock.mockReset();
   setStudioCsrfToken(null);
   localStorage.clear();
+  window.history.replaceState({}, "", "/");
 });
 
 describe("StudioAuthProvider", () => {
@@ -96,23 +93,16 @@ describe("StudioAuthProvider", () => {
     expect(screen.getByRole("link", { name: "Sign in with Microsoft Entra" })).toHaveAttribute("href", expect.stringContaining("/studio/auth/login"));
     signedOut.unmount();
 
-    fetchMock
-      .mockResolvedValueOnce(response(session("pending", "readonly")))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    const pending = render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
-    expect(await screen.findByRole("heading", { name: "Access pending" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
-    pending.unmount();
-
-    fetchMock
-      .mockResolvedValueOnce(response(session("blocked", "readonly")))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    const blocked = render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
-    expect(await screen.findByRole("heading", { name: "Access blocked" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
-    blocked.unmount();
+    for (const status of ["pending", "blocked"] as const) {
+      fetchMock
+        .mockResolvedValueOnce(response(session(status, "readonly")))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const view = render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+      expect(await screen.findByRole("heading", { name: `Access ${status}` })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      expect(await screen.findByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
+      view.unmount();
+    }
 
     fetchMock.mockResolvedValueOnce(response(session("active", "readonly")));
     render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
@@ -128,6 +118,111 @@ describe("StudioAuthProvider", () => {
     const logoutCall = fetchMock.mock.calls.find(([input]) => String(input) === "/studio/auth/logout");
     expect(logoutCall?.[1]?.method).toBe("POST");
     expect(new Headers(logoutCall?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-1");
+  });
+
+  it.each([200, 503])("ignores a late %i session refresh after successful logout", async (status) => {
+    vi.stubGlobal("fetch", fetchMock);
+    let finish!: (value: Response) => void;
+    fetchMock.mockResolvedValueOnce(response(session()))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+    const signOut = await screen.findByRole("button", { name: "Admin session" });
+    act(() => window.dispatchEvent(new CustomEvent("relayna:api-error", { detail: { status: 403 } })));
+    fireEvent.click(signOut);
+    await screen.findByRole("heading", { name: "Sign in to Studio" });
+
+    await act(async () => finish(response(session(), status)));
+    expect(screen.getByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
+    fetchMock.mockResolvedValueOnce(response({ detail: "Signed out" }, 401));
+    await act(async () => {
+      await expect(updateStudioUser("user-1", { role: "readonly" })).rejects.toThrow("Signed out");
+    });
+    expect(new Headers(fetchMock.mock.calls[3][1]?.headers).has("X-CSRF-Token")).toBe(false);
+  });
+
+  it("starts a fresh operator session while a previous permission refresh is still pending", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    let finish!: (value: Response) => void;
+    const operator = { ...session(), auth_mode: "operator" };
+    const next = { ...session("active", "readonly"), auth_mode: "operator", csrf_token: "csrf-2" };
+    fetchMock.mockResolvedValueOnce(response(operator))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(response(next))
+      .mockResolvedValueOnce(response(next))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+    const signOut = await screen.findByRole("button", { name: "Admin session" });
+    act(() => window.dispatchEvent(new CustomEvent("relayna:api-error", { detail: { status: 403 } })));
+    fireEvent.click(signOut);
+    fireEvent.change(await screen.findByLabelText("Operator token"), { target: { value: "new-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("button", { name: "Read-only session" });
+    await act(async () => finish(response({ detail: "Expired" }, 401)));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Read-only session" }));
+    await screen.findByLabelText("Operator token");
+    expect(new Headers(fetchMock.mock.calls[5][1]?.headers).get("X-CSRF-Token")).toBe("csrf-2");
+  });
+
+  it("keeps the session and CSRF token when logout fails", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce(response(session()))
+      .mockResolvedValueOnce(response({ detail: "Logout failed" }, 503))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    let signOut!: () => Promise<void>;
+    function Workspace() {
+      signOut = useStudioAuth().signOut;
+      return <p>Workspace</p>;
+    }
+    render(<StudioAuthProvider><Workspace /></StudioAuthProvider>);
+    await screen.findByText("Workspace");
+    await expect(signOut()).rejects.toThrow("Logout failed");
+    expect(screen.getByText("Workspace")).toBeInTheDocument();
+    await act(async () => signOut());
+    expect(new Headers(fetchMock.mock.calls[2][1]?.headers).get("X-CSRF-Token")).toBe("csrf-1");
+    expect(screen.getByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
+  });
+
+  it.each(["pending", "blocked", "active"] as const)("lets a %s member retry a failed sign out", async (status) => {
+    function Workspace() {
+      return <SignOutButton signOut={useStudioAuth().signOut} />;
+    }
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce(response(session(status)))
+      .mockImplementationOnce(async () => {
+        if (status === "active") return response({ detail: "Unavailable" }, 503);
+        throw new Error("Request timed out");
+      })
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    render(<StudioAuthProvider><Workspace /></StudioAuthProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign out failed");
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await screen.findByRole("heading", { name: "Sign in to Studio" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each(["workspace", "refresh"])("drops a permission denial after a %s 401 and operator login", async (source) => {
+    vi.stubGlobal("fetch", fetchMock);
+    const operator = { ...session(), auth_mode: "operator" };
+    const expiry = { status: 401, authMode: "operator" };
+    fetchMock.mockResolvedValueOnce(response(operator))
+      .mockResolvedValueOnce(source === "refresh" ? response({ auth_mode: "operator" }, 401) : response(operator))
+      .mockResolvedValueOnce(response(operator))
+      .mockResolvedValueOnce(response(operator));
+    render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+    await screen.findByRole("button", { name: "Admin session" });
+    await act(async () => { window.dispatchEvent(new CustomEvent("relayna:api-error", { detail: { status: 403 } })); });
+    if (source === "workspace") {
+      expect(screen.getByRole("alert")).toHaveTextContent("permission");
+      act(() => { window.dispatchEvent(new CustomEvent("relayna:api-error", { detail: expiry })); });
+    }
+    fireEvent.change(await screen.findByLabelText("Operator token"), { target: { value: "new-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("button", { name: "Admin session" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("shows server permission feedback and refreshes the member state", async () => {
@@ -163,12 +258,17 @@ describe("StudioAuthProvider", () => {
 
   it("renders an authorization callback error from the Studio URL", async () => {
     vi.stubGlobal("fetch", fetchMock);
-    window.history.pushState({}, "", "/?auth_error=Microsoft%20Entra%20cancelled%20sign-in.");
+    window.history.pushState({ keep: true }, "", "/services?environment=prod&auth_error=Microsoft%20Entra%20cancelled%20sign-in.#edit");
     fetchMock.mockResolvedValueOnce(response({ detail: "Studio authentication is required." }, 401));
     render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
     expect(await screen.findByRole("heading", { name: "Authorization error" })).toBeInTheDocument();
     expect(screen.getByText("Microsoft Entra cancelled sign-in.")).toBeInTheDocument();
-    window.history.pushState({}, "", "/");
+    fetchMock.mockResolvedValueOnce(response({ detail: "Studio authentication is required." }, 401));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("link", { name: "Sign in with Microsoft Entra" }))
+      .toHaveAttribute("href", "/studio/auth/login?return_to=%2Fservices%3Fenvironment%3Dprod");
+    expect(window.location.hash).toBe("#edit");
+    expect(window.history.state).toEqual({ keep: true });
   });
 
   it("rejects auth context use outside the provider", () => {

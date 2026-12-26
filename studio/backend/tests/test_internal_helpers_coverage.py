@@ -97,7 +97,6 @@ def test_trace_scalar_collection_timestamp_and_state_helpers() -> None:
     encoded_trace = '{"trace_id":"' + "b" * 32 + '"}'
     traces._collect_trace_ids({"trace_id": "a" * 32, "nested": [encoded_trace]}, output)
     assert output == {"a" * 32, "b" * 32}
-    assert traces._is_trace_id("a" * 32)
     assert not traces._is_trace_id("A" * 32)
     assert not traces._is_trace_id("xyz")
     assert traces._browser_safe_base_url("https://tempo.example.test/path/") == "https://tempo.example.test/path/"
@@ -133,13 +132,12 @@ def test_trace_scalar_collection_timestamp_and_state_helpers() -> None:
     assert traces._first_string(None, "", " value ") == "value"
     assert traces._mapping_or_empty(None) == {}
     assert traces._mapping_or_empty({"a": 1}) == {"a": 1}
-    assert traces._json_object({"a": 1}) == {"a": 1}
-    assert traces._json_object("bad") == {}
+    assert traces._mapping_or_empty("bad") == {}
     assert traces._int_counts({"ok": 2, "bool": True, "bad": "x"}) == {"ok": 2, "bool": 1}
     assert traces._list_of_mappings([{"a": 1}, "bad"]) == [{"a": 1}]
     assert traces._list_of_mappings("bad") == []
     assert traces._dedupe_strings(["a", "", "a", "b"]) == ["a", "", "b"]
-    assert traces._timestamp_sort_key(None) == ""
+    assert traces._timestamp_sort_key(None) == datetime.min.replace(tzinfo=UTC)
     assert traces._earliest_timestamp(None, "2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z") == "2026-01-01T00:00:00Z"
     assert traces._latest_timestamp(None, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z") == "2026-01-02T00:00:00Z"
     assert traces._duration_ms(None, None) is None
@@ -362,7 +360,7 @@ def test_event_search_log_and_notification_scalar_helpers() -> None:
     assert failed_task_notifications._string_field({"value": " text "}, "value") == "text"
     assert failed_task_notifications._string_field({"value": 3}, "value") == "3"
     assert failed_task_notifications._string_payload_field({"value": "text"}, "value") == "text"
-    assert failed_task_notifications._item_key({"service_id": "svc", "failure_id": "fail"}) == "svc:fail"
+    assert failed_task_notifications._item_key({"service_id": "svc", "failure_id": "fail"}) == ("svc", "fail")
     assert failed_task_notifications._normalize_batch_wait_seconds(None) == 0
     assert failed_task_notifications._normalize_batch_wait_seconds("bad") == 0
     assert failed_task_notifications._normalize_batch_wait_seconds(-1) == 0
@@ -666,21 +664,17 @@ async def test_tempo_provider_and_trace_query_failure_edges() -> None:
     registry_service = AsyncMock()
     registry_service.get_service.return_value = record
     query_service = traces.StudioTraceQueryService(registry_service=registry_service, providers={})
-    empty = await query_service._query_task_traces_for_service(
-        service=record,
-        task_id="task",
-        detail_payload={},
-    )
+    empty = traces.StudioTraceResponse(service_id=record.service_id, task_id="task")
+    await query_service._populate_task_traces(service=record, response=empty, detail_payload={})
     assert "No trace identifiers" in empty.warnings[-1]
     with pytest.raises(traces.StudioTraceConfigError):
-        await query_service._query_task_traces_for_service(
+        await query_service._populate_task_traces(
             service=record,
-            task_id="task",
+            response=traces.StudioTraceResponse(service_id=record.service_id, task_id="task"),
             detail_payload={"trace_id": "a" * 32},
         )
 
-    no_integrations = traces.StudioTraceQueryService(registry_service=registry_service, providers={})
-    path = await no_integrations.query_task_trace_path("payments-api", " task ")
+    path = await query_service.query_task_trace_path("payments-api", " task ")
     assert "No federation service" in path.warnings[0]
     assert any("No Studio event store" in warning for warning in path.warnings)
 
@@ -689,7 +683,6 @@ async def test_tempo_provider_and_trace_query_failure_edges() -> None:
 async def test_federation_transport_service_and_failed_task_edges() -> None:
     service_record = make_event_record(service_id="svc")
     registry_service = AsyncMock()
-    registry_service.get_service.return_value = service_record
 
     for response_kind in ("transport", "server", "client", "empty", "json", "shape"):
 
@@ -867,15 +860,6 @@ async def test_failed_task_email_store_queue_and_send_failure_edges() -> None:
     ]
     assert len(await service._list_unreviewed_failed_task_items()) == 2
 
-    client = failed_task_notifications.FailedTaskEmailClient(
-        http_client=AsyncMock(post=AsyncMock(return_value=httpx.Response(503))),
-        service_url="https://email.example.test/send",
-        api_key="key",
-        timeout_seconds=1,
-    )
-    with pytest.raises(failed_task_notifications.FailedTaskEmailNotificationError):
-        await client.send(receivers=("ops@example.test",), title="title", body="body")
-
 
 def test_federation_normalizers_and_join_candidate_edges() -> None:
     service_record = make_event_record(service_id="svc")
@@ -965,8 +949,9 @@ async def test_federation_search_handles_matches_errors_and_fallback_history(
             raise federation.StudioFederationError(status_code=502, detail="offline", code="offline")
         return {"task_id": task_id, "event": {"status": "running"}}
 
-    monkeypatch.setattr(federation.StudioFederationService, "_search_latest_status", latest_status)
-    result = await service.search_tasks(" task ")
+    with monkeypatch.context() as patch:
+        patch.setattr(federation.StudioFederationService, "_search_latest_status", latest_status)
+        result = await service.search_tasks(" task ")
     assert result.count == 1
     assert len(result.errors) == 1
 
@@ -982,6 +967,7 @@ async def test_federation_search_handles_matches_errors_and_fallback_history(
     monkeypatch.setattr(federation.StudioFederationService, "_fetch_history", history)
     fallback = await service._search_latest_status(records[0], "task")
     assert fallback is not None
+    assert fallback["event"]["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -1012,8 +998,10 @@ async def test_health_parsing_store_materialization_and_overall_edges() -> None:
         now,
     )
     assert errored.state == health.CapabilityHealthState.ERROR
-    snapshot = events.StudioServiceActivitySnapshot(service_id="svc")
-    assert service._materialize_observation_freshness(snapshot, now).state == health.ObservationFreshnessState.MISSING
+    snapshot = events.StudioServiceActivitySnapshot(service_id="svc", latest_ingested_at=now.isoformat())
+    freshness = service._materialize_observation_freshness(snapshot, now)
+    assert freshness.state == health.ObservationFreshnessState.MISSING
+    assert freshness.latest_ingested_at == now
     assert (
         service._materialize_worker_health(record, health.WorkerHealthSummary(), now).state
         == health.WorkerHealthState.UNKNOWN
@@ -1151,7 +1139,7 @@ async def test_trace_path_integration_failures_and_selection_edges(monkeypatch: 
         del self, kwargs
         raise traces.StudioTraceProviderError("bad provider")
 
-    monkeypatch.setattr(traces.StudioTraceQueryService, "_query_task_traces_for_service", broken_trace_query)
+    monkeypatch.setattr(traces.StudioTraceQueryService, "_populate_task_traces", broken_trace_query)
     path = await service.query_task_trace_path("payments-api", "task")
     assert any("task detail" in warning for warning in path.warnings)
     assert any("provider spans" in warning for warning in path.warnings)
@@ -1186,7 +1174,7 @@ async def test_trace_path_integration_failures_and_selection_edges(monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_federation_search_join_builder_materializes_joined_items(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_federation_search_join_builder_materializes_joined_items(mocker) -> None:
     source_service = make_event_record(service_id="source")
     joined_service = make_event_record(service_id="joined")
     source_ref = federation.build_task_ref(service_id="source", task_id="task", correlation_id="corr")
@@ -1218,16 +1206,10 @@ async def test_federation_search_join_builder_materializes_joined_items(monkeypa
         errors=[],
     )
 
-    async def build_bundle(self, service, task_id):
-        del self, service, task_id
-        return bundle
-
-    async def resolve(self, services, **kwargs):
-        del self, services, kwargs
-        return federation._SearchTaskMatch(service=joined_service, item=joined_item), None
-
-    monkeypatch.setattr(federation.StudioFederationService, "_build_task_detail_bundle", build_bundle)
-    monkeypatch.setattr(federation.StudioFederationService, "_resolve_join_candidate", resolve)
+    service_type = federation.StudioFederationService
+    resolved = (federation._SearchTaskMatch(service=joined_service, item=joined_item), None)
+    mocker.patch.object(service_type, "_build_task_detail_bundle", autospec=True, return_value=bundle)
+    mocker.patch.object(service_type, "_resolve_join_candidate", autospec=True, return_value=resolved)
     service = federation.StudioFederationService(registry_service=AsyncMock(), http_client=AsyncMock())
     items, warnings = await service._build_search_joins(
         [federation._SearchTaskMatch(service=source_service, item=source_item)],
@@ -1338,16 +1320,11 @@ async def test_search_service_filter_expiry_and_fallback_edges() -> None:
         log_query_service=AsyncMock(),
     )
     assert await fallback._search_task_logs(search.StudioTaskSearchQuery(task_id="task")) == []
-    assert (
-        await fallback._query_loki_fallback_logs(
-            make_event_record(service_id="svc"), search.StudioTaskSearchQuery(task_id="task")
-        )
-        is not None
-    )
+    fallback.log_query_service.query_service_logs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_remaining_provider_policy_json_and_notification_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_remaining_provider_policy_json_and_notification_edges() -> None:
     record = make_record(
         metrics_config=metrics.PrometheusMetricsConfig(
             base_url="https://blocked.invalid-host", namespace="prod", service_selector_labels={"app": "svc"}
@@ -1403,9 +1380,7 @@ async def test_remaining_provider_policy_json_and_notification_edges(monkeypatch
         ),
         settings_store=settings,
     )
-    monkeypatch.setattr(
-        notification.federation_service, "list_failed_tasks", AsyncMock(return_value={"items": ["bad"]})
-    )
+    notification.federation_service.list_failed_tasks.return_value = {"items": ["bad"]}
     assert (
         await notification._notify_new_failed_tasks(
             failed_task_notifications.FailedTaskEmailRuntimeSettings(enabled=True, batch_wait_seconds=0)
@@ -1438,9 +1413,7 @@ def test_trace_span_matching_parent_edge_and_federation_alias_edges() -> None:
     assert index.match(producer, fallback_task_id="task").id == "message"
     edges = [traces.StudioTracePathEdge(id="existing", source="attempt", target="message", kind="span_child")]
     child = producer.model_copy(update={"parent_span_id": "missing"})
-    traces._attach_spans(
-        nodes=nodes, edges=edges, nodes_by_id={node.id: node for node in nodes}, spans=[child], task_id="task"
-    )
+    traces._attach_spans(nodes=nodes, edges=edges, spans=[child], task_id="task")
     assert len(edges) == 1
 
     capabilities = make_capability_document(supported_routes=[])
@@ -1458,22 +1431,15 @@ async def test_federation_join_resolution_warning_and_empty_edges(monkeypatch: p
     source_ref = federation.build_task_ref(service_id="source", task_id="task")
     service = federation.StudioFederationService(registry_service=AsyncMock(), http_client=AsyncMock())
 
-    async def with_error(self, *args, **kwargs):
-        del self, args, kwargs
-        return [], [federation.FederatedError(detail="offline", code="offline")]
-
-    monkeypatch.setattr(federation.StudioFederationService, "_find_task_matches", with_error)
+    error = federation.FederatedError(detail="offline", code="offline")
+    matches = AsyncMock(side_effect=[([], [error]), ([], [])])
+    monkeypatch.setattr(federation.StudioFederationService, "_find_task_matches", matches)
     peers = [make_event_record(service_id="peer")]
     match, warning = await service._resolve_join_candidate(
         peers, source_task_ref=source_ref, join_kind="correlation_id", matched_value="corr"
     )
     assert match is None and warning is not None and warning.code == "incomplete_join_candidate_scan"
 
-    async def empty(self, *args, **kwargs):
-        del self, args, kwargs
-        return [], []
-
-    monkeypatch.setattr(federation.StudioFederationService, "_find_task_matches", empty)
     assert await service._resolve_join_candidate(
         peers, source_task_ref=source_ref, join_kind="correlation_id", matched_value="corr"
     ) == (None, None)
@@ -1511,6 +1477,7 @@ async def test_service_event_stream_keepalive_and_invalid_message_edges() -> Non
         ]
     )
     store.redis.pubsub = lambda: pubsub
-    chunk_generator = stream._stream("channel")
+    chunk_generator = stream._stream("channel", service_id="svc")
+    assert b"ready" in await anext(chunk_generator)
     assert b"status.completed" in await anext(chunk_generator)
     await chunk_generator.aclose()

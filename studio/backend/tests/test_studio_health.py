@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import redis_test_support
 import relayna_studio.app as studio_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from redis_transaction import RedisTransactions
 from relayna_studio import (
     CapabilityRefreshError,
     RedisServiceRegistryStore,
@@ -21,11 +24,9 @@ from relayna_studio import (
     create_studio_app,
     get_studio_runtime,
 )
+from test_studio_registry import FakeCapabilityFetcher, make_capability_document
 
 from relayna.api import (
-    AliasConfigSummary,
-    CapabilityDocument,
-    CapabilityServiceMetadata,
     WorkerHeartbeatSummary,
     create_worker_health_router,
 )
@@ -77,7 +78,7 @@ class FakePipeline:
         return results
 
 
-class FakeRedis:
+class FakeRedis(RedisTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:
@@ -111,29 +112,10 @@ class FakeRedis:
             self.expirations[key] = ex
         return True
 
-    async def delete(self, *keys: str) -> int:
-        deleted = 0
-        for key in keys:
-            if key in self.values:
-                del self.values[key]
-                deleted += 1
-        return deleted
-
-    async def sadd(self, key: str, *members: str) -> int:
-        bucket = self.sets.setdefault(key, set())
-        before = len(bucket)
-        bucket.update(members)
-        return len(bucket) - before
-
-    async def srem(self, key: str, *members: str) -> int:
-        bucket = self.sets.setdefault(key, set())
-        before = len(bucket)
-        for member in members:
-            bucket.discard(member)
-        return before - len(bucket)
-
-    async def smembers(self, key: str) -> set[str]:
-        return set(self.sets.get(key, set()))
+    delete = redis_test_support.delete
+    sadd = redis_test_support.sadd
+    srem = redis_test_support.srem
+    smembers = redis_test_support.smembers
 
     async def lrange(self, key: str, start: int, stop: int) -> list[str]:
         items = self.lists.get(key, [])
@@ -144,34 +126,6 @@ class FakeRedis:
 
     async def aclose(self) -> None:
         self.close_calls += 1
-
-
-class FakeCapabilityFetcher:
-    def __init__(self, result: CapabilityDocument | Exception) -> None:
-        self.result = result
-        self.calls: list[str] = []
-
-    async def fetch(self, base_url: str) -> CapabilityDocument:
-        self.calls.append(base_url)
-        if isinstance(self.result, Exception):
-            raise self.result
-        return self.result
-
-
-def make_capability_document(*, supported_routes: list[str] | None = None) -> CapabilityDocument:
-    return CapabilityDocument(
-        relayna_version="1.3.4",
-        topology_kind="shared_tasks_shared_status",
-        alias_config_summary=AliasConfigSummary(),
-        supported_routes=["status.latest"] if supported_routes is None else supported_routes,
-        feature_flags=[],
-        service_metadata=CapabilityServiceMetadata(
-            service_title="Payments API",
-            capability_path="/relayna/capabilities",
-            discovery_source="live",
-            compatibility="capabilities_v1",
-        ),
-    )
 
 
 def make_record(
@@ -215,179 +169,178 @@ async def insert_service_event(
     )
 
 
-def test_studio_event_store_tracks_service_activity_snapshot() -> None:
+async def setup_worker_health() -> tuple[FakeRedis, ServiceRegistryService, RedisStudioEventStore]:
+    redis = FakeRedis()
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(
+        store=store,
+        capability_fetcher=FakeCapabilityFetcher(
+            make_capability_document(supported_routes=["status.latest", "health.workers"])
+        ),
+    )
+    await store.create(make_record(status=ServiceStatus.HEALTHY))
+    event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.STATUS,
+        timestamp=datetime.now(UTC).isoformat(),
+    )
+    return redis, registry, event_store
+
+
+@pytest.mark.asyncio
+async def test_studio_event_store_tracks_service_activity_snapshot() -> None:
+    event_store = RedisStudioEventStore(FakeRedis(), prefix="studio:events", ttl_seconds=60, history_maxlen=10)
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.STATUS,
+        timestamp="2026-04-10T01:00:00Z",
+    )
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.OBSERVATION,
+        timestamp="2026-04-10T01:05:00Z",
+    )
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.STATUS,
+        timestamp="2026-04-10T00:55:00Z",
+    )
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.OBSERVATION,
+        timestamp="2026-04-10T01:02:00Z",
+    )
+
+    snapshot = await event_store.get_service_activity_snapshot("payments-api")
+
+    assert snapshot.latest_status_event_at == "2026-04-10T01:00:00Z"
+    assert snapshot.latest_observation_event_at == "2026-04-10T01:05:00Z"
+    assert snapshot.latest_ingested_at is not None
+
+
+@pytest.mark.asyncio
+async def test_studio_health_service_reports_disabled_state() -> None:
+    redis = FakeRedis()
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(store=store)
+    await store.create(make_record(status=ServiceStatus.DISABLED))
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=RedisStudioEventStore(redis),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
+    )
+
+    document = await health.get_health("payments-api")
+    assert document.overall_status == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_studio_health_service_reports_stale_capability_without_refresh() -> None:
+    redis = FakeRedis()
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(store=store)
+    await store.create(
+        make_record(
+            status=ServiceStatus.HEALTHY,
+            capabilities=make_capability_document().model_dump(mode="json"),
+            last_seen_at=old,
+        )
+    )
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=RedisStudioEventStore(redis),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
+    )
+
+    document = await health.get_health("payments-api")
+    assert document.capability_status.state == "stale"
+    assert document.overall_status == "stale"
+
+
+@pytest.mark.asyncio
+async def test_studio_health_service_reports_stale_observation() -> None:
+    redis = FakeRedis()
+    fetcher = FakeCapabilityFetcher(make_capability_document())
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(store=store, capability_fetcher=fetcher)
+    await store.create(make_record(status=ServiceStatus.HEALTHY))
+    event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.STATUS,
+        timestamp="2026-04-01T01:00:00Z",
+    )
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=event_store,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
+    )
+
+    document = await health.refresh_health("payments-api")
+    assert document.observation_freshness.state == "stale"
+    assert document.overall_status == "stale"
+
+
+@pytest.mark.asyncio
+async def test_studio_health_service_reports_unsupported_heartbeat_and_healthy_state() -> None:
+    redis = FakeRedis()
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(
+        store=store,
+        capability_fetcher=FakeCapabilityFetcher(make_capability_document()),
+    )
+    await store.create(make_record(status=ServiceStatus.HEALTHY))
+    event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.STATUS,
+        timestamp=datetime.now(UTC).isoformat(),
+    )
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=event_store,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
+    )
+
+    document = await health.refresh_health("payments-api")
+    assert document.worker_health.state == "unsupported"
+    assert document.overall_status == "healthy"
+
+
+@pytest.mark.parametrize(
+    ("heartbeat_ages", "expected"),
+    [([300], "stale"), ([0, None], "stale"), ([91, 0], "stale"), ([0, 90], "healthy")],
+)
+def test_studio_health_service_checks_each_worker_heartbeat(monkeypatch, heartbeat_ages, expected) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr("relayna_studio.health._utcnow", lambda: now)
+
     async def scenario() -> None:
-        event_store = RedisStudioEventStore(FakeRedis(), prefix="studio:events", ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp="2026-04-10T01:00:00Z",
-        )
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.OBSERVATION,
-            timestamp="2026-04-10T01:05:00Z",
-        )
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp="2026-04-10T00:55:00Z",
-        )
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.OBSERVATION,
-            timestamp="2026-04-10T01:02:00Z",
-        )
+        redis, registry, event_store = await setup_worker_health()
 
-        snapshot = await event_store.get_service_activity_snapshot("payments-api")
-
-        assert snapshot.latest_status_event_at == "2026-04-10T01:00:00Z"
-        assert snapshot.latest_observation_event_at == "2026-04-10T01:05:00Z"
-        assert snapshot.latest_ingested_at is not None
-
-    asyncio.run(scenario())
-
-
-def test_studio_health_service_reports_disabled_state() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(store=store)
-        await store.create(make_record(status=ServiceStatus.DISABLED))
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=RedisStudioEventStore(redis),
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
-        )
-
-        document = await health.get_health("payments-api")
-        assert document.overall_status == "disabled"
-
-    asyncio.run(scenario())
-
-
-def test_studio_health_service_reports_stale_capability_without_refresh() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        old = datetime.now(UTC) - timedelta(seconds=600)
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(store=store)
-        await store.create(
-            make_record(
-                status=ServiceStatus.HEALTHY,
-                capabilities=make_capability_document().model_dump(mode="json"),
-                last_seen_at=old,
-            )
-        )
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=RedisStudioEventStore(redis),
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
-        )
-
-        document = await health.get_health("payments-api")
-        assert document.capability_status.state == "stale"
-        assert document.overall_status == "stale"
-
-    asyncio.run(scenario())
-
-
-def test_studio_health_service_reports_stale_observation() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        fetcher = FakeCapabilityFetcher(make_capability_document())
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(store=store, capability_fetcher=fetcher)
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp="2026-04-01T01:00:00Z",
-        )
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
-        )
-
-        document = await health.refresh_health("payments-api")
-        assert document.observation_freshness.state == "stale"
-        assert document.overall_status == "stale"
-
-    asyncio.run(scenario())
-
-
-def test_studio_health_service_reports_unsupported_heartbeat_and_healthy_state() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(
-            store=store,
-            capability_fetcher=FakeCapabilityFetcher(make_capability_document()),
-        )
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
-        )
-
-        document = await health.refresh_health("payments-api")
-        assert document.worker_health.state == "unsupported"
-        assert document.overall_status == "healthy"
-
-    asyncio.run(scenario())
-
-
-def test_studio_health_service_reports_stale_heartbeat() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(
-            store=store,
-            capability_fetcher=FakeCapabilityFetcher(
-                make_capability_document(supported_routes=["status.latest", "health.workers"])
-            ),
-        )
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-
-        stale_heartbeat = (datetime.now(UTC) - timedelta(seconds=300)).isoformat()
+        workers = []
+        for index, age in enumerate(heartbeat_ages):
+            worker = {"worker_name": f"aggregation-{index}", "running": True}
+            if age is not None:
+                worker["last_heartbeat_at"] = (now - timedelta(seconds=age)).isoformat()
+            workers.append(worker)
 
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.url.path == "/relayna/health/workers"
-            return httpx.Response(
-                200,
-                json={
-                    "reported_at": datetime.now(UTC).isoformat(),
-                    "workers": [
-                        {"worker_name": "aggregation-1", "running": True, "last_heartbeat_at": stale_heartbeat}
-                    ],
-                },
-            )
+            return httpx.Response(200, json={"reported_at": now.isoformat(), "workers": workers})
 
         health = StudioHealthRefreshService(
             registry_service=registry,
@@ -397,214 +350,127 @@ def test_studio_health_service_reports_stale_heartbeat() -> None:
         )
 
         document = await health.refresh_health("payments-api")
-        assert document.worker_health.state == "stale"
-        assert document.overall_status == "stale"
+        assert document.worker_health.state == expected
+        assert document.overall_status == expected
+        newest_age = min(age for age in heartbeat_ages if age is not None)
+        assert document.worker_health.latest_heartbeat_at == now - timedelta(seconds=newest_age)
+
+        monkeypatch.setattr("relayna_studio.health._utcnow", lambda: now + timedelta(seconds=1))
+        cached = await health.get_health("payments-api")
+        assert cached.worker_health.state == "stale"
+        assert cached.overall_status == "stale"
 
     asyncio.run(scenario())
 
 
-def test_studio_health_service_reports_stale_active_task_lease() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(
-            store=store,
-            capability_fetcher=FakeCapabilityFetcher(
-                make_capability_document(supported_routes=["status.latest", "health.workers"])
-            ),
-        )
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        now = datetime.now(UTC)
+@pytest.mark.parametrize(
+    ("running", "worker_state", "overall_state"),
+    [(True, "stale", "stale"), (False, "unhealthy", "degraded")],
+    ids=["expired-lease", "unhealthy-takes-precedence"],
+)
+@pytest.mark.asyncio
+async def test_expired_active_task_lease(running: bool, worker_state: str, overall_state: str) -> None:
+    redis, registry, event_store = await setup_worker_health()
+    now = datetime.now(UTC)
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            assert request.url.path == "/relayna/health/workers"
-            return httpx.Response(
-                200,
-                json={
-                    "reported_at": now.isoformat(),
-                    "workers": [
-                        {
-                            "worker_name": "worker-a",
-                            "running": True,
-                            "last_heartbeat_at": now.isoformat(),
-                            "active_leases": [
-                                {
-                                    "lease_id": "task-123",
-                                    "task_id": "task-123",
-                                    "owner_id": "worker-a",
-                                    "consumer_name": "worker-a",
-                                    "heartbeat_at": now.isoformat(),
-                                    "expires_at": (now - timedelta(seconds=1)).isoformat(),
-                                    "expired": True,
-                                }
-                            ],
-                        }
-                    ],
-                },
-            )
-
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/relayna/health/workers"
+        return httpx.Response(
+            200,
+            json={
+                "reported_at": now.isoformat(),
+                "workers": [
+                    {
+                        "worker_name": "worker-a",
+                        "running": running,
+                        "last_heartbeat_at": now.isoformat(),
+                        "active_leases": [
+                            {
+                                "lease_id": "task-123",
+                                "task_id": "task-123",
+                                "owner_id": "worker-a",
+                                "consumer_name": "worker-a",
+                                "heartbeat_at": now.isoformat(),
+                                "expires_at": (now - timedelta(seconds=1)).isoformat(),
+                                "expired": True,
+                            }
+                        ],
+                    }
+                ],
+            },
         )
 
-        document = await health.refresh_health("payments-api")
-        assert document.worker_health.state == "stale"
-        assert document.worker_health.workers[0].active_leases[0].task_id == "task-123"
-        assert document.overall_status == "stale"
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=event_store,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
 
-    asyncio.run(scenario())
+    document = await health.refresh_health("payments-api")
+    assert document.worker_health.state == worker_state
+    assert document.worker_health.workers[0].active_leases[0].task_id == "task-123"
+    assert document.overall_status == overall_state
 
 
-def test_studio_health_service_preserves_unhealthy_precedence_over_expired_lease() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(
-            store=store,
-            capability_fetcher=FakeCapabilityFetcher(
-                make_capability_document(supported_routes=["status.latest", "health.workers"])
-            ),
-        )
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        now = datetime.now(UTC)
+@pytest.mark.asyncio
+async def test_studio_health_service_accepts_naive_worker_heartbeat_timestamp() -> None:
+    redis, registry, event_store = await setup_worker_health()
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            assert request.url.path == "/relayna/health/workers"
-            return httpx.Response(
-                200,
-                json={
-                    "reported_at": now.isoformat(),
-                    "workers": [
-                        {
-                            "worker_name": "worker-a",
-                            "running": False,
-                            "last_heartbeat_at": now.isoformat(),
-                            "active_leases": [
-                                {
-                                    "lease_id": "task-123",
-                                    "task_id": "task-123",
-                                    "owner_id": "worker-a",
-                                    "consumer_name": "worker-a",
-                                    "heartbeat_at": now.isoformat(),
-                                    "expires_at": (now - timedelta(seconds=1)).isoformat(),
-                                    "expired": True,
-                                }
-                            ],
-                        }
-                    ],
-                },
-            )
+    naive_heartbeat = datetime.now(UTC).replace(tzinfo=None).isoformat()
 
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/relayna/health/workers"
+        return httpx.Response(
+            200,
+            json={
+                "reported_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+                "workers": [{"worker_name": "aggregation-1", "running": True, "last_heartbeat_at": naive_heartbeat}],
+            },
         )
 
-        document = await health.refresh_health("payments-api")
-        assert document.worker_health.state == "unhealthy"
-        assert document.overall_status == "degraded"
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=event_store,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
 
-    asyncio.run(scenario())
-
-
-def test_studio_health_service_accepts_naive_worker_heartbeat_timestamp() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(
-            store=store,
-            capability_fetcher=FakeCapabilityFetcher(
-                make_capability_document(supported_routes=["status.latest", "health.workers"])
-            ),
-        )
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-
-        naive_heartbeat = datetime.now(UTC).replace(tzinfo=None).isoformat()
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            assert request.url.path == "/relayna/health/workers"
-            return httpx.Response(
-                200,
-                json={
-                    "reported_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
-                    "workers": [
-                        {"worker_name": "aggregation-1", "running": True, "last_heartbeat_at": naive_heartbeat}
-                    ],
-                },
-            )
-
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-        )
-
-        document = await health.refresh_health("payments-api")
-        assert document.worker_health.state == "healthy"
-        assert document.worker_health.latest_heartbeat_at is not None
-        assert document.worker_health.latest_heartbeat_at.tzinfo == UTC
-
-    asyncio.run(scenario())
+    document = await health.refresh_health("payments-api")
+    assert document.worker_health.state == "healthy"
+    assert document.worker_health.latest_heartbeat_at is not None
+    assert document.worker_health.latest_heartbeat_at.tzinfo == UTC
 
 
-def test_studio_health_service_marks_unreachable_and_preserves_last_successful_capability() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        fetcher = FakeCapabilityFetcher(make_capability_document())
-        store = RedisServiceRegistryStore(redis)
-        registry = ServiceRegistryService(store=store, capability_fetcher=fetcher)
-        await store.create(make_record(status=ServiceStatus.HEALTHY))
-        event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
-        await insert_service_event(
-            event_store,
-            service_id="payments-api",
-            source_kind=ServiceEventSourceKind.STATUS,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        health = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(redis),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
-        )
+@pytest.mark.asyncio
+async def test_studio_health_service_marks_unreachable_and_preserves_last_successful_capability() -> None:
+    redis = FakeRedis()
+    fetcher = FakeCapabilityFetcher(make_capability_document())
+    store = RedisServiceRegistryStore(redis)
+    registry = ServiceRegistryService(store=store, capability_fetcher=fetcher)
+    await store.create(make_record(status=ServiceStatus.HEALTHY))
+    event_store = RedisStudioEventStore(redis, ttl_seconds=60, history_maxlen=10)
+    await insert_service_event(
+        event_store,
+        service_id="payments-api",
+        source_kind=ServiceEventSourceKind.STATUS,
+        timestamp=datetime.now(UTC).isoformat(),
+    )
+    health = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(redis),
+        activity_reader=event_store,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404))),
+    )
 
-        initial = await health.refresh_health("payments-api")
-        fetcher.result = CapabilityRefreshError("capability timeout")
-        failed = await health.refresh_health("payments-api")
+    initial = await health.refresh_health("payments-api")
+    fetcher.result = CapabilityRefreshError("capability timeout")
+    failed = await health.refresh_health("payments-api")
 
-        assert initial.capability_status.last_successful_at is not None
-        assert failed.http_status.state == "unreachable"
-        assert failed.capability_status.last_successful_at == initial.capability_status.last_successful_at
-        assert failed.overall_status == "unreachable"
-
-    asyncio.run(scenario())
+    assert initial.capability_status.last_successful_at is not None
+    assert failed.http_status.state == "unreachable"
+    assert failed.capability_status.last_successful_at == initial.capability_status.last_successful_at
+    assert failed.overall_status == "unreachable"
 
 
 def test_studio_health_routes_merge_health_into_registry_and_compat_refresh(monkeypatch) -> None:
@@ -672,43 +538,37 @@ def test_studio_health_routes_merge_health_into_registry_and_compat_refresh(monk
         assert compat_refresh.json()["health"]["overall_status"] == "healthy"
 
 
-def test_worker_health_fetch_refuses_stored_disallowed_base_url_before_request() -> None:
-    async def scenario() -> None:
-        requests: list[str] = []
+@pytest.mark.asyncio
+async def test_worker_health_fetch_refuses_stored_disallowed_base_url_before_request() -> None:
+    requests: list[str] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            requests.append(str(request.url))
-            return httpx.Response(200, json={"reported_at": datetime.now(UTC).isoformat(), "workers": []})
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"reported_at": datetime.now(UTC).isoformat(), "workers": []})
 
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(FakeRedis()))
-        event_store = RedisStudioEventStore(FakeRedis())
-        service = StudioHealthRefreshService(
-            registry_service=registry,
-            health_store=RedisStudioHealthStore(FakeRedis()),
-            activity_reader=event_store,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-        )
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(FakeRedis()))
+    event_store = RedisStudioEventStore(FakeRedis())
+    service = StudioHealthRefreshService(
+        registry_service=registry,
+        health_store=RedisStudioHealthStore(FakeRedis()),
+        activity_reader=event_store,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
 
-        try:
-            await service._fetch_worker_health(
-                ServiceRecord(
-                    service_id="unsafe-api",
-                    name="Unsafe API",
-                    base_url="http://127.0.0.1:8000",
-                    environment="prod",
-                    tags=[],
-                    auth_mode="internal_network",
-                    status=ServiceStatus.HEALTHY,
-                )
+    with pytest.raises(RuntimeError, match="allowlist"):
+        await service._fetch_worker_health(
+            ServiceRecord(
+                service_id="unsafe-api",
+                name="Unsafe API",
+                base_url="http://127.0.0.1:8000",
+                environment="prod",
+                tags=[],
+                auth_mode="internal_network",
+                status=ServiceStatus.HEALTHY,
             )
-        except RuntimeError as exc:
-            assert "allowlist" in str(exc)
-        else:
-            raise AssertionError("Expected outbound policy failure")
-        assert requests == []
-        await service.http_client.aclose()
-
-    asyncio.run(scenario())
+        )
+    assert requests == []
+    await service.http_client.aclose()
 
 
 def test_create_worker_health_router_serves_worker_heartbeat_payload() -> None:
@@ -775,7 +635,7 @@ async def test_health_build_batches_stored_health_and_activity_reads() -> None:
     fallback_records = await fallback_health.build_service_records(services)
     assert [record.service_id for record in fallback_records] == ["billing-api", "payments-api"]
 
-    disabled = make_record(service_id="disabled-api", status=ServiceStatus.DISABLED)
+    disabled = await registry_store.create(make_record(service_id="disabled-api", status=ServiceStatus.DISABLED))
 
     class DisabledRegistry:
         async def list_services(self) -> list[ServiceRecord]:
@@ -790,20 +650,15 @@ async def test_health_build_batches_stored_health_and_activity_reads() -> None:
     await disabled_health.refresh_all_services()
     assert await disabled_health.health_store.get_health("disabled-api") is not None
 
-    class FailingHealthStore:
-        async def get_health(self, service_id: str) -> None:
-            del service_id
-            raise RuntimeError("redis unavailable")
-
-        async def set_health(self, service_id: str, document: object) -> object:
-            del service_id
-            return document
+    failing_store = AsyncMock(spec=RedisStudioHealthStore)
+    failing_store.get_health.side_effect = RuntimeError("redis unavailable")
 
     failing_health = StudioHealthRefreshService(
         registry_service=registry,
-        health_store=FailingHealthStore(),  # type: ignore[arg-type]
+        health_store=failing_store,
         activity_reader=RedisStudioEventStore(redis),
         http_client=health.http_client,
     )
-    await failing_health._refresh_service_safely(make_record(service_id="failing-api"))
+    await failing_health._refresh_service_safely(services[0])
+    failing_store.get_health.assert_awaited_once_with(services[0].service_id)
     await health.http_client.aclose()

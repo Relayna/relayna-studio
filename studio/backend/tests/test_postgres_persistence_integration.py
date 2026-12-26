@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -14,9 +17,10 @@ import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport
+from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport, Response
 from postgres_reset import reset_database
 from redis.asyncio import Redis
+from redis.asyncio.client import Pipeline
 from relayna_studio import app as studio_app_module
 from relayna_studio import backfill as backfill_module
 from relayna_studio._chamber_connection import _ConnectionStore, _ConnectionUpdate
@@ -54,6 +58,7 @@ from relayna_studio.database import (
     audit_log,
     events,
     health_history,
+    migration_imports,
     notification_deliveries,
     operator_settings,
     outbox,
@@ -113,6 +118,7 @@ from relayna.observability import (
     ServiceEventSourceKind,
     StudioEventIngestMethod,
 )
+from relayna.observability.feed import RedisServiceEventFeedStore
 
 DATABASE_URL = os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL", "")
 REDIS_URL = os.getenv("RELAYNA_STUDIO_TEST_REDIS_URL", "")
@@ -283,7 +289,7 @@ async def test_registry_constraints_soft_delete_projection_and_audit(database: S
     await store.update(record.service_id, metadata_update)
     service_projection = await projection.get_service_document(record.service_id)
     task_projection = await projection.get_task_document(task.document_id)
-    assert service_projection is not None and service_projection.health_status == "healthy"
+    assert service_projection is not None and service_projection.health_status is None
     assert task_projection is not None
     assert (task_projection.service_name, task_projection.environment) == ("Payments v3", "staging")
 
@@ -317,6 +323,30 @@ async def test_spooltail_evidence_survives_projection_restart(database: StudioDa
         saved = await store.list_task_events(service.service_id, "task-1", limit=10)
         assert saved.count == 2
         assert next(item for item in saved.items if item.component == "sdk").payload["result"] == event["result"]
+
+
+@pytest.mark.asyncio
+async def test_ingest_rejects_service_deleted_after_lookup(database, redis, monkeypatch):
+    from relayna_studio.events import StudioEventIngestService
+
+    registry = PostgresServiceRegistryStore(database)
+    await registry.create(service_record())
+    service = ServiceRegistryService(store=registry)
+    store = PostgresStudioEventStore(database, redis)
+    lookup = service.get_service
+
+    async def delete_after_lookup(service_id):
+        record = await lookup(service_id)
+        await registry.delete(service_id)
+        return record
+
+    monkeypatch.setattr(service, "get_service", delete_after_lookup)
+    async with AsyncClient() as client:
+        result = await StudioEventIngestService(service, store, client).ingest_events([event_envelope()])
+    assert (result.invalid, result.inserted, result.duplicate) == (1, 0, 0)
+    async with database.sessions() as session:
+        for table in (events, task_projections, outbox):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
 
 
 @pytest.mark.asyncio
@@ -399,6 +429,140 @@ async def test_event_transactional_projection_dedupe_queries_retention_and_outbo
     assert await store.prune_expired() == 2
     async with database.sessions() as session:
         assert await session.scalar(select(func.count()).select_from(outbox)) == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_late_commit_rechecks_task_and_service_timestamps(redis: Redis) -> None:
+    store = RedisStudioEventStore(redis)
+    earlier = event_envelope(event_id="earlier", timestamp="2026-08-19T11:00:00Z")
+    earlier.ingest_method = StudioEventIngestMethod.PULL
+    newer = event_envelope()
+    execute = Pipeline.execute
+    first_attempt = True
+
+    async def commit_newer_first(pipe):
+        # Force a concurrent push after the pull read its snapshot but before EXEC.
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            assert await store.insert_event(newer)
+        return await execute(pipe)
+
+    with patch.object(Pipeline, "execute", commit_newer_first):
+        assert await store.insert_event(earlier)
+    snapshot = await store.get_service_activity_snapshot("payments-api")
+    assert snapshot.latest_status_event_at == newer.event.timestamp
+    assert await redis.get(store.task_latest_timestamp_key("payments-api", "task-1")) == newer.event.timestamp.encode()
+    items = (await store.list_task_events("payments-api", "task-1")).items
+    assert [(item.event_id, item.out_of_order) for item in items] == [("event-1", False), ("earlier", True)]
+
+
+@pytest.mark.asyncio
+async def test_redis_event_interrupted_before_exec_is_retryable_once(redis: Redis) -> None:
+    store = RedisStudioEventStore(redis, ttl_seconds=60)
+    indexer = AsyncMock()
+    ingest = StudioEventIngestService(AsyncMock(), store, AsyncMock(), search_indexer=indexer)
+    event = event_envelope()
+    async with redis.pubsub() as sub:
+        await sub.subscribe(store.task_channel("payments-api", "task-1"))
+        await sub.get_message(timeout=1)
+        with patch.object(Pipeline, "execute", side_effect=ConnectionError("dropped before EXEC")):
+            with pytest.raises(ConnectionError, match="dropped"):
+                await ingest.ingest_events([event])
+        assert await redis.get(store.event_key("payments-api:status:event-1")) is None
+        assert not (await store.list_service_events("payments-api")).items
+        indexer.upsert_task_document.assert_not_awaited()
+        results = await asyncio.gather(*(ingest.ingest_events([event]) for _ in range(4)))
+        assert sum(result.inserted for result in results) == 1
+        assert sum(result.duplicate for result in results) == 3
+        indexer.upsert_task_document.assert_awaited_once()
+        assert (await store.list_service_events("payments-api")).count == 1
+        assert (await store.list_task_events("payments-api", "task-1")).count == 1
+        assert await redis.ttl(store.event_key("payments-api:status:event-1")) > 0
+        assert await sub.get_message(timeout=1)
+        assert await sub.get_message(timeout=0.05) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres", [False, True])
+async def test_task_channels_isolate_ambiguous_pairs_and_filter_legacy_publications(database, redis, postgres):
+    from relayna_studio.events import StudioEventStream
+
+    store = PostgresStudioEventStore(database, redis) if postgres else RedisStudioEventStore(redis)
+    first = event_envelope(task_id="c", event_id="first")
+    first.service_id = "a:b"
+    second = event_envelope(task_id="b:c", event_id="second")
+    second.service_id = "a"
+    if postgres:
+        registry = PostgresServiceRegistryStore(database)
+        await registry.create(service_record("a:b"))
+        await registry.create(service_record("a", base_url="https://other.example.test"))
+    assert store.task_channel("a:b", "c") != store.task_channel("a", "b:c")
+    assert store.task_channel("a", "c") == "studio:events:channel:task:a:c"
+    stream = StudioEventStream(event_store=store, keepalive_interval_seconds=0.05).stream_task("a:b", "c")
+    assert b"ready" in await anext(stream)
+    assert b"keepalive" in await anext(stream)
+    assert await store.insert_event(second)
+    assert await store.insert_event(first)
+    if postgres:
+        assert await PostgresOutboxRelay(database, redis).relay_once() == 4
+    assert b'"event_id":"first"' in await anext(stream)
+    left = (await store.list_task_events("a:b", "c")).items
+    right = (await store.list_task_events("a", "b:c")).items
+    assert [item.event_id for item in left] == ["first"]
+    assert [item.event_id for item in right] == ["second"]
+    legacy = "studio:events:channel:task:a:b:c"
+    await redis.publish(legacy, right[0].model_dump_json())
+    await redis.publish(legacy, left[0].model_copy(update={"task_id": "wrong"}).model_dump_json())
+    await redis.publish(legacy, left[0].model_dump_json())
+    assert b'"task_id":"c"' in await anext(stream)
+    assert b"keepalive" in await anext(stream)
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres", [False, True])
+async def test_pull_resumes_across_workers_before_advancing_cursor(database, redis, postgres):
+    record = service_record()
+    registry = AsyncMock()
+    registry.get_service.return_value = record
+    if postgres:
+        await PostgresServiceRegistryStore(database).create(record)
+    store = PostgresStudioEventStore(database, redis) if postgres else RedisStudioEventStore(redis)
+    await store.set_pull_cursor(record.service_id, "0")
+    feed = RedisServiceEventFeedStore(redis)
+    for i in range(6):
+        await feed.add_status_event({"task_id": "task", "event_id": str(i), "status": "processing"})
+    requests = []
+
+    async def handler(request):
+        params = request.url.params
+        requests.append(params.get("after"))
+        if len(requests) == 3:
+            raise ConnectError("interrupted")
+        page = await feed.get_feed(after=params.get("after"), limit=int(params["limit"]))
+        return Response(200, json=page.model_dump(mode="json"))
+
+    async with AsyncClient(transport=MockTransport(handler)) as client:
+
+        async def sync():
+            ingest = StudioEventIngestService(registry, store, client, pull_max_pages=1, pull_page_limit=2)
+            await ingest.sync_service(record)
+
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "0"
+        await feed.add_status_event({"task_id": "task", "event_id": "6", "status": "processing"})
+        with pytest.raises(ConnectError):
+            await sync()
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "0"
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "5"
+        assert requests == [None, None, "4", "4", "2"]
+        await sync()
+        assert await store.get_pull_cursor(record.service_id) == "6"
+        items = (await store.list_service_events(record.service_id)).items
+        assert sorted(item.event_id for item in items) == list("123456")
 
 
 @pytest.mark.asyncio
@@ -488,7 +652,13 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
     for field in ("environment", "status", "health", "tag"):
         assert (await service.search_services(filters.model_copy(update={field: "missing"}))).count == 0
     text_page = await service.search_services(StudioServiceSearchQuery(query="pay", tag=" "))
-    assert text_page.items[0].matched_fields == ["name", "tags"]
+    assert text_page.count == 8
+    for item in text_page.items:
+        assert item.matched_fields == (["name", "tags"] if item.service_id == "f" else ["tags"])
+    tag_page = await service.search_services(StudioServiceSearchQuery(query="CRI pay"))
+    assert tag_page.count == 8
+    assert all(item.matched_fields == ["tags"] for item in tag_page.items)
+    assert (await service.search_services(StudioServiceSearchQuery(query="ritical"))).count == 0
 
     for cursor in (
         _encode_cursor({"name": "stale", "service_id": first.items[-1].service_id}),
@@ -586,6 +756,64 @@ async def test_postgres_search_bulk_loads_and_deletes_task_projections(database:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace_owner", [False, True])
+async def test_notification_redis_lease_renews_or_stops_on_lost_ownership(redis, replace_owner):
+    from redis.exceptions import LockNotOwnedError
+    from test_failed_task_notifications import make_notification_service
+
+    service = make_notification_service()
+    service.redis = redis
+    service.email_client = AsyncMock()
+    key = f"{service.config.redis_prefix}:batch:lock"
+    lease = redis.lock(key, timeout=1, blocking=False)
+    renewed = asyncio.Event()
+    reacquire = lease.reacquire
+
+    async def renew():
+        await reacquire()
+        renewed.set()
+
+    async def scan(**kwargs):
+        assert await lease.owned()
+        if replace_owner:
+            await redis.set(key, "successor", ex=30)
+        await renewed.wait()
+        return {"items": [{"service_id": "svc", "failure_id": "one"}]}
+
+    service.federation_service.list_failed_tasks = scan
+    async with asyncio.timeout(5):
+        with patch.object(redis, "lock", return_value=lease), patch.object(lease, "reacquire", renew):
+            if replace_owner:
+                with pytest.RaisesGroup(LockNotOwnedError):
+                    await service.notify_new_failed_tasks()
+                assert await redis.get(key) == b"successor"
+                service.email_client.send.assert_not_awaited()
+            else:
+                assert await service.notify_new_failed_tasks() == 1
+                assert not await redis.exists(key)
+                service.email_client.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_notification_restart_drops_delivered_batch_before_new_wait_window(database, redis):
+    from test_failed_task_notifications import make_notification_service
+
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    delivered = {"service_id": "svc", "failure_id": "sent"}
+    await history.save_pending({"started_at": "2000-01-01T00:00:00Z", "items": [delivered]})
+    await history.mark_notified("svc", "sent", delivered)
+    service = make_notification_service(batch_wait_seconds=300)
+    service.history_store = history
+    service.redis = redis
+    service.email_client = AsyncMock()
+    assert await service.notify_new_failed_tasks() == 0
+    service.email_client.send.assert_not_awaited()
+    pending = await history.load_pending()
+    assert [item["failure_id"] for item in pending["items"]] == ["failure-1"]
+    assert datetime.fromisoformat(pending["started_at"]) > datetime.now(UTC) - timedelta(seconds=300)
+
+
+@pytest.mark.asyncio
 async def test_search_health_members_settings_notifications_and_coordination(
     database: StudioDatabase, redis: Redis
 ) -> None:
@@ -660,15 +888,7 @@ async def test_search_health_members_settings_notifications_and_coordination(
         admin_object_ids=("admin-1",),
     )
     auth = HybridStudioAuthStore(database, redis, prefix="studio:auth")
-    empty_config = StudioEntraConfig(
-        application_id="app",
-        tenant_id="tenant",
-        issuer="http://127.0.0.1/tenant/v2.0",
-        discovery_url="http://127.0.0.1/.well-known/openid-configuration",
-        redirect_uri="http://127.0.0.1/callback",
-        private_key_path="/tmp/key",
-        certificate_path="/tmp/cert",
-    )
+    empty_config = replace(config, admin_emails=(), admin_object_ids=())
     with pytest.raises(RuntimeError, match="no active administrator"):
         await auth.initialize(empty_config)
     await auth.initialize(config)
@@ -685,6 +905,8 @@ async def test_search_health_members_settings_notifications_and_coordination(
         config,
     )
     assert signed_in_again.email == "admin2@example.test"
+    assert signed_in_again.created_at == admin.created_at
+    assert signed_in_again.role is StudioRole.ADMIN and signed_in_again.status is StudioMemberStatus.ACTIVE
     assert await auth.get_member(admin.user_id) == signed_in_again
     assert await auth.get_member("missing") is None
     assert [item.user_id for item in await auth.list_members()] == [admin.user_id, pending.user_id]
@@ -704,17 +926,7 @@ async def test_search_health_members_settings_notifications_and_coordination(
         await auth.update_member("missing", StudioUserUpdate(), actor_user_id=admin.user_id)
     second_admin = await auth.upsert_login(
         {"oid": "admin-2", "tid": "tenant", "email": "second@example.test", "name": "Second"},
-        StudioEntraConfig(
-            application_id="app",
-            tenant_id="tenant",
-            issuer="http://127.0.0.1/tenant/v2.0",
-            discovery_url="http://127.0.0.1/.well-known/openid-configuration",
-            redirect_uri="http://127.0.0.1/callback",
-            private_key_path="/tmp/key",
-            certificate_path="/tmp/cert",
-            admin_emails=("second@example.test",),
-            admin_object_ids=("admin-2",),
-        ),
+        replace(config, admin_emails=("second@example.test",), admin_object_ids=("admin-2",)),
     )
     await auth.update_member(
         second_admin.user_id,
@@ -727,6 +939,13 @@ async def test_search_health_members_settings_notifications_and_coordination(
             StudioUserUpdate(role=StudioRole.READONLY),
             actor_user_id=pending.user_id,
         )
+
+    await auth.update_member(
+        pending.user_id, StudioUserUpdate(status=StudioMemberStatus.BLOCKED), actor_user_id=admin.user_id
+    )
+    blocked = await auth.upsert_login({"oid": "user-1", "tid": "tenant", "email": "changed@example.test"}, config)
+    assert blocked.status is StudioMemberStatus.BLOCKED and blocked.created_at == pending.created_at
+    assert await auth.get_member(pending.user_id) == blocked
 
     transaction = _LoginTransaction(state="state", nonce="nonce", code_verifier="verifier", return_to="/")
     await auth.save_login("login", transaction, 60)
@@ -777,6 +996,33 @@ async def test_search_health_members_settings_notifications_and_coordination(
             checked.set()
 
     assert await asyncio.gather(first(), second()) == [True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_concurrent_email_patches_preserve_omitted_fields(database, monkeypatch, existing):
+    from contextlib import asynccontextmanager
+
+    settings = PostgresFailedTaskEmailSettingsStore(database, default_enabled=True)
+    if existing:
+        await settings.update(enabled=True, batch_wait_seconds=5)
+    # Both callers must reach the write transaction before either can commit.
+    ready = asyncio.Barrier(2)
+    transaction = database.transaction
+
+    @asynccontextmanager
+    async def simultaneous_writes():
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        async with transaction() as session:
+            yield session
+
+    monkeypatch.setattr(database, "transaction", simultaneous_writes)
+    await asyncio.gather(settings.update(enabled=False), settings.update(batch_wait_seconds=30))
+    saved = await settings.get()
+    assert not saved.enabled and saved.batch_wait_seconds == 30
+    async with database.sessions() as session:
+        latest = await session.scalar(select(audit_log.c.details).order_by(audit_log.c.id.desc()).limit(1))
+    assert latest == {"enabled": False, "batch_wait_seconds": 30}
 
 
 @pytest.mark.asyncio
@@ -856,6 +1102,211 @@ async def test_upstream_failed_task_mutations_record_requested_and_outcome(datab
     ]
     assert {row["target_id"] for row in rows} == {"svc:failure"}
     assert rows[0]["details"]["operation_id"] == rows[1]["details"]["operation_id"]
+
+
+@pytest.mark.asyncio
+async def test_backfill_distinguishes_notification_pairs_and_rejects_ambiguous_legacy_keys(
+    database: StudioDatabase, redis: Redis
+) -> None:
+    for service_id in ("team", "team:payments"):
+        record = service_record(service_id, base_url=f"https://{service_id.replace(':', '-')}.example.test")
+        await redis.sadd("studio:services:all", service_id)
+        await redis.set(f"studio:services:by-id:{service_id}", record.model_dump_json())
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    prefix = "studio:failed_task_email"
+    legacy = f"{prefix}:notified:team:payments:failure:2"
+    malformed = f'{prefix}:notified-v2:["team",42]'
+    delivered = "2026-08-19T12:00:00Z"
+    await redis.set(legacy, delivered)
+    await redis.set(malformed, delivered)
+    pairs = [("team:payments", "failure:2"), ("team", "payments:failure:2")]
+    for pair in pairs:
+        await redis.set(f"{prefix}:notified-v2:{json.dumps(pair, separators=(',', ':'))}", delivered)
+
+    snapshot = await backfill.snapshot()
+    assert snapshot.invalid == sorted([legacy, malformed])
+    assert sorted(snapshot.notification_deliveries) == sorted((s, f, delivered) for s, f in pairs)
+    with pytest.raises(RuntimeError, match="malformed records"):
+        await backfill.run()
+    await redis.delete(legacy, malformed)
+    # A still-retained, uniquely attributable old marker must not replace an exact delivery.
+    await redis.set(f"{prefix}:notified:team:failure:1", "2026-08-18T12:00:00Z", ex=60)
+    await redis.set(f'{prefix}:notified-v2:["team","failure:1"]', delivered)
+    snapshot = await backfill.snapshot()
+    assert len(snapshot.notification_deliveries) == 3
+    assert ("team", "failure:1", delivered) in snapshot.notification_deliveries
+    assert ("team", "failure:1") not in snapshot.delivery_expires_at
+    assert (await backfill.run())["status"] == "imported"
+    assert (await backfill.run())["status"] == "already_imported"
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    for pair in pairs:
+        assert await history.is_notified(*pair)
+
+
+@pytest.mark.asyncio
+async def test_redis_backfill_cli_uses_only_configured_prefixes(database: StudioDatabase, redis: Redis) -> None:
+    prefixes = backfill_module.BackfillPrefixes(
+        registry="old:registry", events="old*:events", health="old?:health", search="old[1]:search"
+    )
+    record = service_record()
+    await redis.sadd(f"{prefixes.registry}:all", record.service_id)
+    await redis.set(f"{prefixes.registry}:by-id:{record.service_id}", record.model_dump_json())
+    await redis.set(f"{prefixes.events}:pull-cursor:payments-api", "cursor-1")
+    await redis.set(f"{prefixes.health}:payments-api", health_document().model_dump_json())
+    task = StudioTaskSearchDocument(
+        service_id=record.service_id,
+        service_name=record.name,
+        environment=record.environment,
+        task_id="task-1",
+        detail_path="/studio/tasks/payments-api/task-1",
+    )
+    await redis.set(f"{prefixes.search}:task:doc:{task.document_id}", task.model_dump_json())
+    await redis.sadd("studio:services:all", "unrelated")
+    for namespace in ("studio", "old1"):
+        await redis.set(f"{namespace}:events:event:broken", "not-json")
+        await redis.set(f"{namespace}:health:broken", "not-json")
+        await redis.set(f"{namespace}:search:task:doc:broken", "not-json")
+
+    async def migrate(*flags: str) -> dict[str, Any]:
+        process = await asyncio.create_subprocess_exec(
+            Path(sys.executable).with_name("relayna-studio-migrate-redis"),
+            "--redis-url",
+            REDIS_URL,
+            "--database-url",
+            DATABASE_URL,
+            *flags,
+            env={
+                "RELAYNA_STUDIO_REGISTRY_PREFIX": f" {prefixes.registry} ",
+                "RELAYNA_STUDIO_EVENT_STORE_PREFIX": prefixes.events,
+                "RELAYNA_STUDIO_HEALTH_STORE_PREFIX": prefixes.health,
+                "RELAYNA_STUDIO_TASK_SEARCH_INDEX_PREFIX": prefixes.search,
+            },
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        assert process.returncode == 0, stderr.decode()
+        return json.loads(stdout)
+
+    expected = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL, prefixes=prefixes)
+    validated = await migrate("--validate-only")
+    assert validated["status"] == "validated"
+    assert validated["source_fingerprint"] == expected.source_fingerprint
+    for family in ("services", "pull_cursors", "health", "task_projections"):
+        assert validated["counts"][family] == 1
+    async with database.sessions() as session:
+        assert await session.scalar(select(migration_imports)) is None
+        assert await session.scalar(select(services)) is None
+    assert await migrate() == {**validated, "status": "imported"}
+    async with database.sessions() as session:
+        assert (await session.scalars(select(services.c.service_id))).all() == [record.service_id]
+    assert await redis.sismember("studio:services:all", "unrelated")
+
+
+@pytest.mark.asyncio
+async def test_redis_backfill_serializes_concurrent_imports(
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    await redis.set("studio:events:pull-cursor:payments-api", "cursor-1")
+    barrier = asyncio.Barrier(2)
+    execute = AsyncSession.execute
+
+    async def synchronize_inserts(session, statement, *args, **kwargs):
+        if getattr(statement, "is_insert", False) and statement.table is migration_imports:
+            await asyncio.wait_for(barrier.wait(), timeout=10)
+        return await execute(session, statement, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(AsyncSession, "execute", synchronize_inserts)
+        results = await asyncio.gather(backfill.run(), backfill.run())
+    assert sorted(item["status"] for item in results) == ["already_imported", "imported"]
+    async with database.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(audit_log)) == 1
+    await redis.set("studio:events:pull-cursor:payments-api", "changed")
+    with pytest.raises(RuntimeError, match="source changed"):
+        await backfill.run()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["notified:payments-api:failure:{}", 'notified-v2:["payments-api","failure:{}"]'])
+async def test_redis_backfill_preserves_notification_expiry_and_skips_disappeared_markers(
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch, marker: str
+) -> None:
+    await redis.set("studio:events:pull-cursor:payments-api", "cursor-1")
+    prefixes = backfill_module.BackfillPrefixes(notifications="old[1]:email")
+    keys = {name: f"{prefixes.notifications}:{marker.format(name)}" for name in ("retained", "expired", "raced")}
+    delivered_at = "2026-08-19T12:00:00Z"
+    await redis.set(f"old1:email:{marker.format('unrelated')}", delivered_at)
+    await redis.set(f"{prefixes.notifications}:notified:payments-api:failure:retained", "2026-08-18T12:00:00Z", ex=60)
+    for key in keys.values():
+        await redis.set(key, delivered_at, ex=300)
+    get = redis.get
+
+    async def expire_during_read(key):
+        if key == keys["expired"]:
+            await redis.delete(key)
+        payload = await get(key)
+        if key == keys["raced"]:
+            await redis.delete(key)
+        return payload
+
+    monkeypatch.setattr(redis, "get", expire_during_read)
+    result = await RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL, prefixes=prefixes).run()
+    assert result["counts"]["notification_deliveries"] == 1
+    async with database.sessions() as session:
+        row = (await session.execute(select(notification_deliveries))).one()
+    assert (row.service_id, row.failure_id) == ("payments-api", "failure:retained")
+    assert row.delivered_at == _dt(delivered_at)
+    assert abs((row.dedupe_expires_at - datetime.now(UTC)).total_seconds() - await redis.ttl(keys["retained"])) < 2
+
+
+@pytest.mark.asyncio
+async def test_redis_backfill_uses_ingestion_order_and_per_key_expiry_with_stale_history(
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for dedupe, second in (("older", 1), ("newer", 2)):
+        event = {
+            **event_envelope(event_id=dedupe).model_dump(mode="json")["event"],
+            "service_id": "payments-api",
+            "ingest_method": "push",
+            "dedupe_key": dedupe,
+            "ingested_at": f"2026-08-19T12:00:0{second}Z",
+        }
+        await redis.set(f"studio:events:event:{dedupe}", json.dumps(event), ex=300)
+    history = "studio:events:service:payments-api:history"
+    await redis.rpush(history, "newer", "expired")
+    await redis.rpush("studio:events:task:payments-api:task-1:history", "newer")
+    scan_iter = redis.scan_iter
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(redis, "pttl", AsyncMock(return_value=300_000))
+
+    async def scan_newest_first(*, match):
+        nonlocal clock
+        if match == "studio:events:event:*":
+            yield b"studio:events:event:newer"
+            clock += timedelta(minutes=10)
+            yield b"studio:events:event:older"
+        else:
+            async for key in scan_iter(match=match):
+                yield key
+
+    monkeypatch.setattr(redis, "scan_iter", scan_newest_first)
+    monkeypatch.setattr(backfill_module, "_utcnow", lambda: clock)
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    result = await backfill.run()
+    assert result["counts"]["invalid"] == 0
+    assert result["stale_history_references"] == [f"{history}->missing:expired"]
+    async with database.sessions() as session:
+        expiry = await session.scalar(select(events.c.expires_at).where(events.c.dedupe_key == "older"))
+    assert expiry == clock + timedelta(minutes=5)
+    store = PostgresStudioEventStore(database, redis, ttl_seconds=300, history_maxlen=1, task_index_ttl_seconds=300)
+    service_page = await store.list_service_events("payments-api")
+    assert [item.dedupe_key for item in service_page.items] == ["newer"]
+    assert (await store.list_task_events("payments-api", "task-1")).items == service_page.items
+    await redis.set("studio:events:event:newer", "bad-json")
+    with pytest.raises(RuntimeError, match="malformed records.*studio:events:event:newer"):
+        await backfill.run(validate_only=True)
 
 
 @pytest.mark.asyncio
@@ -992,30 +1443,26 @@ async def test_redis_backfill_rejects_invalid_and_retains_deleted_service_histor
     await redis.set("studio:failed_task_email:settings", "not-json")
     await redis.set("studio:failed_task_email:pending", "[]")
     backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
-    original_ttl = redis.ttl
+    original_ttl = redis.pttl
 
     async def expired_during_snapshot(_key: str) -> int:
         return -2
 
-    monkeypatch.setattr(redis, "ttl", expired_during_snapshot)
+    monkeypatch.setattr(redis, "pttl", expired_during_snapshot)
     snapshot = await backfill.snapshot()
-    monkeypatch.setattr(redis, "ttl", original_ttl)
+    monkeypatch.setattr(redis, "pttl", original_ttl)
     assert len(snapshot.invalid) >= 7
+    assert "studio:events:event:valid" in snapshot.invalid
+    assert not snapshot.events
+    restored = await backfill.snapshot()
+    assert restored.event_expires_at == {valid_event["dedupe_key"]: None}
     with pytest.raises(RuntimeError, match="malformed records"):
         await backfill.run()
     allowed = await backfill.run(validate_only=True, allow_invalid=True)
     assert allowed["counts"]["invalid"] >= 7
 
     await redis.flushdb()
-    orphan_event = event_envelope().model_dump(mode="json")
-    orphan_event = {
-        "service_id": "missing-service",
-        "ingest_method": "push",
-        "ingested_at": "2026-08-19T12:00:00Z",
-        "dedupe_key": "missing:status:event-1",
-        "out_of_order": False,
-        **orphan_event["event"],
-    }
+    orphan_event = valid_event | {"dedupe_key": "missing:status:event-1"}
     await redis.set("studio:events:event:orphan", json.dumps(orphan_event))
     await redis.set("studio:health:missing-service", health_document().model_dump_json())
     task = StudioTaskSearchDocument(
@@ -1089,6 +1536,7 @@ async def test_all_periodic_workers_run_under_database_coordination(database: St
     notification_service.notify_new_failed_tasks.assert_awaited()
 
 
+@pytest.mark.usefixtures("database")
 def test_real_app_lifecycle_probes_audit_and_restart_persistence() -> None:
     app = create_studio_app(
         redis_url=REDIS_URL,
@@ -1175,8 +1623,6 @@ def test_lifespan_cancels_stuck_background_tasks(monkeypatch: pytest.MonkeyPatch
         runtime.failed_task_email_task = asyncio.create_task(stuck())
         runtime.outbox_relay_task = asyncio.create_task(stuck())
 
-    original_wait_for = studio_app_module.asyncio.wait_for
-
     async def immediate_timeout(*_args: Any, **_kwargs: Any) -> None:
         raise TimeoutError
 
@@ -1184,7 +1630,40 @@ def test_lifespan_cancels_stuck_background_tasks(monkeypatch: pytest.MonkeyPatch
         assert client.portal is not None
         client.portal.call(install_stuck_tasks)
         monkeypatch.setattr(studio_app_module.asyncio, "wait_for", immediate_timeout)
-    monkeypatch.setattr(studio_app_module.asyncio, "wait_for", original_wait_for)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_lifespan_closes_remaining_resources_after_shutdown_failure(monkeypatch, close_fails):
+    from contextlib import nullcontext
+
+    app = create_studio_app(
+        redis_url=REDIS_URL,
+        database_url=DATABASE_URL,
+        pull_sync_interval_seconds=None,
+        health_refresh_interval_seconds=None,
+        retention_prune_interval_seconds=None,
+    )
+    with pytest.raises(RuntimeError, match="client close failed") if close_fails else nullcontext():
+        async with app.router.lifespan_context(app):
+            runtime = get_studio_runtime(app)
+            if not close_fails:
+                runtime.pull_sync_task = asyncio.create_task(asyncio.sleep(60))
+                runtime.pull_sync_task.cancel()
+            close_redis = AsyncMock(wraps=runtime.redis.aclose)
+            dispose = AsyncMock(wraps=runtime.database.dispose)
+            monkeypatch.setattr(runtime.redis, "aclose", close_redis)
+            monkeypatch.setattr(runtime.database, "dispose", dispose)
+            if close_fails:
+                await runtime.http_client.aclose()
+                monkeypatch.setattr(
+                    runtime.http_client, "aclose", AsyncMock(side_effect=RuntimeError("client close failed"))
+                )
+    assert runtime.pull_sync_task is runtime.outbox_relay_task is None
+    assert all(client.is_closed for client in runtime._provider_http_clients)
+    close_redis.assert_awaited_once()
+    dispose.assert_awaited_once()
+    assert not hasattr(app.state, "studio")
 
 
 @pytest.mark.asyncio
@@ -1271,11 +1750,17 @@ async def test_database_configuration_and_schema_failures() -> None:
         await database.check_ready()
         await database.check_schema()
         async with database.engine.begin() as connection:
+            revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
             await connection.execute(text("UPDATE alembic_version SET version_num = 'wrong'"))
-        with pytest.raises(RuntimeError, match="expected 0003_recovery"):
-            await database.check_schema()
+        try:
+            with pytest.raises(RuntimeError, match="expected 0003_recovery"):
+                await database.check_schema()
+        finally:
+            async with database.engine.begin() as connection:
+                await connection.execute(
+                    text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision}
+                )
         async with database.engine.begin() as connection:
-            await connection.execute(text("UPDATE alembic_version SET version_num = '0003_recovery'"))
             await connection.execute(text("ALTER TABLE alembic_version RENAME TO alembic_version_hidden"))
         try:
             with pytest.raises(RuntimeError, match="schema is missing"):
@@ -1317,14 +1802,10 @@ async def test_database_task_search_keyset_survives_deleted_boundary(database: S
 
 
 @pytest.mark.asyncio
-async def test_load_test_actions_audit_actor_and_outcome(
-    database: StudioDatabase, redis: Redis, monkeypatch, tmp_path
-) -> None:
+async def test_load_test_actions_audit_actor_and_outcome(database: StudioDatabase, redis: Redis, monkeypatch) -> None:
     from pathlib import Path
-    from types import SimpleNamespace
 
     import httpx
-    from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
     from relayna_studio.load_testing import _create_load_testing_router
 
     profiles = Path(__file__).resolve().parents[3] / "docs/examples/studio-chamber-profiles.json"
@@ -1391,15 +1872,16 @@ async def test_imported_profiles_are_durable_scoped_and_idempotent(database):
     from fastapi import HTTPException
     from relayna_studio._profile_import import _ProfileStore
 
-    await PostgresServiceRegistryStore(database).create(service_record())
+    service = service_record()
+    await PostgresServiceRegistryStore(database).create(service)
     store = _ProfileStore(database)
     profile = {"id": "chamber-test", "name": "Imported", "max_vus": 8}
-    await store.save("payments-api", "production", profile)
-    await store.save("payments-api", "production", profile)
+    await store.save("payments-api", "production", profile, expected_base_url=service.base_url)
+    await store.save("payments-api", "production", profile, expected_base_url=service.base_url)
     assert await _ProfileStore(database).get_profiles("payments-api", "production") == [profile]
     assert await store.get_profiles("payments-api", "staging") == []
     with pytest.raises(HTTPException) as error:
-        await store.save("payments-api", "production", {**profile, "max_vus": 9})
+        await store.save("payments-api", "production", {**profile, "max_vus": 9}, expected_base_url=service.base_url)
     assert error.value.status_code == 409
     await store.remove("payments-api", "staging", "chamber-test")
     assert await store.get_profiles("payments-api", "production") == [profile]
@@ -1408,9 +1890,28 @@ async def test_imported_profiles_are_durable_scoped_and_idempotent(database):
 
 
 @pytest.mark.asyncio
-async def test_profile_mutations_audit_without_request_values(database):
-    from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
+async def test_profile_import_checks_preview_url_under_service_lock(database):
+    from fastapi import HTTPException
+    from relayna_studio._profile_import import _ProfileStore
 
+    registry = PostgresServiceRegistryStore(database)
+    reviewed = service_record()
+    await registry.create(reviewed)
+    replacement = service_record(base_url="https://replacement.example.test")
+    await registry.update(reviewed.service_id, replacement)
+
+    store = _ProfileStore(database)
+    profile = {"id": "chamber-test"}
+    with pytest.raises(HTTPException) as stale:
+        await store.save(reviewed.service_id, reviewed.environment, profile, expected_base_url=reviewed.base_url)
+    assert stale.value.status_code == 409
+    assert await store.get_profiles(reviewed.service_id, reviewed.environment) == []
+    await store.save(reviewed.service_id, reviewed.environment, profile, expected_base_url=replacement.base_url)
+    assert await store.get_profiles(reviewed.service_id, reviewed.environment) == [profile]
+
+
+@pytest.mark.asyncio
+async def test_profile_mutations_audit_without_request_values(database):
     app = FastAPI()
     path = "/studio/services/payments-api/load-tests/profile-import"
 
@@ -1454,25 +1955,46 @@ async def test_service_deletion_revokes_profiles_before_id_reuse(database):
     await registry.create(other)
     store = _ProfileStore(database)
     profile = {"id": "chamber-old-target", "name": "Old approved target"}
-    await store.save(original.service_id, original.environment, profile)
-    await store.save(other.service_id, other.environment, profile)
+    await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
+    await store.save(other.service_id, other.environment, profile, expected_base_url=other.base_url)
     await registry.delete(original.service_id)
     assert await store.get_profiles(original.service_id, original.environment) == []
     with pytest.raises(HTTPException) as stale:
-        await store.save(original.service_id, original.environment, profile)
+        await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
     assert stale.value.status_code == 409
     await registry.create(original)
     assert await store.get_profiles(original.service_id, original.environment) == []
     assert await store.get_profiles(other.service_id, other.environment) == [profile]
     # A new explicit import after registration is supported.
-    await store.save(original.service_id, original.environment, profile)
+    await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
     assert await store.get_profiles(original.service_id, original.environment) == [profile]
 
 
 @pytest.mark.asyncio
-async def test_chamber_mutations_audit_actor_and_outcome_without_credentials(database):
-    from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
+@pytest.mark.parametrize("resource,operation,status", [("runs", "archive", 200), ("jobs", "cleanup-verified", 403)])
+async def test_chamber_audit_preserves_long_ids_in_path(database, resource, operation, status):
+    app = FastAPI()
+    path = f"/studio/services/payments-api/load-tests/chamber/{resource}/{'x' * 200}/{operation}"
 
+    @app.post(path, status_code=status)
+    async def mutate():
+        return {}
+
+    app.add_middleware(StudioMutationAuditMiddleware, database=database)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://studio.test") as client:
+        assert (await client.post(path)).status_code == status
+    async with database.sessions() as session:
+        rows = (await session.execute(select(audit_log).order_by(audit_log.c.id))).mappings().all()
+    outcome = "succeeded" if status == 200 else "failed"
+    assert [row["action"] for row in rows] == [
+        f"chamber.{resource}.{operation}.requested",
+        f"chamber.{resource}.{operation}.{outcome}",
+    ]
+    assert {row["details"]["path"] for row in rows} == {path}
+
+
+@pytest.mark.asyncio
+async def test_chamber_mutations_audit_actor_and_outcome_without_credentials(database):
     app = FastAPI()
     path = "/studio/services/payments-api/load-tests/chamber/connection"
 
@@ -1683,10 +2205,7 @@ async def test_incident_read_snapshot_remains_consistent_during_split(database: 
 
 @pytest.mark.asyncio
 async def test_doctor_reads_retained_events_and_bounded_outbox_age(database: StudioDatabase, redis: Redis) -> None:
-    from types import SimpleNamespace
-
     from relayna_studio._doctor import _Doctor
-    from relayna_studio.database import PostgresStudioEventStore, outbox
 
     store = PostgresStudioEventStore(database, redis, history_maxlen=3)
     registry = PostgresServiceRegistryStore(database)
@@ -1906,7 +2425,9 @@ async def test_contention_capability_refresh_skips_task_writes_and_locked_rows(d
         )
         with _contention_queries(database) as queries:
             refreshed = await asyncio.wait_for(
-                registry.store_capability_document("payments-api", capabilities, mark_healthy=True),
+                registry.store_capability_document(
+                    await registry.get_service("payments-api"), capabilities, mark_healthy=True
+                ),
                 timeout=2,
             )
     assert refreshed.capabilities == capabilities.model_dump(mode="json")
@@ -2050,6 +2571,17 @@ async def test_contention_coordinator_holds_lock_without_open_transaction(databa
         )
 
 
+async def _assert_no_advisory_locks(database: StudioDatabase) -> None:
+    async with database.sessions() as session:
+        count = await session.scalar(
+            text("""
+            SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+            WHERE a.datname = current_database() AND l.locktype = 'advisory'
+        """)
+        )
+    assert count == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_mode", ["exception", "cancel", "unlock_failure"])
 async def test_contention_coordinator_releases_session_lock_on_every_exit(database: StudioDatabase, exit_mode):
@@ -2084,14 +2616,7 @@ async def test_contention_coordinator_releases_session_lock_on_every_exit(databa
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-    async with database.sessions() as session:
-        count = await session.scalar(
-            text("""
-            SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-            WHERE a.datname = current_database() AND l.locktype = 'advisory'
-        """)
-        )
-    assert count == 0
+    await _assert_no_advisory_locks(database)
     assert database.engine.pool.checkedout() == 0
 
 
@@ -2108,16 +2633,7 @@ async def test_contention_coordinator_discards_uncertain_lock_acquisition(databa
                 pytest.fail("Worker must not run when lock acquisition fails")
     finally:
         sqlalchemy_event.remove(database.engine.sync_engine, "after_cursor_execute", fail_after_acquire)
-    async with database.sessions() as session:
-        assert (
-            await session.scalar(
-                text("""
-                SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-                WHERE a.datname = current_database() AND l.locktype = 'advisory'
-            """)
-            )
-            == 0
-        )
+    await _assert_no_advisory_locks(database)
 
 
 @pytest.mark.asyncio

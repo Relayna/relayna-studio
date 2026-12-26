@@ -7,7 +7,7 @@ import json
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict
 from redis.asyncio import Redis
+from redis.asyncio.client import Pipeline
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .audit_context import reset_actor_user_id, set_actor_user_id
@@ -180,27 +181,30 @@ class _Session:
         return cls(**payload)
 
 
-class StudioAuthStore:
-    _UPDATE_MEMBER_SCRIPT = """
-local current_raw = redis.call('GET', KEYS[1])
-if not current_raw then return 'NOT_FOUND' end
-local current = cjson.decode(current_raw)
-local next = cjson.decode(ARGV[1])
-local current_admin = current['role'] == 'admin' and current['status'] == 'active'
-local next_admin = next['role'] == 'admin' and next['status'] == 'active'
-if current_admin and not next_admin and redis.call('SCARD', KEYS[2]) <= 1 then
-  return 'LAST_ADMIN'
-end
-redis.call('SET', KEYS[1], ARGV[1])
-if next_admin then redis.call('SADD', KEYS[2], next['user_id'])
-else redis.call('SREM', KEYS[2], next['user_id']) end
-return 'OK'
-"""
-
+class _RedisSessions:
     def __init__(self, redis: Redis, *, prefix: str) -> None:
         self.redis = redis
         self.prefix = prefix.rstrip(":")
 
+    async def save_login(self, raw_token: str, transaction: _LoginTransaction, ttl: int) -> None:
+        await self.redis.set(f"{self.prefix}:login:{_token_digest(raw_token)}", transaction.dump(), ex=ttl, nx=True)
+
+    async def consume_login(self, raw_token: str) -> _LoginTransaction | None:
+        raw = await self.redis.getdel(f"{self.prefix}:login:{_token_digest(raw_token)}")
+        return _LoginTransaction.load(raw) if raw else None
+
+    async def save_session(self, raw_token: str, session: _Session, ttl: int) -> None:
+        await self.redis.set(f"{self.prefix}:session:{_token_digest(raw_token)}", session.dump(), ex=ttl)
+
+    async def get_session(self, raw_token: str) -> _Session | None:
+        raw = await self.redis.get(f"{self.prefix}:session:{_token_digest(raw_token)}")
+        return _Session.load(raw) if raw else None
+
+    async def delete_session(self, raw_token: str) -> None:
+        await self.redis.delete(f"{self.prefix}:session:{_token_digest(raw_token)}")
+
+
+class StudioAuthStore(_RedisSessions):
     def _member_key(self, user_id: str) -> str:
         return f"{self.prefix}:member:{user_id.lower()}"
 
@@ -220,45 +224,68 @@ return 'OK'
                 "RELAYNA_STUDIO_ENTRA_ADMIN_OBJECT_IDS for bootstrap."
             )
 
+    async def _write_member(self, user_id: str, change: Callable[[StudioMember | None], StudioMember]) -> StudioMember:
+        key = self._member_key(user_id)
+
+        async def write(pipe: Pipeline) -> StudioMember | None:
+            raw = await pipe.get(key)
+            current = StudioMember.model_validate_json(raw) if raw else None
+            member = change(current)
+            active_admin = member.role is StudioRole.ADMIN and member.status is StudioMemberStatus.ACTIVE
+            if (
+                not active_admin
+                and current is not None
+                and current.role is StudioRole.ADMIN
+                and current.status is StudioMemberStatus.ACTIVE
+                and await pipe.scard(self._active_admins_key) <= 1
+            ):
+                # Even a denial needs EXEC to validate the two reads against concurrent edits.
+                pipe.multi()
+                return None
+
+            pipe.multi()
+            pipe.set(key, member.model_dump_json())
+            pipe.sadd(self._members_key, member.user_id)
+            if active_admin:
+                pipe.sadd(self._active_admins_key, member.user_id)
+            else:
+                pipe.srem(self._active_admins_key, member.user_id)
+            return member
+
+        # Retry from fresh state if either this member or the last-admin count changes before EXEC.
+        result = await self.redis.transaction(write, key, self._active_admins_key, value_from_callable=True)
+        if result is None:
+            raise ValueError("At least one active administrator must remain.")
+        return result
+
     async def upsert_login(self, claims: dict[str, Any], config: StudioEntraConfig) -> StudioMember:
         object_id = str(claims["oid"]).strip().lower()
         tenant_id = str(claims["tid"]).strip().lower()
         user_id = f"{tenant_id}:{object_id}"
         email = str(claims["email"]).strip().lower()
-        now = _iso(_now())
-        key = self._member_key(user_id)
-        existing_raw = await self.redis.get(key)
-        if existing_raw:
-            existing = StudioMember.model_validate_json(existing_raw)
-            member = existing.model_copy(
-                update={
-                    "email": email,
-                    "display_name": str(claims.get("name") or email),
-                    "updated_at": now,
-                    "last_sign_in_at": now,
-                }
-            )
-        else:
+        display_name = str(claims.get("name") or email)
+
+        def login(existing: StudioMember | None) -> StudioMember:
+            now = _iso(_now())
+            if existing is not None:
+                return existing.model_copy(
+                    update={"email": email, "display_name": display_name, "updated_at": now, "last_sign_in_at": now}
+                )
             bootstrap = email in config.admin_emails and object_id in config.admin_object_ids
-            member = StudioMember(
+            return StudioMember(
                 user_id=user_id,
                 tenant_id=tenant_id,
                 object_id=object_id,
                 email=email,
-                display_name=str(claims.get("name") or email),
+                display_name=display_name,
                 role=StudioRole.ADMIN if bootstrap else StudioRole.READONLY,
                 status=StudioMemberStatus.ACTIVE if bootstrap else StudioMemberStatus.PENDING,
                 created_at=now,
                 updated_at=now,
                 last_sign_in_at=now,
             )
-        async with self.redis.pipeline(transaction=True) as pipeline:
-            pipeline.set(key, member.model_dump_json())
-            pipeline.sadd(self._members_key, user_id)
-            if member.role is StudioRole.ADMIN and member.status is StudioMemberStatus.ACTIVE:
-                pipeline.sadd(self._active_admins_key, user_id)
-            await pipeline.execute()
-        return member
+
+        return await self._write_member(user_id, login)
 
     async def get_member(self, user_id: str) -> StudioMember | None:
         raw = await self.redis.get(self._member_key(user_id))
@@ -281,53 +308,18 @@ return 'OK'
         *,
         actor_user_id: str,
     ) -> StudioMember:
-        current = await self.get_member(user_id)
-        if current is None:
-            raise KeyError(user_id)
-        next_member = current.model_copy(
-            update={
-                "role": update.role or current.role,
-                "status": update.status or current.status,
-                "updated_at": _iso(_now()),
-            }
-        )
-        if user_id == actor_user_id and (
-            next_member.role is not StudioRole.ADMIN or next_member.status is not StudioMemberStatus.ACTIVE
-        ):
-            raise ValueError("Administrators cannot demote or block themselves.")
-        result = await cast(
-            Awaitable[str | bytes],
-            self.redis.eval(
-                self._UPDATE_MEMBER_SCRIPT,
-                2,
-                self._member_key(user_id),
-                self._active_admins_key,
-                next_member.model_dump_json(),
-            ),
-        )
-        normalized = result.decode() if isinstance(result, bytes) else str(result)
-        if normalized == "LAST_ADMIN":
-            raise ValueError("At least one active administrator must remain.")
-        if normalized == "NOT_FOUND":
-            raise KeyError(user_id)
-        return next_member
+        def patch(current: StudioMember | None) -> StudioMember:
+            if current is None:
+                raise KeyError(user_id)
+            role = update.role or current.role
+            status = update.status or current.status
+            if current.user_id == actor_user_id and (
+                role is not StudioRole.ADMIN or status is not StudioMemberStatus.ACTIVE
+            ):
+                raise ValueError("Administrators cannot demote or block themselves.")
+            return current.model_copy(update={"role": role, "status": status, "updated_at": _iso(_now())})
 
-    async def save_login(self, raw_token: str, transaction: _LoginTransaction, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:login:{_token_digest(raw_token)}", transaction.dump(), ex=ttl, nx=True)
-
-    async def consume_login(self, raw_token: str) -> _LoginTransaction | None:
-        raw = await self.redis.getdel(f"{self.prefix}:login:{_token_digest(raw_token)}")
-        return _LoginTransaction.load(raw) if raw else None
-
-    async def save_session(self, raw_token: str, session: _Session, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:session:{_token_digest(raw_token)}", session.dump(), ex=ttl)
-
-    async def get_session(self, raw_token: str) -> _Session | None:
-        raw = await self.redis.get(f"{self.prefix}:session:{_token_digest(raw_token)}")
-        return _Session.load(raw) if raw else None
-
-    async def delete_session(self, raw_token: str) -> None:
-        await self.redis.delete(f"{self.prefix}:session:{_token_digest(raw_token)}")
+        return await self._write_member(user_id, patch)
 
 
 class StudioAuthService:
@@ -554,6 +546,7 @@ class StudioAuthMiddleware:
             return
         session, member = context
         scope.setdefault("state", {})["studio_member"] = member
+        mutating = method not in {"GET", "HEAD"}
         if session_limited:
             if method not in {"GET", "HEAD", "POST"}:
                 await JSONResponse({"detail": "Method not allowed."}, status_code=405)(scope, receive, send)
@@ -562,15 +555,11 @@ class StudioAuthMiddleware:
             response = JSONResponse({"detail": f"Studio account is {member.status.value}."}, status_code=403)
             await response(scope, receive, send)
             return
-        elif path.startswith("/studio/admin/") and member.role is not StudioRole.ADMIN:
+        elif (path.startswith("/studio/admin/") or mutating) and member.role is not StudioRole.ADMIN:
             response = JSONResponse({"detail": "Studio administrator access is required."}, status_code=403)
             await response(scope, receive, send)
             return
-        elif method not in {"GET", "HEAD", "OPTIONS"} and member.role is not StudioRole.ADMIN:
-            response = JSONResponse({"detail": "Studio administrator access is required."}, status_code=403)
-            await response(scope, receive, send)
-            return
-        if method not in {"GET", "HEAD", "OPTIONS"}:
+        if mutating:
             supplied = request.headers.get(CSRF_HEADER, "")
             if not supplied or not secrets.compare_digest(supplied, session.csrf_token):
                 await JSONResponse({"detail": "The Studio CSRF token is missing or invalid."}, status_code=403)(

@@ -66,6 +66,23 @@ export async function requestJson<T>(input: string, init?: RequestInit): Promise
   return request;
 }
 
+function apiErrorMessage(detail: unknown, status: number) {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    // FastAPI validation errors can also carry the submitted input and context.
+    const messages: string[] = [];
+    for (const issue of detail) {
+      if (typeof issue?.msg !== "string" || !issue.msg.trim()) continue;
+      const field = Array.isArray(issue.loc)
+        ? issue.loc.filter((part: unknown) => typeof part === "string" || typeof part === "number").join(".")
+        : "";
+      messages.push(field ? `${field}: ${issue.msg}` : issue.msg);
+    }
+    if (messages.length) return messages.join("\n");
+  }
+  return `Request failed with status ${status}.`;
+}
+
 async function performRequest<T>(input: string, init?: RequestInit): Promise<T> {
   const method = (init?.method || "GET").toUpperCase();
   let resolvedInit = init;
@@ -83,15 +100,24 @@ async function performRequest<T>(input: string, init?: RequestInit): Promise<T> 
   const timeout = window.setTimeout(() => controller.abort(new Error("Request timed out. Please retry.")), managedUpload ? 300_000 : 20_000);
   try {
     const response = await fetch(input, { ...resolvedInit, signal: controller.signal });
-    const payload = (await response.json().catch(() => null)) as { detail?: string; auth_mode?: string } | null;
     if (!response.ok) {
-      const message = payload?.detail || `Request failed with status ${response.status}.`;
+      const payload = (await response.json().catch(() => null)) as { detail?: unknown; auth_mode?: string } | null;
+      const message = apiErrorMessage(payload?.detail, response.status);
       window.dispatchEvent(
         new CustomEvent("relayna:api-error", { detail: { status: response.status, input, message, authMode: payload?.auth_mode } }),
       );
       throw new StudioApiError(message, response.status, payload?.auth_mode);
     }
-    return payload as T;
+    if (response.status === 204 && (method === "DELETE" || (method === "POST" && input === "/studio/auth/logout"))) {
+      return null as T;
+    }
+    try {
+      return await response.json();
+    } catch (error) {
+      // Native syntax errors can include a fragment of the response body.
+      if (error instanceof SyntaxError) throw new Error("Studio returned invalid JSON.");
+      throw error;
+    }
   } finally {
     window.clearTimeout(timeout);
     init?.signal?.removeEventListener("abort", abort);
@@ -99,7 +125,7 @@ async function performRequest<T>(input: string, init?: RequestInit): Promise<T> 
 }
 
 export async function fetchStudioSession() {
-  return requestJson<StudioSession>("/studio/auth/session");
+  return requestJson<StudioSession>("/studio/auth/session", { cache: "no-store" });
 }
 
 export async function logoutStudio() {
@@ -121,11 +147,29 @@ export async function updateStudioUser(
   });
 }
 
+function escapeDraftItem(value: string) {
+  return value.replace(/[\\,]/g, "\\$&");
+}
+
+function splitDraftItems(value: string) {
+  const items: string[] = [];
+  let item = "";
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === ",") {
+      items.push(item.trim());
+      item = "";
+    } else if (value[i] === "\\" && (value[i + 1] === "," || value[i + 1] === "\\")) {
+      item += value[++i];
+    } else {
+      item += value[i];
+    }
+  }
+  items.push(item.trim());
+  return items;
+}
+
 export function parseLabelPairs(value: string) {
-  return value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean)
+  return splitDraftItems(value)
     .reduce<Record<string, string>>((accumulator, item) => {
       const separatorIndex = item.indexOf("=");
       if (separatorIndex <= 0) {
@@ -144,7 +188,7 @@ export function parseLabelPairs(value: string) {
 export function formatLabelPairs(value: Record<string, string>) {
   return Object.entries(value)
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, itemValue]) => `${key}=${itemValue}`)
+    .map(([key, itemValue]) => escapeDraftItem(`${key}=${itemValue}`))
     .join(", ");
 }
 
@@ -177,7 +221,7 @@ export function serviceToDraft(service: ServiceRecord): ServiceDraft {
     name: service.name,
     base_url: service.base_url,
     environment: service.environment,
-    tags: service.tags.join(", "),
+    tags: service.tags.map(escapeDraftItem).join(", "),
     auth_mode: service.auth_mode,
     log_profile_id: service.log_config?.profile_id || "",
     log_provider: service.log_config?.provider || "",
@@ -208,7 +252,7 @@ export function serviceToDraft(service: ServiceRecord): ServiceDraft {
     metrics_pod_label: service.metrics_config?.pod_label || "pod",
     metrics_container_label: service.metrics_config?.container_label || "container",
     metrics_step_seconds: String(service.metrics_config?.step_seconds || 30),
-    metrics_task_window_padding_seconds: String(service.metrics_config?.task_window_padding_seconds || 120),
+    metrics_task_window_padding_seconds: String(service.metrics_config?.task_window_padding_seconds ?? 120),
     trace_profile_id: service.trace_config?.profile_id || "",
     trace_provider: service.trace_config?.provider || "",
     trace_base_url: service.trace_config?.base_url || "",
@@ -253,6 +297,7 @@ export function buildServicePayload(draft: ServiceDraft) {
       draft.metrics_service_selector_labels.trim() ||
       draft.metrics_runtime_service_label_value.trim(),
   );
+  const padding = Number(draft.metrics_task_window_padding_seconds.trim() || 120);
   const hasTraceConfig = Boolean(
     draft.trace_provider === "tempo" &&
       (draft.trace_base_url.trim() ||
@@ -266,10 +311,7 @@ export function buildServicePayload(draft: ServiceDraft) {
     name: draft.name.trim(),
     base_url: draft.base_url.trim(),
     environment: draft.environment.trim(),
-    tags: draft.tags
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean),
+    tags: splitDraftItems(draft.tags).filter(Boolean),
     auth_mode: draft.auth_mode.trim(),
     log_config: hasLogConfig
         ? {
@@ -301,7 +343,7 @@ export function buildServicePayload(draft: ServiceDraft) {
           pod_label: draft.metrics_pod_label.trim() || "pod",
           container_label: draft.metrics_container_label.trim() || "container",
           step_seconds: Number(draft.metrics_step_seconds) || 30,
-          task_window_padding_seconds: Number(draft.metrics_task_window_padding_seconds) || 120,
+          task_window_padding_seconds: Number.isFinite(padding) ? padding : 120,
         }
       : null,
     trace_config: hasTraceConfig
@@ -344,8 +386,9 @@ export async function updateService(serviceId: string, draft: ServiceDraft) {
       environment: payload.environment,
       tags: payload.tags,
       auth_mode: payload.auth_mode,
-      log_config: payload.log_config,
-      metrics_config: payload.metrics_config,
+      // Creation infers providers from form fields. On edit an empty selection means Disabled.
+      log_config: draft.log_provider ? payload.log_config : null,
+      metrics_config: draft.metrics_provider ? payload.metrics_config : null,
       trace_config: payload.trace_config,
     }),
   });
@@ -372,9 +415,17 @@ export async function runHealthCheck(serviceId: string) {
 }
 
 export async function deleteService(serviceId: string) {
-  return requestJson<Record<string, unknown>>(`/studio/services/${encodeURIComponent(serviceId)}`, {
+  await requestJson<null>(`/studio/services/${encodeURIComponent(serviceId)}`, {
     method: "DELETE",
   });
+}
+
+function setTrimmed<T>(params: URLSearchParams, query: T, keys: (keyof T & string)[]) {
+  for (const key of keys) {
+    const value = query[key];
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (trimmed) params.set(key, trimmed);
+  }
 }
 
 export async function fetchServiceEvents(
@@ -382,12 +433,7 @@ export async function fetchServiceEvents(
   query: { limit?: number; from?: string; to?: string } = {},
 ) {
   const params = new URLSearchParams({ limit: String(query.limit || 20) });
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+  setTrimmed(params, query, ["from", "to"]);
   return requestJson<StudioEventListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/events?${params.toString()}`,
   );
@@ -406,24 +452,7 @@ export async function fetchServiceLogs(
   query: { query?: string; level?: string; source?: string; pod?: string; limit?: number; from?: string; to?: string },
 ) {
   const params = new URLSearchParams({ limit: String(query.limit || 20) });
-  if (query.query?.trim()) {
-    params.set("query", query.query.trim());
-  }
-  if (query.level?.trim()) {
-    params.set("level", query.level.trim());
-  }
-  if (query.source?.trim()) {
-    params.set("source", query.source.trim());
-  }
-  if (query.pod?.trim()) {
-    params.set("pod", query.pod.trim());
-  }
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+  setTrimmed(params, query, ["query", "level", "source", "pod", "from", "to"]);
   return requestJson<StudioLogListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/logs?${params.toString()}`,
   );
@@ -444,74 +473,44 @@ export async function fetchTaskLogs(
   },
 ) {
   const params = new URLSearchParams({ limit: String(query.limit || 50) });
-  if (query.query?.trim()) {
-    params.set("query", query.query.trim());
-  }
-  if (query.level?.trim()) {
-    params.set("level", query.level.trim());
-  }
-  if (query.source?.trim()) {
-    params.set("source", query.source.trim());
-  }
-  if (query.pod?.trim()) {
-    params.set("pod", query.pod.trim());
-  }
-  if (query.correlation_id?.trim()) {
-    params.set("correlation_id", query.correlation_id.trim());
-  }
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+  setTrimmed(params, query, ["query", "level", "source", "pod", "correlation_id", "from", "to"]);
   return requestJson<StudioLogListResponse>(
     `/studio/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(taskId)}/logs?${params.toString()}`,
   );
 }
 
-function appendMetricsQuery(
-  params: URLSearchParams,
-  query: { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean },
-) {
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
+type MetricsQuery = { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean };
+
+function metricsSuffix(query: MetricsQuery) {
+  const params = new URLSearchParams();
+  setTrimmed(params, query, ["from", "to"]);
   if (query.step) {
     params.set("step", String(query.step));
   }
-  if (query.pod?.trim()) {
-    params.set("pod", query.pod.trim());
-  }
+  setTrimmed(params, query, ["pod"]);
   if (query.split_by_pod) {
     params.set("split_by_pod", "true");
   }
   for (const group of query.groups || []) {
     params.append("group", group);
   }
+  return params.size ? `?${params}` : "";
 }
 
 export async function fetchServiceMetrics(
   serviceId: string,
-  query: { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean } = {},
+  query: MetricsQuery = {},
 ) {
-  const params = new URLSearchParams();
-  appendMetricsQuery(params, query);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
+  const suffix = metricsSuffix(query);
   return requestJson<StudioMetricsResponse>(`/studio/services/${encodeURIComponent(serviceId)}/metrics${suffix}`);
 }
 
 export async function fetchTaskMetrics(
   serviceId: string,
   taskId: string,
-  query: { from?: string; to?: string; step?: number; groups?: StudioMetricGroup[]; pod?: string; split_by_pod?: boolean } = {},
+  query: MetricsQuery = {},
 ) {
-  const params = new URLSearchParams();
-  appendMetricsQuery(params, query);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
+  const suffix = metricsSuffix(query);
   return requestJson<StudioMetricsResponse>(
     `/studio/tasks/${encodeURIComponent(serviceId)}/${encodeURIComponent(taskId)}/metrics${suffix}`,
   );
@@ -538,54 +537,14 @@ export async function fetchTaskDetail(serviceId: string, taskId: string, join = 
 
 export async function searchTasks(query: StudioTaskSearchQuery) {
   const params = new URLSearchParams();
-  if (query.service_id?.trim()) {
-    params.set("service_id", query.service_id.trim());
-  }
-  if (query.task_id?.trim()) {
-    params.set("task_id", query.task_id.trim());
-  }
-  if (query.correlation_id?.trim()) {
-    params.set("correlation_id", query.correlation_id.trim());
-  }
-  if (query.status?.trim()) {
-    params.set("status", query.status.trim());
-  }
-  if (query.stage?.trim()) {
-    params.set("stage", query.stage.trim());
-  }
-  if (query.from?.trim()) {
-    params.set("from", query.from.trim());
-  }
-  if (query.to?.trim()) {
-    params.set("to", query.to.trim());
-  }
-  if (query.cursor?.trim()) {
-    params.set("cursor", query.cursor.trim());
-  }
+  setTrimmed(params, query, ["service_id", "task_id", "correlation_id", "status", "stage", "from", "to", "cursor"]);
   params.set("limit", String(query.limit || 50));
   return requestJson<StudioTaskSearchResponse>(`/studio/tasks/search?${params.toString()}`);
 }
 
 export async function searchServices(query: StudioServiceSearchQuery) {
   const params = new URLSearchParams();
-  if (query.query?.trim()) {
-    params.set("query", query.query.trim());
-  }
-  if (query.environment?.trim()) {
-    params.set("environment", query.environment.trim());
-  }
-  if (query.status?.trim()) {
-    params.set("status", query.status.trim());
-  }
-  if (query.health?.trim()) {
-    params.set("health", query.health.trim());
-  }
-  if (query.tag?.trim()) {
-    params.set("tag", query.tag.trim());
-  }
-  if (query.cursor?.trim()) {
-    params.set("cursor", query.cursor.trim());
-  }
+  setTrimmed(params, query, ["query", "environment", "status", "health", "tag", "cursor"]);
   params.set("limit", String(query.limit || 50));
   return requestJson<StudioServiceSearchResponse>(`/studio/services/search?${params.toString()}`);
 }
@@ -596,24 +555,7 @@ export async function fetchTopology(serviceId: string) {
 
 export async function fetchDlq(serviceId: string, state: DlqQueryState) {
   const params = new URLSearchParams({ limit: state.limit || "50" });
-  if (state.queue_name.trim()) {
-    params.set("queue_name", state.queue_name.trim());
-  }
-  if (state.task_id.trim()) {
-    params.set("task_id", state.task_id.trim());
-  }
-  if (state.reason.trim()) {
-    params.set("reason", state.reason.trim());
-  }
-  if (state.source_queue_name.trim()) {
-    params.set("source_queue_name", state.source_queue_name.trim());
-  }
-  if (state.state.trim()) {
-    params.set("state", state.state.trim());
-  }
-  if (state.cursor?.trim()) {
-    params.set("cursor", state.cursor.trim());
-  }
+  setTrimmed(params, state, ["queue_name", "task_id", "reason", "source_queue_name", "state", "cursor"]);
   return requestJson<DlqMessageListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/dlq/messages?${params.toString()}`,
   );
@@ -621,12 +563,7 @@ export async function fetchDlq(serviceId: string, state: DlqQueryState) {
 
 export async function fetchBrokerDlq(serviceId: string, state: Pick<DlqQueryState, "queue_name" | "task_id" | "limit">) {
   const params = new URLSearchParams({ limit: state.limit || "50" });
-  if (state.queue_name.trim()) {
-    params.set("queue_name", state.queue_name.trim());
-  }
-  if (state.task_id.trim()) {
-    params.set("task_id", state.task_id.trim());
-  }
+  setTrimmed(params, state, ["queue_name", "task_id"]);
   return requestJson<BrokerDlqMessageListResponse>(
     `/studio/services/${encodeURIComponent(serviceId)}/broker/dlq/messages?${params.toString()}`,
   );

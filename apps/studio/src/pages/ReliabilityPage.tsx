@@ -26,6 +26,8 @@ export function ReliabilityPage() {
   const scopedServices = services.filter((service) => !environment || service.environment === environment);
   const [data, setData] = useState<ReliabilityGoalList | null>(null);
   const [draft, setDraft] = useState(initial);
+  const draftService = scopedServices.find((service) => service.service_id === draft.service_id);
+  const scopeConfirmed = draft.runtime_scope_confirmed && draft.environment === draftService?.environment;
   const [receivers, setReceivers] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -53,9 +55,13 @@ export function ReliabilityPage() {
     event.preventDefault(); setBusy(true); setError(null);
     const current = version.current;
     try {
-      const service = scopedServices.find((item) => item.service_id === draft.service_id);
-      if (!service) throw new Error("Select a registered service in this environment.");
-      await createReliabilityGoal({ ...draft, environment: service.environment, receivers: receivers.split(",").map((value) => value.trim()).filter(Boolean) });
+      if (!draftService) throw new Error("Select a registered service in this environment.");
+      await createReliabilityGoal({
+        ...draft,
+        environment: draftService.environment,
+        runtime_scope_confirmed: scopeConfirmed,
+        receivers: receivers.split(",").map((value) => value.trim()).filter(Boolean),
+      });
       if (version.current === current) { setDraft({ ...initial, service_id: serviceId }); setReceivers(""); await load(); }
     } catch (failure) { if (version.current === current) setError(String(failure)); }
     finally { setBusy(false); }
@@ -63,6 +69,7 @@ export function ReliabilityPage() {
   async function inspect(id: string, action: "preview" | "export") {
     const current = version.current; setBusy(true); setError(null);
     if (action === "preview") setPreviews((previous) => { const next = { ...previous }; delete next[id]; return next; });
+    else setExported(null);
     try {
       if (action === "preview") {
         const result = await previewReliabilityGoal(id);
@@ -83,11 +90,11 @@ export function ReliabilityPage() {
     {!data && !error && <p role="status">Loading reliability goals…</p>}
     {data && <p className="reliability-status">{data.configured ? "Goal storage ready" : "PostgreSQL required"} · {data.webhook_configured ? "Webhook credential configured" : "Webhook credential missing"} · {data.email_configured ? "Email transport configured" : "Email transport missing"}. Delivery also requires shared email notifications to be enabled in Failed Tasks.</p>}
     {isAdmin && data?.configured && <SectionCard title="Define a goal" subtitle="Assign an owner and recipients for this service and environment."><form onSubmit={(event) => void create(event)} className="reliability-form">
-      <label>Registered service<select required style={inputStyle} value={draft.service_id} onChange={(event) => setDraft({ ...draft, service_id: event.target.value })}><option value="">Select a service</option>{scopedServices.filter((service) => service.status !== "disabled").map((service) => <option key={service.service_id} value={service.service_id}>{service.name} · {service.environment}</option>)}</select></label>
+      <label>Registered service<select required style={inputStyle} value={draft.service_id} onChange={(event) => setDraft({ ...draft, service_id: event.target.value, runtime_scope_confirmed: false })}><option value="">Select a service</option>{scopedServices.filter((service) => service.status !== "disabled").map((service) => <option key={service.service_id} value={service.service_id}>{service.name} · {service.environment}</option>)}</select></label>
       <label>Goal name<input required maxLength={120} style={inputStyle} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></label>
       <label>Owner<input required maxLength={120} style={inputStyle} value={draft.owner} onChange={(event) => setDraft({ ...draft, owner: event.target.value })} /></label>
       <label>Signal or objective<select style={inputStyle} value={draft.kind} onChange={(event) => { const kind = event.target.value as ReliabilityGoalKind; setDraft({ ...draft, kind, threshold: kinds[kind].threshold }); }} >{Object.entries(kinds).map(([kind, detail]) => <option key={kind} value={kind}>{detail.label}</option>)}</select></label>
-      <label className="reliability-form__wide"><span><input type="checkbox" checked={draft.runtime_scope_confirmed} onChange={(event) => setDraft({ ...draft, runtime_scope_confirmed: event.target.checked })} style={{ width: "auto" }} /> I confirm SDK runtime metrics in this datasource are isolated to the selected environment.</span></label>
+      <label className="reliability-form__wide"><span><input type="checkbox" disabled={!draftService} checked={scopeConfirmed} onChange={(event) => setDraft({ ...draft, environment: draftService?.environment || "", runtime_scope_confirmed: event.target.checked })} style={{ width: "auto" }} /> I confirm SDK runtime metrics in this datasource are isolated to the selected environment.</span></label>
       <p className="reliability-form__wide">{kinds[draft.kind].description}</p>
       {field(`Threshold (${kinds[draft.kind].unit})`, "threshold", 0.01, draft.kind === "completion_success" || draft.kind === "end_to_end_latency" ? 100 : 1e9)}
       {field("Window (seconds)", "window_seconds", 60, 2592000)}
@@ -97,7 +104,7 @@ export function ReliabilityPage() {
       <label>Recipient emails, comma separated<input required style={inputStyle} value={receivers} onChange={(event) => setReceivers(event.target.value)} /></label>
       <div className="reliability-form__wide"><button disabled={busy} style={primaryButtonStyle}>Save goal</button></div>
     </form></SectionCard>}
-    {data?.items.length === 0 && <EmptyState title="No goals in this scope" body="Create a service goal, verify its evidence, then deploy the exported rules through your existing monitoring workflow." />}
+    {data?.configured && data.items.length === 0 && <EmptyState title="No goals in this scope" body="Create a service goal, verify its evidence, then deploy the exported rules through your existing monitoring workflow." />}
     <div className="reliability-goals">{data?.items.map(({ goal, delivery }) => {
       const preview = previews[goal.id];
       return <SectionCard key={goal.id} title={goal.name} subtitle={`${goal.service_id} · ${goal.environment} · Owner: ${goal.owner}`}>

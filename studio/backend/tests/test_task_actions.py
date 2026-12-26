@@ -150,7 +150,11 @@ async def actions(monkeypatch):
 
         app.include_router(_task_action_router(federation, db))
         app.include_router(_task_action_router(federation, None), prefix="/no-db")
-        for prefix, override in (("same", {"token": "read-only"}), ("other", {"environment": "staging"})):
+        for prefix, override in (
+            ("same", {"token": "read-only"}),
+            ("other", {"environment": "staging"}),
+            ("cancel", {}),
+        ):
             entry = binding | {"token": "write-only", "actions": ["cancel"]} | override
             monkeypatch.setenv(SETTING, json.dumps({"reports": entry}))
             app.include_router(_task_action_router(federation, db), prefix="/" + prefix)
@@ -193,6 +197,27 @@ async def test_at_most_one_audited_dispatch(actions, action):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["approve", "deny"])
+async def test_changed_prompt_blocks_reviewed_decision_before_reservation(actions, action):
+    a = actions
+    preview = (await a.api.get(a.path + "?include_prompt=true")).json()
+    assert preview["question_prompt"] == "Proceed?"
+    body = a.body | {"action": action, "question_prompt": preview["question_prompt"]}
+    question = a.event["meta"]["interaction"]["question"]
+    question["prompt"] = "Delete the report?"
+    assert (await a.api.post(a.path, json=body)).status_code == 409
+    assert not a.sent
+    assert (await a.api.post(a.path, json=body | {"question_prompt": question["prompt"]})).status_code == 202
+    assert len(a.sent) == 1
+    assert "Delete the report?" not in str(a.sent)
+    async with a.db.sessions() as session:
+        rows = (
+            await session.execute(select(audit_log).where(audit_log.c.target_id == json.dumps(["reports", a.task])))
+        ).all()
+    assert "Proceed?" not in str(rows) and "Delete the report?" not in str(rows)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "expected"), [(403, 403), (409, 409), (500, 502), (0, 502)])
 async def test_denied_or_unknown_action_never_repeated(actions, status, expected):
     a = actions
@@ -211,6 +236,7 @@ async def test_deny_without_role_grant_audit_or_fresh_evidence(actions):
         assert (await a.api.get(a.path)).status_code == 403
         assert (await a.api.post(a.path, json=a.body)).status_code == 403
     a.member = _MEMBER
+    assert "question_prompt" not in (await a.api.get("/cancel" + a.path + "?include_prompt=true")).json()
     assert (await a.api.get("/same" + a.path)).status_code == 403
     assert (await a.api.get("/other" + a.path)).status_code == 403
     assert (await a.api.post("/same" + a.path, json=a.body)).status_code == 403
@@ -231,6 +257,24 @@ async def test_deny_without_role_grant_audit_or_fresh_evidence(actions):
     a.record.environment = "other"
     assert (await a.api.get(a.path)).status_code == 409
     assert not a.sent
+
+
+@pytest.mark.asyncio
+async def test_only_offer_actions_for_confirmable_event_ids(actions):
+    a = actions
+    a.event["event_id"] = "x" * 513
+    assert (await a.api.get(a.path)).json() == {}
+    assert (await a.api.post(a.path, json=a.body | {"event_id": a.event["event_id"]})).status_code == 422
+    assert (await a.api.post(a.path, json=a.body)).status_code == 409
+    assert not a.sent
+
+    a.event["event_id"] = "x" * 512
+    preview = (await a.api.get(a.path)).json()
+    assert "cancel" in preview["actions"]
+    assert (
+        await a.api.post(a.path, json=a.body | {"action": "cancel", "event_id": preview["event_id"]})
+    ).status_code == 202
+    assert len(a.sent) == 1
 
 
 @pytest.mark.asyncio

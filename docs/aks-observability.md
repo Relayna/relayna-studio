@@ -51,7 +51,7 @@ flowchart TB
     postgres["PostgreSQL\nDurable Studio control plane"]
 
     subgraph obs["observability namespace"]
-      alloy["Grafana Alloy DaemonSet\nCRI log tail + Kubernetes labels"]
+      alloy["Grafana Alloy DaemonSet\nPod log API + Kubernetes labels"]
       loki["Loki\nLog storage/query"]
       prom["Prometheus\nKubernetes + Relayna runtime metrics"]
       tempo["Tempo\nTrace storage/query"]
@@ -171,7 +171,16 @@ Loki. When a single task-id fallback search has no configured
 task id, then derives `task_id` and `correlation_id` from JSON log bodies when
 the retained Redis task index has no match.
 
-Minimal Alloy River example:
+The bootstrap DaemonSet reads logs through the
+[Kubernetes API](https://github.com/grafana/alloy/blob/v1.11.0/docs/sources/reference/components/loki/loki.source.kubernetes.md).
+Its service account can get, list and watch pods and
+[get the `pods/log` subresource](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
+across namespaces. Each replica uses `spec.nodeName` from the downward API as
+`NODE_NAME` to discover only its own node's pods. This prevents duplicate
+readers but does not restrict the account's permissions. Review cluster-wide
+log access before deploying. No host log directory is needed.
+
+Minimal Alloy River example for that DaemonSet:
 
 ```river
 logging {
@@ -181,6 +190,11 @@ logging {
 
 discovery.kubernetes "pods" {
   role = "pod"
+
+  selectors {
+    role  = "pod"
+    field = "spec.nodeName=" + sys.env("NODE_NAME")
+  }
 }
 
 discovery.relabel "pod_logs" {
@@ -205,13 +219,6 @@ discovery.relabel "pod_logs" {
     source_labels = ["__meta_kubernetes_pod_container_name"]
     target_label  = "container"
   }
-
-  rule {
-    source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
-    separator     = "/"
-    target_label  = "__path__"
-    replacement   = "/var/log/pods/*$1/*.log"
-  }
 }
 
 loki.source.kubernetes "pods" {
@@ -220,8 +227,6 @@ loki.source.kubernetes "pods" {
 }
 
 loki.process "relayna" {
-  stage.cri {}
-
   stage.json {
     expressions = {
       level          = "level",
@@ -289,6 +294,15 @@ selected pod over quick ranges such as 15 minutes, 1 hour, 12 hours, 24 hours,
 
 ### Pod identity and gaps
 
+The bootstrap script runs kube-state-metrics with
+[`--resources=pods` and `--metric-labels-allowlist=pods=[service,app]`](https://github.com/kubernetes/kube-state-metrics/blob/v2.17.0/docs/developer/cli-arguments.md).
+It can list and watch pods only. For the example service, verify that
+`kube_pod_labels{namespace="default",label_service="checker-service"}`
+returns the expected pods in Prometheus. If you use other selector keys, add
+them to the allowlist before deploying. When upgrading from Studio 1.18.1,
+move any dashboards that need non-pod metrics to a separate collector or
+enable the required resources and corresponding permissions explicitly.
+
 Keep the pod `uid` label on [kube-state-metrics pod series](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/pod-metrics.md)
 and allowlist the Kubernetes labels in `service_selector_labels`. Every selector
 must match the same `kube_pod_labels` series. At each query step Studio checks
@@ -319,6 +333,12 @@ for usage queries. Pod buttons and log filters still select names, so logs
 can include earlier pods with the same name.
 
 ### Scrape configuration
+
+The bootstrap Prometheus account lists and watches nodes and pods. The
+cAdvisor scrape through the API server also needs
+[`get` on `nodes/proxy`](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#access-to-proxy-subresource-of-nodes),
+which gives access to the kubelet beyond metrics. Protect this service
+account and review that permission before deploying.
 
 Minimal Prometheus scrape config:
 

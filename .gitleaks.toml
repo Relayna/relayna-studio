@@ -36,7 +36,6 @@ regexes = [
     '''studio_live_placeholder_token''',
 ]
 
-# Extend only the inherited generic rule; supported by CI's Gitleaks 8.24.3.
 [[rules]]
 id = "generic-api-key"
 

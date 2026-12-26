@@ -8,7 +8,11 @@ to GitHub Container Registry:
 
 The images target `linux/amd64`. The workflow builds, smoke-tests and scans
 both images, then signs and attests their digests before applying the
-version, major/minor and latest tags. [GitHub Releases](https://github.com/Relayna/relayna-studio/releases)
+version tag. Only the highest patch tag in a minor series can update its
+`X.Y` image tags. Only the highest Studio version can update the `latest`
+images and GitHub’s latest release. The workflow checks all strict
+`studio-vX.Y.Z` tags at publication time, including tags whose builds are
+still pending or have failed. [GitHub Releases](https://github.com/Relayna/relayna-studio/releases)
 includes the backend wheel, its checksum, both image SBOMs, and
 `studio-images.txt` with the two immutable image references.
 

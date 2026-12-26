@@ -57,33 +57,19 @@ def _env_required(name: str) -> str:
 
 
 def _env_str(name: str, default: str) -> str:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    stripped = value.strip()
-    return stripped or default
+    return _env_optional_str(name) or default
 
 
 def _env_optional_str(name: str) -> str | None:
-    value = os.getenv(name)
-    if value is None:
-        return None
-    stripped = value.strip()
-    return stripped or None
+    return os.getenv(name, "").strip() or None
 
 
 def _env_int(name: str, default: int) -> int:
-    value = os.getenv(name)
-    if value is None or not value.strip():
-        return default
-    return int(value.strip())
+    return int(_env_optional_str(name) or default)
 
 
 def _env_float(name: str, default: float) -> float:
-    value = os.getenv(name)
-    if value is None or not value.strip():
-        return default
-    return float(value.strip())
+    return float(_env_optional_str(name) or default)
 
 
 def _env_optional_int(name: str, default: int | None) -> int | None:
@@ -107,13 +93,8 @@ def _env_optional_float(name: str, default: float | None) -> float | None:
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    stripped = value.strip().lower()
-    if not stripped:
-        return default
-    return stripped in {"1", "true", "yes", "on"}
+    value = _env_optional_str(name)
+    return value.lower() in {"1", "true", "yes", "on"} if value else default
 
 
 def _env_csv(name: str) -> tuple[str, ...] | None:

@@ -546,11 +546,7 @@ export type BrokerDlqMessageListResponse = {
   items: BrokerDlqMessage[];
 };
 
-export type TaskDlqMessagesPayload = {
-  service_id: string;
-  items: DlqMessageSummary[];
-  next_cursor?: string | null;
-};
+export type TaskDlqMessagesPayload = DlqMessageListResponse;
 
 export type StudioTaskDetail = {
   service: ServiceRecord;
@@ -686,15 +682,6 @@ export type WorkflowTopologyGraph = {
 
 export type WorkflowTopologyResponse = WorkflowTopologyGraph & {
   service_id?: string;
-};
-
-export type StudioLogQuery = {
-  query?: string;
-  level?: string;
-  source?: string;
-  pod?: string;
-  limit?: number;
-  correlation_id?: string | null;
 };
 
 export type StudioMetricGroup =

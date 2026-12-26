@@ -20,20 +20,21 @@ def _state(row: Any) -> dict[str, Any]:
     return {key: value.isoformat() if isinstance(value, datetime) else value for key, value in dict(row).items()}
 
 
+async def _load_incident(session: AsyncSession, incident_id: str) -> dict[str, Any]:
+    result = await session.execute(select(_incidents).where(_incidents.c.incident_id == incident_id))
+    row = result.mappings().first()
+    if row is None:
+        raise HTTPException(404, "Incident not found.")
+    return dict(row)
+
+
 class _IncidentStore:
     def __init__(self, database: StudioDatabase) -> None:
         self.database = database
 
     async def get(self, incident_id: str) -> dict[str, Any]:
         async with self.database.sessions() as session:
-            row = (
-                (await session.execute(select(_incidents).where(_incidents.c.incident_id == incident_id)))
-                .mappings()
-                .first()
-            )
-        if row is None:
-            raise HTTPException(404, "Incident not found.")
-        return _state(row)
+            return _state(await _load_incident(session, incident_id))
 
     async def snapshot(
         self, discoveries: dict[str, dict[str, str]], *, environment: str | None, service_id: str | None
@@ -94,16 +95,10 @@ class _IncidentStore:
         # All correction/lifecycle writes share a short transaction lock. No
         # upstream I/O occurs under it; this also orders multi-row merges.
         await session.execute(text("SELECT pg_advisory_xact_lock(734291801)"))
-        row = (
-            (await session.execute(select(_incidents).where(_incidents.c.incident_id == incident_id)))
-            .mappings()
-            .first()
-        )
-        if row is None:
-            raise HTTPException(404, "Incident not found.")
+        row = await _load_incident(session, incident_id)
         if row["revision"] != revision or row["merged_into"]:
             raise HTTPException(409, "Incident changed. Refresh before applying this action.")
-        return dict(row)
+        return row
 
     async def _record(self, session: AsyncSession, incident_id: str, action: str, details: dict[str, Any]) -> None:
         await session.execute(
