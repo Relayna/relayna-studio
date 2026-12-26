@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, call, patch
@@ -21,7 +23,10 @@ from relayna_studio.failed_task_notifications import (
     build_failed_task_email_body,
     build_failed_task_email_title,
 )
+from relayna_studio.federation import StudioFederationService
+from relayna_studio.registry import ServiceStatus
 from test_studio_federation import FakeRedis as FederationRedis
+from test_studio_federation import make_record
 
 
 class FakeRedis(FederationRedis):
@@ -111,6 +116,77 @@ def make_notification_service(
             default_batch_wait_seconds=batch_wait_seconds,
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_notification_scan_reads_each_page_once_and_refreshes_next_scan() -> None:
+    registry = AsyncMock()
+    registry.list_services.return_value = [make_record(service_id=sid) for sid in ("a", "b")]
+    reads = []
+    generation = 1
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["investigation_status"] == "unreviewed"
+        cursor = request.url.params.get("cursor")
+        reads.append((request.url.host, cursor))
+        rows = [3, 2] if cursor is None else [1]
+        return httpx.Response(
+            200,
+            json={
+                "items": [{"failure_id": f"{generation}-{i}", "failed_at": str(i)} for i in rows],
+                "next_cursor": "next" if cursor is None else None,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker = make_notification_service()
+        worker.config = replace(worker.config, scan_limit=1)
+        worker.federation_service = StudioFederationService(registry, client)
+        for generation in (1, 2):
+            reads.clear()
+            items = await worker._list_unreviewed_failed_task_items()
+            assert [(item["service_id"], item["failure_id"]) for item in items] == [
+                (sid, f"{generation}-{i}") for i in (3, 2, 1) for sid in ("b", "a")
+            ]
+            assert Counter(reads) == Counter(
+                (f"{sid}.example.test", cursor) for sid in ("a", "b") for cursor in (None, "next")
+            )
+
+
+@pytest.mark.asyncio
+async def test_notification_scan_rechecks_registration_and_retries_failed_reads() -> None:
+    registry = AsyncMock()
+    records = [make_record(service_id=sid) for sid in ("a", "b", "c", "d", "e")]
+    updated = [record.model_copy(deep=True) for record in records]
+    updated[0].status = ServiceStatus.DISABLED
+    updated[1].base_url = "https://replacement.example.test"
+    updated[2]._revision = "new"
+    registry.list_services.side_effect = [records, updated, updated, updated]
+    reads = Counter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        reads[host] += 1
+        if host == "d.example.test" and reads[host] == 1:
+            raise httpx.ReadError("dropped")
+        if host == "c.example.test" and reads[host] > 1:
+            return httpx.Response(403)
+        return httpx.Response(200, json={"items": [{"failure_id": host}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker = make_notification_service()
+        worker.config = replace(worker.config, scan_limit=1)
+        worker.federation_service = StudioFederationService(registry, client)
+        items = await worker._list_unreviewed_failed_task_items()
+    assert [item["failure_id"] for item in items] == [
+        "e.example.test",
+        "d.example.test",
+        "replacement.example.test",
+    ]
+    assert reads["a.example.test"] == 1
+    assert reads["d.example.test"] == 2
+    assert reads["c.example.test"] == 3
+    assert reads["replacement.example.test"] == 1
 
 
 @pytest.mark.asyncio
