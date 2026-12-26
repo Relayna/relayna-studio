@@ -6,6 +6,7 @@ import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
+from provider_fixtures import install_service, make_provider_app
 from pydantic import ValidationError
 from relayna_studio import (
     CreateServiceRequest,
@@ -20,7 +21,7 @@ from relayna_studio import (
     UpdateServiceRequest,
     create_studio_app,
 )
-from test_studio_logs import FakeRedis, TrackingAsyncClient, install_service, make_provider_app, make_record
+from test_studio_logs import FakeRedis, TrackingAsyncClient, make_record
 
 
 def make_metrics_config(

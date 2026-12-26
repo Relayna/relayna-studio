@@ -7,6 +7,7 @@ import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
+from provider_fixtures import install_service, make_provider_app
 from relayna_studio import (
     LokiLogProvider,
     RedisServiceRegistryStore,
@@ -28,7 +29,7 @@ from relayna_studio.traces import (
     _collect_detail_trace_ids,
     _collect_trace_ids,
 )
-from test_studio_logs import FakeRedis, TrackingAsyncClient, install_service, make_log_config, make_provider_app
+from test_studio_logs import FakeRedis, TrackingAsyncClient, make_log_config
 
 
 def tempo_trace_config(
