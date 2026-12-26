@@ -80,11 +80,6 @@ def _default_async_client_factory(timeout_seconds: float) -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=timeout_seconds)
 
 
-def _encode_failed_task_cursor(offset: int) -> str:
-    raw = json.dumps({"offset": str(offset)}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
-
-
 def _decode_failed_task_cursor(cursor: str) -> int:
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
@@ -327,8 +322,9 @@ class StudioFederationService:
                     positions = decoded["positions"]
                     if not isinstance(positions, dict) or any(
                         not isinstance(value, dict)
-                        or not isinstance(value.get("skip", 0), int)
-                        or value.get("skip", 0) < 0
+                        or type(value.get("skip")) is not int
+                        or value["skip"] < 0
+                        or not isinstance(value.get("done", False), bool)
                         or value.get("cursor") is not None
                         and not isinstance(value["cursor"], str)
                         for value in positions.values()
@@ -338,17 +334,52 @@ class StudioFederationService:
                     legacy_offset = _decode_failed_task_cursor(cursor)
             except (ValueError, KeyError, TypeError, binascii.Error) as exc:
                 raise StudioFederationError(status_code=400, detail="Invalid cursor.", code="invalid_cursor") from exc
-        services = [
-            service
-            for service in await self.registry_service.list_services()
-            if service.status != ServiceStatus.DISABLED
-        ]
+        services = await self._list_queryable_services()
         semaphore = asyncio.Semaphore(max(1, self.search_max_concurrency))
         pages: dict[str, list[dict[str, Any]]] = {}
         following: dict[str, str | None] = {}
         errors: list[dict[str, Any]] = []
         scanned: set[str] = set()
         unavailable: set[str] = set()
+
+        visited: set[tuple[str, str | None]] = set()
+
+        async def read_until_item(service: ServiceRecord, position: dict[str, Any]) -> None:
+            sid = service.service_id
+            while True:
+                visited.add((sid, position.get("cursor")))
+                payload = await self._fetch_failed_tasks(
+                    service,
+                    service_name=service_name,
+                    queue_name=queue_name,
+                    dlq_name=dlq_name,
+                    error_type=error_type,
+                    status=status,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    investigation_status=investigation_status,
+                    failed_from=failed_from,
+                    failed_to=failed_to,
+                    cursor=position.get("cursor"),
+                    limit=50,
+                )
+                next_cursor = payload.get("next_cursor")
+                if next_cursor and (sid, next_cursor) in visited:
+                    raise StudioFederationError(
+                        status_code=502,
+                        detail="Repeated failed task cursor.",
+                        code="invalid_response_shape",
+                        service_id=sid,
+                    )
+                items = payload["items"][position["skip"] :]
+                if items or not next_cursor:
+                    pages[sid] = items
+                    following[sid] = next_cursor
+                    position["done"] = not items
+                    scanned.add(sid)
+                    return
+                # A filtered page cannot compete in the merge until we find its next item.
+                position.update(cursor=next_cursor, skip=0)
 
         async def fetch_page(service: ServiceRecord) -> None:
             sid = service.service_id
@@ -358,21 +389,7 @@ class StudioFederationService:
             async with semaphore:
                 try:
                     async with asyncio.timeout(10):
-                        payload = await self._fetch_failed_tasks(
-                            service,
-                            service_name=service_name,
-                            queue_name=queue_name,
-                            dlq_name=dlq_name,
-                            error_type=error_type,
-                            status=status,
-                            task_id=task_id,
-                            worker_id=worker_id,
-                            investigation_status=investigation_status,
-                            failed_from=failed_from,
-                            failed_to=failed_to,
-                            cursor=position.get("cursor"),
-                            limit=50,
-                        )
+                        await read_until_item(service, position)
                 except (StudioFederationError, TimeoutError) as exc:
                     error = (
                         exc
@@ -388,16 +405,6 @@ class StudioFederationService:
                     errors.append(error.to_model().model_dump(mode="json"))
                     unavailable.add(sid)
                     return
-            scanned.add(sid)
-            pages[sid] = [item for item in payload.get("items", []) if isinstance(item, dict)][position["skip"] :]
-            following[sid] = payload.get("next_cursor")
-            if not pages[sid]:
-                # Filtered upstream pages can be empty but still have continuation.
-                following_cursor = following[sid]
-                if following_cursor and following_cursor != position.get("cursor"):
-                    positions[sid] = {"cursor": following_cursor, "skip": 0}
-                else:
-                    position["done"] = True
 
         await asyncio.gather(*(fetch_page(service) for service in services))
         by_id = {service.service_id: service for service in services}
@@ -418,7 +425,7 @@ class StudioFederationService:
                 page.append(item)
             if not pages[sid]:
                 next_upstream = following[sid]
-                if next_upstream and next_upstream != positions[sid].get("cursor"):
+                if next_upstream:
                     positions[sid] = {"cursor": next_upstream, "skip": 0}
                     if len(page) < limit:
                         await fetch_page(by_id[sid])
@@ -574,7 +581,10 @@ class StudioFederationService:
         except StudioFederationError as exc:
             if exc.code != "unsupported_route":
                 raise
-        history = await self._fetch_history(service, task_id=task_id, start_offset="last", max_scan=1)
+        if self._has_task_history(service):
+            history = await self._fetch_history(service, task_id=task_id)
+        else:
+            history = await self._fetch_history(service, task_id=task_id, start_offset="last", max_scan=1)
         events = history.get("events")
         if not isinstance(events, list) or not events:
             return None
@@ -1232,12 +1242,20 @@ class StudioFederationService:
         return {"service_id": service.service_id, "items": items}
 
     def _normalize_failed_tasks_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:
-        items: list[Any] = []
-        for item in payload.get("items", []):
-            if not isinstance(item, dict):
-                items.append(item)
-                continue
-            items.append(self._normalize_failed_task_payload(service, item))
+        rows = payload.get("items")
+        cursor = payload.get("next_cursor")
+        if (
+            not isinstance(rows, list)
+            or not all(isinstance(row, dict) for row in rows)
+            or (cursor is not None and not isinstance(cursor, str))
+        ):
+            raise StudioFederationError(
+                status_code=502,
+                detail="Invalid failed task page.",
+                code="invalid_response_shape",
+                service_id=service.service_id,
+            )
+        items = [self._normalize_failed_task_payload(service, row) for row in rows]
         return dict(payload) | {"service_id": service.service_id, "items": items}
 
     def _normalize_failed_task_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:

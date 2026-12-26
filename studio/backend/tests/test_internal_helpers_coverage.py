@@ -32,9 +32,9 @@ from relayna.observability import RelaynaServiceEvent, ServiceEventSourceKind, S
 
 
 def test_federation_cursor_string_collection_and_payload_helpers() -> None:
-    cursor = federation._encode_failed_task_cursor(12)
+    cursor = "eyJvZmZzZXQiOiIxMiJ9"
     assert federation._decode_failed_task_cursor(cursor) == 12
-    for value in ("", "not-base64", federation._encode_failed_task_cursor(-1)):
+    for value in ("", "not-base64", "eyJvZmZzZXQiOiItMSJ9"):
         with pytest.raises(ValueError):
             federation._decode_failed_task_cursor(value)
 
@@ -883,10 +883,8 @@ def test_federation_normalizers_and_join_candidate_edges() -> None:
         ][0]
         == "raw"
     )
-    assert (
-        service._normalize_failed_tasks_payload(service_record, {"items": ["raw", {"failure_id": "one"}]})["items"][0]
-        == "raw"
-    )
+    with pytest.raises(federation.StudioFederationError, match="Invalid failed task page"):
+        service._normalize_failed_tasks_payload(service_record, {"items": ["raw", {"failure_id": "one"}]})
     graph = service._normalize_execution_graph_payload(
         service_record,
         {
