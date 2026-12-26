@@ -495,12 +495,7 @@ class StudioHealthRefreshService:
         return StudioOverallHealthStatus.UNKNOWN
 
     def _capability_document(self, service: ServiceRecord) -> CapabilityDocument | None:
-        if not service.capabilities:
-            return None
-        try:
-            return CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            return None
+        return service._parse_capabilities()
 
     def _supports_worker_route(self, document: CapabilityDocument) -> bool:
         return (
