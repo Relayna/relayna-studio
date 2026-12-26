@@ -295,8 +295,11 @@ metadata:
     app.kubernetes.io/part-of: relayna-observability
 rules:
   - apiGroups: [""]
-    resources: ["pods", "namespaces", "nodes"]
+    resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -331,6 +334,11 @@ data:
 
     discovery.kubernetes "pods" {
       role = "pod"
+
+      selectors {
+        role  = "pod"
+        field = "spec.nodeName=" + sys.env("NODE_NAME")
+      }
     }
 
     discovery.relabel "pod_logs" {
@@ -360,13 +368,6 @@ data:
         source_labels = ["__meta_kubernetes_pod_container_name"]
         target_label  = "container"
       }
-
-      rule {
-        source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
-        separator     = "/"
-        target_label  = "__path__"
-        replacement   = "/var/log/pods/*\$1/*.log"
-      }
     }
 
     loki.source.kubernetes "pods" {
@@ -375,8 +376,6 @@ data:
     }
 
     loki.process "relayna" {
-      stage.cri {}
-
       stage.json {
         expressions = {
           level          = "level",
@@ -473,6 +472,11 @@ spec:
       containers:
         - name: alloy
           image: ${ALLOY_IMAGE}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           args:
             - run
             - /etc/alloy/config.alloy
@@ -487,16 +491,10 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/alloy
-            - name: varlog
-              mountPath: /var/log
-              readOnly: true
       volumes:
         - name: config
           configMap:
             name: alloy-config
-        - name: varlog
-          hostPath:
-            path: /var/log
 YAML
 
 kubectl apply -f - <<YAML
@@ -518,22 +516,7 @@ metadata:
     app.kubernetes.io/part-of: relayna-observability
 rules:
   - apiGroups: [""]
-    resources: ["configmaps", "secrets", "nodes", "pods", "services", "serviceaccounts", "resourcequotas", "replicationcontrollers", "limitranges", "persistentvolumeclaims", "persistentvolumes", "namespaces", "endpoints"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["statefulsets", "daemonsets", "deployments", "replicasets"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["batch"]
-    resources: ["cronjobs", "jobs"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["autoscaling"]
-    resources: ["horizontalpodautoscalers"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["policy"]
-    resources: ["poddisruptionbudgets"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses", "volumeattachments"]
+    resources: ["pods"]
     verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -591,6 +574,9 @@ spec:
       containers:
         - name: kube-state-metrics
           image: ${KUBE_STATE_METRICS_IMAGE}
+          args:
+            - --resources=pods
+            - --metric-labels-allowlist=pods=[service,app]
           ports:
             - name: http
               containerPort: 8080
@@ -615,9 +601,10 @@ metadata:
     app.kubernetes.io/part-of: relayna-observability
 rules:
   - apiGroups: [""]
-    resources: ["nodes", "nodes/proxy", "services", "endpoints", "pods"]
-    verbs: ["get", "list", "watch"]
-  - nonResourceURLs: ["/metrics"]
+    resources: ["nodes", "pods"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes/proxy"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
