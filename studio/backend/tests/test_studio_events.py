@@ -431,6 +431,7 @@ async def test_pull_sync_bounds_workers_and_continues_past_stalled_and_failed_fe
     registry.list_services.return_value = [
         make_record(service_id="disabled", status=ServiceStatus.DISABLED, capabilities=caps),
         make_record(service_id="unsupported"),
+        make_record(service_id="invalid", base_url="https://gateway.test/bad\x01path", capabilities=caps),
         *services,
     ]
     store = RedisStudioEventStore(FakeRedis())
@@ -479,6 +480,46 @@ async def test_pull_sync_bounds_workers_and_continues_past_stalled_and_failed_fe
     for service in services:
         expected = None if service.service_id == "feed1" else "evt-1"
         assert await store.get_pull_cursor(service.service_id) == expected
+
+
+@pytest.mark.asyncio
+async def test_pull_sync_limits_shared_gateway_without_blocking_other_origins() -> None:
+    caps = make_capability_document(supported_routes=["events.feed"])
+    paths = [f"https://gateway.test{':443' if i % 2 else ''}/svc{i}" for i in range(32)]
+    paths.extend(["http://gateway.test/plain", "https://gateway.test:8443/other", "https://independent.test/api"])
+    registry = AsyncMock()
+    registry.list_services.return_value = [
+        make_record(service_id=f"feed{i}", capabilities=caps, base_url=url) for i, url in enumerate(paths)
+    ]
+    active = peak = 0
+    requests = []
+    others = set()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        url = request.url
+        requests.append(url.path)
+        if url.scheme == "https" and url.host == "gateway.test" and url.port is None:
+            active += 1
+            peak = max(peak, active)
+            await release.wait()
+            await asyncio.sleep(0)
+            active -= 1
+            if url.path in {f"/svc{i}/events/feed" for i in range(4)}:
+                return httpx.Response(429)
+        else:
+            others.add(url.path)
+            if len(others) == 3:
+                release.set()
+        return feed_page()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ingest = StudioEventIngestService(registry, RedisStudioEventStore(FakeRedis()), client)
+        await asyncio.wait_for(ingest.sync_registered_services(), timeout=2)
+
+    assert peak == 4
+    assert sorted(requests) == sorted(httpx.URL(url).path + "/events/feed" for url in paths)
 
 
 @pytest.mark.asyncio

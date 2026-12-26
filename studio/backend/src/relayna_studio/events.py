@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 _REPLAY_BATCH_SIZE = 128
 _PULL_WORKERS = 16
+_PULL_PER_ORIGIN = 4
 
 
 def _utcnow() -> datetime:
@@ -525,22 +527,37 @@ class StudioEventIngestService:
         return await self.event_store.list_task_events(service_id, task_id, before=before, limit=limit)
 
     async def sync_registered_services(self) -> None:
-        services = await self.registry_service.list_services()
-        # Both registries list each service once. Claim its entire cursor walk
-        # before yielding so a slow feed only occupies one worker.
-        pending = iter(services)
+        by_origin: defaultdict[tuple[str, bytes] | None, deque[ServiceRecord]] = defaultdict(deque)
+        for service in await self.registry_service.list_services():
+            if service.status != ServiceStatus.HEALTHY or not _supports_events_feed(service):
+                continue
+            try:
+                url = httpx.URL(service.base_url)
+                origin = (url.scheme, url.netloc)
+            except (httpx.InvalidURL, ValueError):
+                # Let sync_service record the individual failure as usual.
+                origin = None
+            by_origin[origin].append(service)
+
+        # Each reference grants one worker a turn at this origin. Rotate turns
+        # so workers never wait behind a saturated gateway with other work ready.
+        pending = deque(queue for turn in range(_PULL_PER_ORIGIN) for queue in by_origin.values() if len(queue) > turn)
 
         async def pull() -> None:
-            for service in pending:
-                if service.status != ServiceStatus.HEALTHY or not _supports_events_feed(service):
+            while pending:
+                queue = pending.popleft()
+                if not queue:
                     continue
+                service = queue.popleft()
                 try:
                     await self.sync_service(service)
                 except Exception:
-                    continue
+                    pass
+                if queue:
+                    pending.append(queue)
 
         async with asyncio.TaskGroup() as group:
-            workers = [group.create_task(pull()) for _ in range(min(_PULL_WORKERS, len(services)))]
+            workers = [group.create_task(pull()) for _ in range(min(_PULL_WORKERS, len(pending)))]
             # Surface individual cancellation, which TaskGroup otherwise ignores.
             # Only the group cancels and drains siblings before coordinator unlock.
             for completed in asyncio.as_completed(workers):
