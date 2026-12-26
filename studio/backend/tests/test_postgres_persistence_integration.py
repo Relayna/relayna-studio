@@ -810,6 +810,79 @@ async def test_notification_redis_lease_renews_or_stops_on_lost_ownership(redis,
 
 
 @pytest.mark.asyncio
+async def test_notification_history_matches_only_live_delivered_pairs(database):
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    now = datetime.now(UTC)
+    live = now + timedelta(hours=1)
+    async with database.transaction() as session:
+        await session.execute(
+            notification_deliveries.insert(),
+            [
+                {"service_id": service, "failure_id": failure, "state": state, "dedupe_expires_at": expiry}
+                for service, failure, state, expiry in [
+                    ("a:b", "c", "delivered", live),
+                    ("a", "c", "delivered", live),
+                    ("a", "b:c", "failed", live),
+                    ("a:b", "b:c", "delivered", now),
+                ]
+            ],
+        )
+
+    assert await history.notified_pairs([]) == set()
+    assert await history.notified_pairs([("a:b", "c"), ("a", "b:c"), ("a:b", "b:c")]) == {("a:b", "c")}
+
+
+@pytest.mark.asyncio
+async def test_notification_history_batches_retries_and_new_items_without_sending_on_read_error(database):
+    from test_failed_task_notifications import FakeFederationService, make_notification_service
+
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    delivered = [{"service_id": "svc", "failure_id": str(i)} for i in range(512)]
+    expiry = datetime.now(UTC) + timedelta(hours=1)
+    async with database.transaction() as session:
+        await session.execute(
+            notification_deliveries.insert(),
+            [{**item, "state": "delivered", "dedupe_expires_at": expiry} for item in delivered],
+        )
+    retry = {"service_id": "svc", "failure_id": "retry"}
+    first = {"service_id": "svc", "failure_id": "first"}
+    last = {"service_id": "svc", "failure_id": "last"}
+    pending = {"started_at": "2000-01-01T00:00:00+00:00", "items": [retry, *delivered[:256]]}
+    await history.save_pending(pending)
+    service = make_notification_service(
+        federation_service=FakeFederationService(
+            [retry, {}, first, *delivered[256:], {**first, "failure_id": " first "}, last]
+        ),
+    )
+    service.history_store = history
+    service.email_client = AsyncMock()
+    reads = 0
+
+    def count_reads(_conn, _cursor, sql, *args):
+        nonlocal reads
+        if sql.startswith("SELECT") and "studio_notification_deliveries" in sql:
+            reads += 1
+            if reads == 4:
+                raise ConnectionError("delivery history unavailable")
+
+    sqlalchemy_event.listen(database.engine.sync_engine, "before_cursor_execute", count_reads)
+    try:
+        with pytest.raises(ConnectionError, match="delivery history unavailable"):
+            await service.notify_new_failed_tasks()
+        service.email_client.send.assert_not_awaited()
+        assert await history.load_pending() == pending
+
+        assert await service.notify_new_failed_tasks() == 3
+        assert reads == 8  # Two reads for retries and two for new items on each attempt.
+    finally:
+        sqlalchemy_event.remove(database.engine.sync_engine, "before_cursor_execute", count_reads)
+    assert [call.kwargs["title"] for call in service.email_client.send.await_args_list] == [
+        f"[Relayna] Failed task: svc / {name}" for name in ("retry", "first", "last")
+    ]
+    assert (await history.load_pending())["items"] == []
+
+
+@pytest.mark.asyncio
 async def test_notification_restart_drops_delivered_batch_before_new_wait_window(database, redis):
     from test_failed_task_notifications import make_notification_service
 
