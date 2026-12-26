@@ -851,6 +851,45 @@ async def test_upstream_failed_task_mutations_record_requested_and_outcome(datab
 
 
 @pytest.mark.asyncio
+async def test_backfill_distinguishes_notification_pairs_and_rejects_ambiguous_legacy_keys(
+    database: StudioDatabase, redis: Redis
+) -> None:
+    for service_id in ("team", "team:payments"):
+        record = service_record(service_id, base_url=f"https://{service_id.replace(':', '-')}.example.test")
+        await redis.sadd("studio:services:all", service_id)
+        await redis.set(f"studio:services:by-id:{service_id}", record.model_dump_json())
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    prefix = "studio:failed_task_email"
+    legacy = f"{prefix}:notified:team:payments:failure:2"
+    malformed = f'{prefix}:notified-v2:["team",42]'
+    delivered = "2026-08-19T12:00:00Z"
+    await redis.set(legacy, delivered)
+    await redis.set(malformed, delivered)
+    pairs = [("team:payments", "failure:2"), ("team", "payments:failure:2")]
+    for pair in pairs:
+        await redis.set(f"{prefix}:notified-v2:{json.dumps(pair, separators=(',', ':'))}", delivered)
+
+    snapshot = await backfill.snapshot()
+    assert snapshot.invalid == sorted([legacy, malformed])
+    assert sorted(snapshot.notification_deliveries) == sorted((s, f, delivered) for s, f in pairs)
+    with pytest.raises(RuntimeError, match="malformed records"):
+        await backfill.run()
+    await redis.delete(legacy, malformed)
+    # A still-retained, uniquely attributable old marker must not replace an exact delivery.
+    await redis.set(f"{prefix}:notified:team:failure:1", "2026-08-18T12:00:00Z", ex=60)
+    await redis.set(f'{prefix}:notified-v2:["team","failure:1"]', delivered)
+    snapshot = await backfill.snapshot()
+    assert len(snapshot.notification_deliveries) == 3
+    assert ("team", "failure:1", delivered) in snapshot.notification_deliveries
+    assert ("team", "failure:1") not in snapshot.delivery_expires_at
+    assert (await backfill.run())["status"] == "imported"
+    assert (await backfill.run())["status"] == "already_imported"
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    for pair in pairs:
+        assert await history.is_notified(*pair)
+
+
+@pytest.mark.asyncio
 async def test_redis_backfill_cli_uses_only_configured_prefixes(database: StudioDatabase, redis: Redis) -> None:
     prefixes = backfill_module.BackfillPrefixes(
         registry="old:registry", events="old*:events", health="old?:health", search="old[1]:search"
@@ -936,32 +975,36 @@ async def test_redis_backfill_serializes_concurrent_imports(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["notified:payments-api:failure:{}", 'notified-v2:["payments-api","failure:{}"]'])
 async def test_redis_backfill_preserves_notification_expiry_and_skips_disappeared_markers(
-    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch, marker: str
 ) -> None:
     await redis.set("studio:events:pull-cursor:payments-api", "cursor-1")
-    prefix = "studio:failed_task_email:notified:payments-api:"
+    prefixes = backfill_module.BackfillPrefixes(notifications="old[1]:email")
+    keys = {name: f"{prefixes.notifications}:{marker.format(name)}" for name in ("retained", "expired", "raced")}
     delivered_at = "2026-08-19T12:00:00Z"
-    for failure in ("retained", "expired", "raced"):
-        await redis.set(prefix + failure, delivered_at, ex=300)
+    await redis.set(f"old1:email:{marker.format('unrelated')}", delivered_at)
+    await redis.set(f"{prefixes.notifications}:notified:payments-api:failure:retained", "2026-08-18T12:00:00Z", ex=60)
+    for key in keys.values():
+        await redis.set(key, delivered_at, ex=300)
     get = redis.get
 
     async def expire_during_read(key):
-        if key == prefix + "expired":
+        if key == keys["expired"]:
             await redis.delete(key)
         payload = await get(key)
-        if key == prefix + "raced":
+        if key == keys["raced"]:
             await redis.delete(key)
         return payload
 
     monkeypatch.setattr(redis, "get", expire_during_read)
-    result = await RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL).run()
+    result = await RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL, prefixes=prefixes).run()
     assert result["counts"]["notification_deliveries"] == 1
     async with database.sessions() as session:
         row = (await session.execute(select(notification_deliveries))).one()
-    assert row.failure_id == "retained"
+    assert (row.service_id, row.failure_id) == ("payments-api", "failure:retained")
     assert row.delivered_at == _dt(delivered_at)
-    assert abs((row.dedupe_expires_at - datetime.now(UTC)).total_seconds() - await redis.ttl(prefix + "retained")) < 2
+    assert abs((row.dedupe_expires_at - datetime.now(UTC)).total_seconds() - await redis.ttl(keys["retained"])) < 2
 
 
 @pytest.mark.asyncio

@@ -61,6 +61,10 @@ export function formatBatchWait(seconds: number) {
   return `${Math.round(seconds / 86400)} days`;
 }
 
+function failureKey(item: FailedTaskSummary) {
+  return JSON.stringify([item.service_id, item.failure_id]);
+}
+
 function sameFailure(left: FailedTaskSummary, right: FailedTaskSummary) {
   return left.service_id === right.service_id && left.failure_id === right.failure_id;
 }
@@ -234,7 +238,7 @@ function FailedTaskList({ environment }: { environment: string }) {
   }
 
   async function reviewSelected() {
-    const targets = items.filter((item) => checkedFailures.includes(`${item.service_id}:${item.failure_id}`)).slice(0, 20);
+    const targets = items.filter((item) => checkedFailures.includes(failureKey(item)) && supports("investigate", item)).slice(0, 20);
     if (!targets.length || !window.confirm(`Mark ${targets.length} selected failures investigated as ${operator}?`)) return;
     await mutate(async () => {
       const failures: string[] = [];
@@ -395,7 +399,7 @@ function FailedTaskList({ environment }: { environment: string }) {
       <div className={selected || detailLoading ? "failure-workspace failure-workspace--open" : "failure-workspace"}>
         <div className="studio-stack-sm failure-results">
           {items.map((item) => (
-            <article key={`${item.service_id}:${item.failure_id}`} className="studio-subcard failure-row" data-selected={!!selected && sameFailure(item, selected)}>
+            <article key={failureKey(item)} className="studio-subcard failure-row" data-selected={!!selected && sameFailure(item, selected)}>
               <div className="studio-list-card__top">
                 <div style={{ display: "grid", gap: 4 }}>
                   <strong style={{ fontSize: 13 }}>{item.error_type || item.status}</strong>
@@ -424,7 +428,19 @@ function FailedTaskList({ environment }: { environment: string }) {
               </div>
               {isAdmin ? <div className="studio-action-row">
                 <label className="studio-inline-meta"><input type="checkbox" aria-label={`Recover ${item.failure_id}`} checked={recoveryItems.some((entry) => entry.failure_id === item.failure_id && entry.service_id === item.service_id)} disabled={pending || recoveryItems.length >= 200 && !recoveryItems.some((entry) => entry.failure_id === item.failure_id) || Boolean(recoveryItems.length && recoveryItems[0]?.service_id !== item.service_id)} onChange={(event) => setRecoveryItems((current) => event.target.checked ? [...current, item] : current.filter((entry) => entry.failure_id !== item.failure_id))} /> Include in recovery plan</label>
-                <label className="studio-inline-meta"><input type="checkbox" aria-label={`Select ${item.failure_id}`} checked={checkedFailures.includes(`${item.service_id}:${item.failure_id}`)} disabled={pending || !supports("investigate", item) || (checkedFailures.length >= 20 && !checkedFailures.includes(`${item.service_id}:${item.failure_id}`))} onChange={(event) => setCheckedFailures((current) => event.target.checked ? [...current, `${item.service_id}:${item.failure_id}`] : current.filter((id) => id !== `${item.service_id}:${item.failure_id}`))} /> Select for review</label>
+                <label className="studio-inline-meta">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select ${item.failure_id}`}
+                    checked={checkedFailures.includes(failureKey(item))}
+                    disabled={pending || !supports("investigate", item) || (checkedFailures.length >= 20 && !checkedFailures.includes(failureKey(item)))}
+                    onChange={(event) => {
+                      const key = failureKey(item);
+                      const checked = event.target.checked;
+                      setCheckedFailures((current) => checked ? [...current, key] : current.filter((id) => id !== key));
+                    }}
+                  /> Select for review
+                </label>
               </div> : null}
             </article>
           ))}
