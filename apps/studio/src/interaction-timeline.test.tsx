@@ -93,6 +93,16 @@ describe("task interaction evidence", () => {
     expect(screen.queryByText("Active")).toBeNull();
   });
 
+  it("marks a conflicting approval as unknown without duplicating the request", () => {
+    const event = { ...approval, event_id: "review" };
+    const latest = structuredClone(event);
+    latest.meta.interaction.question.prompt = "Delete?";
+    render(timeline([event], latest));
+    expect(screen.getAllByText("Approval request")).toHaveLength(1);
+    expect(screen.getByText("State unknown")).toBeVisible();
+    expect(screen.queryByText("Active")).toBeNull();
+  });
+
   it.each(["completed", "failed", "cancelled", "finalizing", "paused", "revising", "running"])(
     "closes the earlier request when the latest status is %s without metadata", (status) => {
       render(timeline([waiting], { status }));
@@ -305,6 +315,21 @@ describe("conversation history", () => {
     expect(rows[2]).toHaveTextContent("ModelsmallInput tokensUnavailable");
     expect(screen.queryByText("large")).toBeNull();
     expect(screen.queryByText("stale")).toBeNull();
+  });
+
+  it("reconciles the latest copy of a retained publication without adding a second row", () => {
+    const retained = { ...measured(1, { input_tokens: 0, model: "small" }), status: "completed", event_id: "done" };
+    const latest = { ...measured(1, { input_tokens: 8, output_tokens: 0 }), status: "completed", event_id: "done" };
+    const { rerender, container } = render(timeline([retained], latest));
+    expect(screen.getByRole("list", { name: /Interactions/ }).children).toHaveLength(1);
+    expect(usageRows()[0]).toHaveTextContent("ModelsmallInput tokensUnavailableOutput tokens0");
+    fireEvent.click(screen.getByText("View content revision 1"));
+    expect(screen.getByText("Text 1")).toBeVisible();
+    rerender(timeline([retained], { ...latest, result: { text: "different" } }));
+    expect(usageRows()[0]).toHaveTextContent("Conflicting publications");
+    expect(container).not.toHaveTextContent(/Text 1|different|small|Input tokens|View content/);
+    rerender(timeline([retained], { ...latest, task_id: "foreign", result: { text: "different" } }));
+    expect(usageRows()[0]).toHaveTextContent("ModelsmallInput tokens0");
   });
 
   it("compares across branches in either order and marks missing, invalid and conflicting ancestors", () => {

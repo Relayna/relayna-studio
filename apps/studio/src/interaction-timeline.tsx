@@ -117,7 +117,7 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
       <VersionUsage versions={versions} />
       <ContentComparison key={JSON.stringify([detail.service_id, detail.task_id])} snapshots={snapshots} versions={versions} />
       {!!rows.length && <ol className="studio-surface-scroll" tabIndex={0} aria-label="Interactions, newest first">
-        {rows.map(({ status, timestamp, interaction, request, conversation }, index) => {
+        {rows.map(({ status, timestamp, interaction, request, conversation, conflict }, index) => {
           const { revision, question, action, disposition, reason, id } = interaction ?? {};
           const title = request === "approve" ? "Approval request" : request === "answer" ? "Question" :
             action || (conversation?.reply ? "Reply" : status || "Status unknown");
@@ -125,7 +125,8 @@ export function InteractionTimeline({ detail }: { detail: StudioTaskDetail }) {
             <li key={rows.length - index} className="interaction-event">
               <div className="interaction-heading">
                 <strong>{title}</strong>
-                {interaction && (request || question) && <RequestState current={open === interaction} interaction={interaction} />}
+                {interaction && (request || question) && (conflict ? <span>State unknown</span> :
+                  <RequestState current={open === interaction} interaction={interaction} />)}
                 {disposition && (
                   <strong className={`interaction-${disposition}`}>{disposition === "applied" ? "Applied" : "Rejected"}</strong>
                 )}

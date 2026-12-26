@@ -203,6 +203,15 @@ revision. Cancellation sends `{"mode":"graceful"}`. The SDK cancellation
 route has no conditional revision field. A task may finish between the
 check and the command. A 202 acknowledges receipt only.
 
+To bind a decision to the text an operator reviewed, request
+`GET /studio/tasks/{service_id}/{task_id}/actions?include_prompt=true`.
+For an available approval or denial, compare the returned `question_prompt`
+with the prompt in both latest status and history. Include that exact
+`question_prompt` in the decision body. Studio rejects a changed prompt
+with 409 before reserving the task. The prompt stays out of the audit log
+and upstream command. Older clients can omit the field and retain the
+event, question ID and revision checks.
+
 Studio records a `task_action.reserved` audit entry before sending and
 records `task_action.received`, `task_action.denied` or `task_action.unknown`
 with the operation ID. The immutable reservation allows **one dispatch
