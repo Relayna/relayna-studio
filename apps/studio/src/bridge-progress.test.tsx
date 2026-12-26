@@ -155,9 +155,36 @@ it("resumes on visibility and falls back without a stream cursor", async () => {
   expect(update).toHaveBeenCalledWith(next);
 });
 
-it("does not retry a stream that denied the read", async () => {
-  const { result, fetch } = follow(chunk(1, "A"), response({ state: "denied" }));
+it("keeps explicit joins on authorized same-task snapshots only", async () => {
+  const joined = detail([], step("polling"));
+  joined.joined_refs = [{ task_ref: joined.task_ref, join_kind: "correlation_id", matched_value: "session" }];
+  joined.join_warnings = [{ code: "partial", detail: "Limited evidence" }];
+  const next = detail([], done);
+  const denied = { ...next, errors: [{ code: "upstream_auth_failure", detail: "Denied", retryable: false }] };
+  const { fetch, update, rerender } = follow(step("polling"), response(next), response(denied),
+    response({ ...next, task_id: "other" }), response({ ...next, service_id: "other" }));
+  rerender(joined);
+  await advance(3000);
+  expect(fetch).toHaveBeenCalledWith("/studio/tasks/reports/november?join=none", expect.anything());
+  expect(update).toHaveBeenCalledWith({ ...next, joined_refs: joined.joined_refs, join_warnings: joined.join_warnings });
+  for (const expected of [denied, null, null]) {
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await advance(1);
+    expect(update).toHaveBeenLastCalledWith(expected);
+  }
+});
+
+it("stops following a normalized portable terminal status", async () => {
+  const { fetch } = follow({ ...chunk(1, "A"), status: " ERRORED " });
+  await advance(4000);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([200, 403])("does not retry a stream that denied the read (%s)", async status => {
+  const { result, fetch } = follow(chunk(1, "A"), response({ state: "denied" }, status));
   await advance(10000);
   expect(result.current).toMatch(/denied/);
+  act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+  await advance(1);
   expect(fetch).toHaveBeenCalledTimes(1);
 });

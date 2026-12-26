@@ -15,6 +15,10 @@ export const TASK_TERMINAL_STATUSES = new Set([
   "timed-out",
 ]);
 
+export function normalizeStatusValue(value: unknown) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
 export function parseTimestamp(value: string | null | undefined) {
   if (!value) {
     return null;
@@ -252,11 +256,11 @@ export function interactionHistory(detail: StudioTaskDetail) {
   let publishedRevision = -1;
   let partialCount = 0;
   let ended = false;
-  let firstOutput: string | null | undefined;
+  const outputs: Status[] = [];
   for (const event of events) {
     const { status, interaction, conversation } = event;
     const next = interaction?.revision;
-    if (status && TASK_TERMINAL_STATUSES.has(status)) ended = true;
+    if (TASK_TERMINAL_STATUSES.has(normalizeStatusValue(status))) ended = true;
     if (ended || (next !== undefined && next > revision)) partial = null;
     if (next !== undefined) revision = Math.max(revision, next);
     if (conversation?.sequence !== undefined) {
@@ -264,7 +268,7 @@ export function interactionHistory(detail: StudioTaskDetail) {
       if (!ended && next === revision && revision > publishedRevision && conversation.sequence > (partial?.conversation?.sequence ?? -1)) {
         partial = event;
         partialCount++;
-        if (conversation.output && firstOutput === undefined) firstOutput = event.timestamp;
+        if (conversation.output) outputs.push(event);
       }
       continue;
     }
@@ -273,7 +277,7 @@ export function interactionHistory(detail: StudioTaskDetail) {
         partial = null;
         publishedRevision = revision;
       }
-      if (conversation.output && firstOutput === undefined) firstOutput = event.timestamp;
+      if (conversation.output) outputs.push(event);
       retainPublication(revisions, conversation.content, conversation);
     }
     // A rejection or read-only answer can leave the current question open.
@@ -287,12 +291,16 @@ export function interactionHistory(detail: StudioTaskDetail) {
     rows.push({ ...event, request, conflict });
   }
   const start = events.find((event) => event.status === "queued")?.timestamp;
+  // Later copies can invalidate an earlier publication without invalidating partials.
+  const firstOutput = outputs.find(({ conversation }) =>
+    conversation?.sequence !== undefined || (conversation?.content && revisions.get(conversation.content)?.text),
+  )?.timestamp;
   const delay = start && firstOutput ? Date.parse(firstOutput) - Date.parse(start) : -1;
   const versions = Array.from(revisions.values()).sort((a, b) => b.id - a.id);
   const snapshots = versions.filter((item): item is Publication & { text: string } => !!item.text);
   return {
     usage: detail.history && matches(detail.history) ? detail.history.gateway_usage : null,
-    rows: rows.reverse(), open, latestOnly: !history.length && !!snapshot,
+    rows: rows.reverse(), open: ended ? null : open, latestOnly: !history.length && !!snapshot,
     versions, snapshots, partial, partialCount, firstOutputMs: delay >= 0 ? delay : null,
   };
 }
