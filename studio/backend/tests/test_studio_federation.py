@@ -984,7 +984,12 @@ def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch
         "total_tokens": 5,
         "estimated_cost_usd": 0.001,
     }
-    gateway_available = True
+    gateway_rows = [
+        usage,
+        usage | {"request_id": "wrong", "service_name": "unmapped"},
+        usage | {"request_id": "different", "task_id": "another"},
+        {"bad": "row"},
+    ]
     cursors: list[str | None] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -1002,19 +1007,9 @@ def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch
                 "service": "registered-reference",
                 "limit": "100",
             }
-            if not gateway_available:
+            if gateway_rows is None:
                 return httpx.Response(503)
-            return httpx.Response(
-                200,
-                json={
-                    "rows": [
-                        usage,
-                        usage | {"request_id": "wrong", "service_name": "unmapped"},
-                        usage | {"request_id": "different", "task_id": "another"},
-                        {"bad": "row"},
-                    ]
-                },
-            )
+            return httpx.Response(200, json={"rows": gateway_rows})
         if request.url.path == "/history/task-123":
             after = request.url.params.get("after")
             cursors.append(after)
@@ -1083,10 +1078,16 @@ def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch
         assert all(event["payload"]["attempt_id"] == "attempt-a" for event in component_events)
         assert component_events[1]["payload"]["trace_id"] == "a" * 32
         assert component_events[-1]["payload"]["inference_truncated"] is True
-        gateway_available = False
-        retained = client.get("/studio/tasks/reference/task-123").json()["history"]
-        assert retained["component_events"] == component_events
-        assert retained["gateway_usage"] == detail["history"]["gateway_usage"] | {"source_available": False}
+        for rows, available in (
+            (None, False),
+            ([{}], False),
+            ([], True),
+            ([usage | {"task_id": "another"}], True),
+        ):
+            gateway_rows = rows
+            retained = client.get("/studio/tasks/reference/task-123").json()["history"]
+            assert retained["component_events"] == component_events
+            assert retained["gateway_usage"] == detail["history"]["gateway_usage"] | {"source_available": available}
         stored = client.get("/studio/tasks/reference/task-123/events").json()["items"]
         assert sorted(event["component"] for event in stored) == ["cell", "cell", "gateway", "sdk", "sdk"]
 
