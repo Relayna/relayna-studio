@@ -163,6 +163,49 @@ function taskDetail(overrides: Partial<StudioTaskDetail> = {}): StudioTaskDetail
   };
 }
 
+describe.each([
+  ["service", serviceLocalToIso, serviceIsoToLocal, isInWindow, formatServiceMetricValue],
+  ["task", taskLocalToIso, taskIsoToLocal, isInTimeWindow, formatTaskMetricValue],
+] as const)("%s detail helpers", (_, localToIso, isoToLocal, inWindow, formatValue) => {
+  afterEach(() => vi.useRealTimers());
+
+  it("converts between local and UTC timestamps", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
+    expect(localToIso("")).toBe("");
+    expect(localToIso("invalid")).toBe("");
+    expect(localToIso("2026-01-01T00:00")).toMatch(/^2025-12-31T|^2026-01-01T/);
+    expect(isoToLocal("")).toBe("");
+    expect(isoToLocal("invalid")).toBe("");
+    expect(isoToLocal("2026-01-01T00:00:00Z")).toHaveLength(16);
+  });
+
+  it("includes both window boundaries and tolerates invalid timestamps", () => {
+    const window = { from: "2026-01-01T01:00:00Z", to: "2026-01-01T02:00:00Z" };
+    expect(inWindow("", window)).toBe(true);
+    expect(inWindow("invalid", window)).toBe(true);
+    expect(inWindow("2026-01-01T00:00:00Z", window)).toBe(false);
+    expect(inWindow("2026-01-01T03:00:00Z", window)).toBe(false);
+    expect(inWindow("2026-01-01T01:30:00Z", window)).toBe(true);
+    expect(inWindow("2026-01-01T01:30:00Z", { from: "invalid", to: "invalid" })).toBe(true);
+    expect(inWindow(window.from, window)).toBe(true);
+    expect(inWindow(window.to, window)).toBe(true);
+  });
+
+  it("formats metric values with unit-specific precision", () => {
+    for (const [value, unit, expected] of [
+      [null, "bytes", "n/a"], [undefined, "bytes", "n/a"], [Number.NaN, "bytes", "n/a"],
+      [2 * 1024 ** 3, "bytes", "2.00 GiB"], [2 * 1024 ** 2, "bytes", "2.00 MiB"], [512, "bytes", "512 B"],
+      [-2 * 1024 ** 2, "bytes", "-2.00 MiB"],
+      [2048, "bytes_per_second", "2.00 KiB/s"], [0.25, "cores", "0.250 cores"], [2, "per_second", "2.000/s"],
+      [2, "seconds", "2.000s"], [0, "unix_seconds", "n/a"], [2, "count", "2"], [2.5, "count", "2.50"],
+    ] as const) {
+      expect(formatValue(value, unit)).toBe(expected);
+    }
+    expect(formatValue(1_767_225_600, "unix_seconds")).not.toBe("n/a");
+  });
+});
+
 describe("service detail helpers", () => {
   it("formats every failed-task email batching scale", () => {
     expect(formatBatchWait(0)).toBe("0 sec");
@@ -181,12 +224,6 @@ describe("service detail helpers", () => {
     vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
     expect(latestTimestamp()).toBeNull();
     expect(latestTimestamp(null, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")).toBe("2026-01-02T00:00:00Z");
-    expect(serviceLocalToIso("")).toBe("");
-    expect(serviceLocalToIso("invalid")).toBe("");
-    expect(serviceLocalToIso("2026-01-01T00:00")).toMatch(/^2025-12-31T|^2026-01-01T/);
-    expect(serviceIsoToLocal("")).toBe("");
-    expect(serviceIsoToLocal("invalid")).toBe("");
-    expect(serviceIsoToLocal("2026-01-01T00:00:00Z")).toHaveLength(16);
     expect(resolveWindow("auto", "", "")).toEqual({ from: "", to: "" });
     expect(resolveWindow("manual", "2026-01-01T00:00", "2026-01-01T01:00").from).toMatch(/^2025-12-31T|^2026-01-01T/);
     for (const mode of ["15m", "1h", "12h", "24h", "1w", "1mo"] as const) {
@@ -200,35 +237,14 @@ describe("service detail helpers", () => {
     expect(describeWindow("15m", "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z")).toContain("15 minutes");
   });
 
-  it("filters windows and formats all metric units", () => {
+  it("prefers event time over ingestion time", () => {
     expect(eventTimestamp({ timestamp: "time", ingested_at: "ingested" })).toBe("time");
     expect(eventTimestamp({ ingested_at: "ingested" })).toBe("ingested");
     expect(eventTimestamp({})).toBe("");
-    const window = { from: "2026-01-01T01:00:00Z", to: "2026-01-01T02:00:00Z" };
-    expect(isInWindow("", window)).toBe(true);
-    expect(isInWindow("invalid", window)).toBe(true);
-    expect(isInWindow("2026-01-01T00:00:00Z", window)).toBe(false);
-    expect(isInWindow("2026-01-01T03:00:00Z", window)).toBe(false);
-    expect(isInWindow("2026-01-01T01:30:00Z", window)).toBe(true);
-    expect(isInWindow("2026-01-01T01:30:00Z", { from: "invalid", to: "invalid" })).toBe(true);
-    expect(serviceMetricLabel("task_duration_p95")).toBe("Task Duration P95");
-    expect(formatServiceMetricValue(null, "bytes")).toBe("n/a");
-    expect(formatServiceMetricValue(undefined, "bytes")).toBe("n/a");
-    expect(formatServiceMetricValue(Number.NaN, "bytes")).toBe("n/a");
-    expect(formatServiceMetricValue(2 * 1024 ** 3, "bytes")).toBe("2.00 GiB");
-    expect(formatServiceMetricValue(-2 * 1024 ** 2, "bytes")).toBe("-2.00 MiB");
-    expect(formatServiceMetricValue(512, "bytes")).toBe("512 B");
-    expect(formatServiceMetricValue(2048, "bytes_per_second")).toBe("2.00 KiB/s");
-    expect(formatServiceMetricValue(0.25, "cores")).toBe("0.250 cores");
-    expect(formatServiceMetricValue(2, "per_second")).toBe("2.000/s");
-    expect(formatServiceMetricValue(2, "seconds")).toBe("2.000s");
-    expect(formatServiceMetricValue(0, "unix_seconds")).toBe("n/a");
-    expect(formatServiceMetricValue(1_767_225_600, "unix_seconds")).not.toBe("n/a");
-    expect(formatServiceMetricValue(2, "count")).toBe("2");
-    expect(formatServiceMetricValue(2.5, "count")).toBe("2.50");
   });
 
   it("aggregates metric series and resolves pod labels and steps", () => {
+    expect(serviceMetricLabel("task_duration_p95")).toBe("Task Duration P95");
     const series: StudioMetricSeries[] = [
       { metric: "cpu_usage" as const, unit: "cores", labels: { pod: "pod-a" }, points: [{ timestamp: "2026-01-01T00:00:00Z", value: 1 }] },
       { metric: "cpu_usage" as const, unit: "cores", labels: { pod_name: "pod-b" }, points: [{ timestamp: "2026-01-01T00:00:00Z", value: 2 }] },
@@ -313,15 +329,9 @@ describe("service detail helpers", () => {
 describe("task detail helpers", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("normalizes local timestamps and describes every log window", () => {
+  it("describes every task log window", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
-    expect(taskIsoToLocal("")).toBe("");
-    expect(taskIsoToLocal("invalid")).toBe("");
-    expect(taskIsoToLocal("2026-01-01T00:00:00Z")).toHaveLength(16);
-    expect(taskLocalToIso("")).toBe("");
-    expect(taskLocalToIso("invalid")).toBe("");
-    expect(taskLocalToIso("2026-01-01T00:00")).toMatch(/^2025-12-31T|^2026-01-01T/);
     expect(resolveQuickTaskLogWindow("auto")).toBeNull();
     expect(resolveQuickTaskLogWindow("manual")).toBeNull();
     expect(resolveQuickTaskLogWindow("15m")?.from).toBe("2026-01-01T23:45:00.000Z");
@@ -338,21 +348,7 @@ describe("task detail helpers", () => {
   });
 
   it("formats task metrics and extracts resource samples", () => {
-    const window = { from: "2026-01-01T01:00:00Z", to: "2026-01-01T02:00:00Z" };
-    expect(isInTimeWindow("", window)).toBe(true);
-    expect(isInTimeWindow("invalid", window)).toBe(true);
-    expect(isInTimeWindow("2026-01-01T00:00:00Z", window)).toBe(false);
-    expect(isInTimeWindow("2026-01-01T03:00:00Z", window)).toBe(false);
-    expect(isInTimeWindow("2026-01-01T01:30:00Z", { from: "invalid", to: "invalid" })).toBe(true);
     expect(taskMetricLabel("cpu_usage")).toBe("Cpu Usage");
-    for (const [value, unit, expected] of [
-      [null, "bytes", "n/a"], [undefined, "bytes", "n/a"], [Number.NaN, "bytes", "n/a"],
-      [2 * 1024 ** 3, "bytes", "2.00 GiB"], [2 * 1024 ** 2, "bytes", "2.00 MiB"], [512, "bytes", "512 B"],
-      [2048, "bytes_per_second", "2.00 KiB/s"], [0.25, "cores", "0.250 cores"], [2, "per_second", "2.000/s"],
-      [2, "seconds", "2.000s"], [0, "unix_seconds", "n/a"], [2, "count", "2"], [2.5, "count", "2.50"],
-    ] as const) {
-      expect(formatTaskMetricValue(value, unit)).toBe(expected);
-    }
     const metrics = metricResponse([
       { metric: "cpu_usage", unit: "cores", labels: {}, points: [{ timestamp: "2026-01-01T00:00:00Z", value: 1 }] },
       { metric: "cpu_usage", unit: "cores", labels: {}, points: [{ timestamp: "2026-01-01T00:00:00Z", value: null }] },
