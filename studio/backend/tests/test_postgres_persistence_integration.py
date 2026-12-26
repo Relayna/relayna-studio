@@ -325,6 +325,30 @@ async def test_spooltail_evidence_survives_projection_restart(database: StudioDa
 
 
 @pytest.mark.asyncio
+async def test_ingest_rejects_service_deleted_after_lookup(database, redis, monkeypatch):
+    from relayna_studio.events import StudioEventIngestService
+
+    registry = PostgresServiceRegistryStore(database)
+    await registry.create(service_record())
+    service = ServiceRegistryService(store=registry)
+    store = PostgresStudioEventStore(database, redis)
+    lookup = service.get_service
+
+    async def delete_after_lookup(service_id):
+        record = await lookup(service_id)
+        await registry.delete(service_id)
+        return record
+
+    monkeypatch.setattr(service, "get_service", delete_after_lookup)
+    async with AsyncClient() as client:
+        result = await StudioEventIngestService(service, store, client).ingest_events([event_envelope()])
+    assert (result.invalid, result.inserted, result.duplicate) == (1, 0, 0)
+    async with database.sessions() as session:
+        for table in (events, task_projections, outbox):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
+
+
+@pytest.mark.asyncio
 async def test_event_transactional_projection_dedupe_queries_retention_and_outbox(
     database: StudioDatabase, redis: Redis
 ) -> None:
@@ -600,7 +624,13 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
     for field in ("environment", "status", "health", "tag"):
         assert (await service.search_services(filters.model_copy(update={field: "missing"}))).count == 0
     text_page = await service.search_services(StudioServiceSearchQuery(query="pay", tag=" "))
-    assert text_page.items[0].matched_fields == ["name", "tags"]
+    assert text_page.count == 8
+    for item in text_page.items:
+        assert item.matched_fields == (["name", "tags"] if item.service_id == "f" else ["tags"])
+    tag_page = await service.search_services(StudioServiceSearchQuery(query="CRI pay"))
+    assert tag_page.count == 8
+    assert all(item.matched_fields == ["tags"] for item in tag_page.items)
+    assert (await service.search_services(StudioServiceSearchQuery(query="ritical"))).count == 0
 
     for cursor in (
         _encode_cursor({"name": "stale", "service_id": first.items[-1].service_id}),
@@ -876,6 +906,33 @@ async def test_search_health_members_settings_notifications_and_coordination(
             checked.set()
 
     assert await asyncio.gather(first(), second()) == [True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_concurrent_email_patches_preserve_omitted_fields(database, monkeypatch, existing):
+    from contextlib import asynccontextmanager
+
+    settings = PostgresFailedTaskEmailSettingsStore(database, default_enabled=True)
+    if existing:
+        await settings.update(enabled=True, batch_wait_seconds=5)
+    # Both callers must reach the write transaction before either can commit.
+    ready = asyncio.Barrier(2)
+    transaction = database.transaction
+
+    @asynccontextmanager
+    async def simultaneous_writes():
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        async with transaction() as session:
+            yield session
+
+    monkeypatch.setattr(database, "transaction", simultaneous_writes)
+    await asyncio.gather(settings.update(enabled=False), settings.update(batch_wait_seconds=30))
+    saved = await settings.get()
+    assert not saved.enabled and saved.batch_wait_seconds == 30
+    async with database.sessions() as session:
+        latest = await session.scalar(select(audit_log.c.details).order_by(audit_log.c.id.desc()).limit(1))
+    assert latest == {"enabled": False, "batch_wait_seconds": 30}
 
 
 @pytest.mark.asyncio
@@ -1486,6 +1543,40 @@ def test_lifespan_cancels_stuck_background_tasks(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_lifespan_closes_remaining_resources_after_shutdown_failure(monkeypatch, close_fails):
+    from contextlib import nullcontext
+
+    app = create_studio_app(
+        redis_url=REDIS_URL,
+        database_url=DATABASE_URL,
+        pull_sync_interval_seconds=None,
+        health_refresh_interval_seconds=None,
+        retention_prune_interval_seconds=None,
+    )
+    with pytest.raises(RuntimeError, match="client close failed") if close_fails else nullcontext():
+        async with app.router.lifespan_context(app):
+            runtime = get_studio_runtime(app)
+            if not close_fails:
+                runtime.pull_sync_task = asyncio.create_task(asyncio.sleep(60))
+                runtime.pull_sync_task.cancel()
+            close_redis = AsyncMock(wraps=runtime.redis.aclose)
+            dispose = AsyncMock(wraps=runtime.database.dispose)
+            monkeypatch.setattr(runtime.redis, "aclose", close_redis)
+            monkeypatch.setattr(runtime.database, "dispose", dispose)
+            if close_fails:
+                await runtime.http_client.aclose()
+                monkeypatch.setattr(
+                    runtime.http_client, "aclose", AsyncMock(side_effect=RuntimeError("client close failed"))
+                )
+    assert runtime.pull_sync_task is runtime.outbox_relay_task is None
+    assert all(client.is_closed for client in runtime._provider_http_clients)
+    close_redis.assert_awaited_once()
+    dispose.assert_awaited_once()
+    assert not hasattr(app.state, "studio")
+
+
+@pytest.mark.asyncio
 async def test_schema_has_required_constraints_indexes_and_audit_trigger(database: StudioDatabase) -> None:
     async with database.engine.connect() as connection:
         indexes = set(
@@ -1787,6 +1878,29 @@ async def test_service_deletion_revokes_profiles_before_id_reuse(database):
     # A new explicit import after registration is supported.
     await store.save(original.service_id, original.environment, profile, expected_base_url=original.base_url)
     assert await store.get_profiles(original.service_id, original.environment) == [profile]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource,operation,status", [("runs", "archive", 200), ("jobs", "cleanup-verified", 403)])
+async def test_chamber_audit_preserves_long_ids_in_path(database, resource, operation, status):
+    app = FastAPI()
+    path = f"/studio/services/payments-api/load-tests/chamber/{resource}/{'x' * 200}/{operation}"
+
+    @app.post(path, status_code=status)
+    async def mutate():
+        return {}
+
+    app.add_middleware(StudioMutationAuditMiddleware, database=database)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://studio.test") as client:
+        assert (await client.post(path)).status_code == status
+    async with database.sessions() as session:
+        rows = (await session.execute(select(audit_log).order_by(audit_log.c.id))).mappings().all()
+    outcome = "succeeded" if status == 200 else "failed"
+    assert [row["action"] for row in rows] == [
+        f"chamber.{resource}.{operation}.requested",
+        f"chamber.{resource}.{operation}.{outcome}",
+    ]
+    assert {row["details"]["path"] for row in rows} == {path}
 
 
 @pytest.mark.asyncio
