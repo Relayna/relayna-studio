@@ -454,8 +454,6 @@ def _dt(value: str | datetime | None) -> datetime | None:
 
 
 def _json_model(value: Any) -> Any:
-    if value is None:
-        return None
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
     return value
@@ -576,22 +574,7 @@ def _service_values(record: ServiceRecord) -> dict[str, Any]:
 
 
 def _service_from_row(row: RowMapping) -> ServiceRecord:
-    record = ServiceRecord.model_validate(
-        {
-            "service_id": row["service_id"],
-            "name": row["name"],
-            "base_url": row["base_url"],
-            "environment": row["environment"],
-            "tags": row["tags"] or [],
-            "auth_mode": row["auth_mode"],
-            "status": row["status"],
-            "capabilities": row["capabilities"],
-            "last_seen_at": row["last_seen_at"],
-            "log_config": row["log_config"],
-            "metrics_config": row["metrics_config"],
-            "trace_config": row["trace_config"],
-        }
-    )
+    record = ServiceRecord.model_validate({**row, "tags": row["tags"] or []})
     record._revision = row["updated_at"]
     return record
 
@@ -1385,17 +1368,7 @@ class PostgresStudioSearchStore:
         return {_task_document_id(row.service_id, row.task_id) for row in rows}
 
     async def get_service_document(self, service_id: str) -> StudioServiceSearchDocument | None:
-        async with self.database.sessions() as session:
-            row = (
-                (
-                    await session.execute(
-                        select(service_projections).where(service_projections.c.service_id == service_id)
-                    )
-                )
-                .mappings()
-                .one_or_none()
-            )
-        return _service_projection_from_row(row) if row else None
+        return (await self.get_service_documents([service_id])).get(service_id)
 
     async def get_service_documents(self, service_ids: list[str]) -> dict[str, StudioServiceSearchDocument]:
         if not service_ids:
@@ -1539,23 +1512,10 @@ def _task_values(document: StudioTaskSearchDocument) -> dict[str, Any]:
 
 
 def _task_from_row(row: RowMapping) -> StudioTaskSearchDocument:
-    return StudioTaskSearchDocument(
-        service_id=row["service_id"],
-        service_name=row["service_name"],
-        environment=row["environment"],
-        task_id=row["task_id"],
-        correlation_id=row["correlation_id"],
-        status=row["status"],
-        stage=row["stage"],
-        first_seen_at=_iso_or_none(row["first_seen_at"]),
-        last_seen_at=_iso_or_none(row["last_seen_at"]),
-        latest_event_type=row["latest_event_type"],
-        latest_event_at=_iso_or_none(row["latest_event_at"]),
-        latest_ingested_at=_iso_or_none(row["latest_ingested_at"]),
-        detail_path=row["detail_path"],
-        expires_at=_iso_or_none(row["expires_at"]),
-        source=row["source"],
-    )
+    values = dict(row)
+    for key in ("first_seen_at", "last_seen_at", "latest_event_at", "latest_ingested_at", "expires_at"):
+        values[key] = _iso_or_none(row[key])
+    return StudioTaskSearchDocument.model_validate(values)
 
 
 def _service_projection_values(document: StudioServiceSearchDocument) -> dict[str, Any]:
@@ -1573,16 +1533,8 @@ def _service_projection_values(document: StudioServiceSearchDocument) -> dict[st
 
 
 def _service_projection_from_row(row: RowMapping) -> StudioServiceSearchDocument:
-    return StudioServiceSearchDocument(
-        service_id=row["service_id"],
-        name=row["name"],
-        environment=row["environment"],
-        tags=row["tags"] or [],
-        status=row["status"],
-        health_status=row["health_status"],
-        base_url=row["base_url"],
-        auth_mode=row["auth_mode"],
-        last_seen_at=_iso_or_none(row["last_seen_at"]),
+    return StudioServiceSearchDocument.model_validate(
+        {**row, "tags": row["tags"] or [], "last_seen_at": _iso_or_none(row["last_seen_at"])}
     )
 
 
