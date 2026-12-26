@@ -1029,6 +1029,31 @@ def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("join", list(JoinMode))
+async def test_task_detail_without_join_candidates_skips_registry_scan(join: JoinMode) -> None:
+    registry = AsyncMock()
+    registry.get_service.return_value = make_record(service_id="source")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/status/root":
+            return httpx.Response(200, json={"task_id": "root", "event": {"status": "running"}})
+        if request.url.path == "/history":
+            return httpx.Response(200, json={"events": []})
+        if request.url.path == "/dlq/messages":
+            return httpx.Response(200, json={"items": []})
+        assert request.url.path == "/executions/root/graph"
+        raise httpx.ReadError("connection dropped")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        detail = await StudioFederationService(registry, client).get_task_detail("source", "root", join=join)
+
+    registry.get_service.assert_awaited_once_with("source")
+    registry.list_services.assert_not_awaited()
+    assert detail.joined_refs == detail.join_warnings == []
+    assert [error.code for error in detail.errors] == ["upstream_transport_error"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_peers", [False, True])
 async def test_federated_joins_only_probe_other_services(with_peers: bool) -> None:
     ids = ["source", "z", "a", "denied", "offline"] if with_peers else ["source"]
@@ -1062,7 +1087,10 @@ async def test_federated_joins_only_probe_other_services(with_peers: bool) -> No
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         service = StudioFederationService(registry, client)
         detail = await service.get_task_detail("source", "root", join=JoinMode.ALL)
+        registry.list_services.assert_awaited_once_with()
+        registry.list_services.reset_mock()
         search = await service.search_tasks("root", join=JoinMode.ALL)
+        registry.list_services.assert_awaited_once_with()
 
     assert [ref.task_id for ref in detail.task_ref.child_refs] == children
     assert [ref.matched_value for ref in detail.joined_refs] == (["first", "last"] if with_peers else [])
@@ -1116,7 +1144,9 @@ async def test_lineage_joins_preserve_status_and_graph_parents_without_correlati
         service = StudioFederationService(registry, client)
         detail = await service.get_task_detail("source", "root", join=JoinMode.LINEAGE)
         search = await service.search_tasks("root", join=JoinMode.ALL)
+        registry.list_services.reset_mock()
         correlation = await service.get_task_detail("source", "root", join=JoinMode.CORRELATION)
+        registry.list_services.assert_not_awaited()
 
     assert detail.task_ref.correlation_id is None
     assert [ref.task_id for ref in detail.task_ref.parent_refs] == parents
@@ -1404,12 +1434,15 @@ def test_federation_routes_normalize_disabled_timeout_invalid_json_and_not_found
             install_status_service(app, stem)
 
         disabled_response = client.get("/studio/services/disabled-api/status/task-123")
+        disabled_detail = client.get("/studio/tasks/disabled-api/task-123", params={"join": "all"})
         timeout_response = client.get("/studio/services/timeout-api/status/task-123")
         invalid_json_response = client.get("/studio/services/invalid-json-api/status/task-123")
         missing_response = client.get("/studio/services/missing-api/status/task-123")
 
         assert disabled_response.status_code == 503
         assert disabled_response.json()["code"] == "service_disabled"
+        assert disabled_detail.status_code == 503
+        assert disabled_detail.json()["code"] == "service_disabled"
         assert timeout_response.status_code == 504
         assert timeout_response.json()["code"] == "upstream_timeout"
         assert invalid_json_response.status_code == 502
