@@ -49,6 +49,80 @@ async function builder() { const onPlan = vi.fn(); show(<AssessmentBuilder base=
 async function planned(onPlan: ReturnType<typeof vi.fn>) { click("Review assessment"); await waitFor(() => expect(onPlan).toHaveBeenCalled()); return JSON.parse(mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"))![1].body); }
 
 describe("assessment regressions", () => {
+  it.each(["Kubernetes context", "Namespace"])("invalidates discovery after editing %s", async (field) => {
+    await builder(); change("Reusable target", "target-1"); click("Discover namespace");
+    await screen.findByText("Use Service discovered");
+    change(field, "other");
+    expect(screen.queryByText("Use Service discovered")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Discovery complete/)).not.toBeInTheDocument();
+    click("Scenario"); change("Assessment goal", "baseline"); click("Propose goal");
+    await screen.findByText("Completed tasks");
+    const request = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/actions/propose"))!;
+    expect(JSON.parse(request[1].body).discovery_complete).toBe(false);
+  });
+  it("keeps a planning namespace base separate from discovery", async () => {
+    const onPlan = await builder();
+    const document = config();
+    document.runtime = { ...document.runtime, kubernetesContext: "aks", namespaceBase: "generated" };
+    click("Advanced"); edit("Complete assessment configuration", document); click("Target");
+    expect(screen.getByText(/Namespace base for planning: generated/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Namespace")).toHaveValue("");
+    change("Namespace", "specific");
+    expect(screen.getByText("Discover namespace")).toBeEnabled();
+    change("Namespace", "");
+    expect(screen.getByLabelText("Namespace")).toHaveValue("");
+    expect(screen.getByText("Discover namespace")).toBeDisabled();
+    expect((await planned(onPlan)).config.runtime.namespaceBase).toBe("generated");
+  });
+  it("shows and blocks cleared numeric values until corrected across sections", async () => {
+    const onPlan = await builder();
+    change("Service port", "");
+    expect(screen.getByText("Review assessment")).toBeDisabled();
+    change("Service port", "9090"); click("Traffic"); change("Traffic adapter", "relayna");
+    for (const [label, value] of [["Expected status", "201"], ["Task concurrency", "2"], ["Total task iterations", "3"], ["Scheduling window seconds", "4"]]) {
+      change(label, "");
+      expect(screen.getByLabelText(label)).toHaveValue(null);
+      expect(screen.getByText("Review assessment")).toBeDisabled();
+      change(label, value);
+    }
+    const plan = await planned(onPlan);
+    expect(plan.config.traffic.journeys[0]).toMatchObject({ expectedStatus: 201, vus: 2, iterations: 3, durationSeconds: 4 });
+    expect(plan.config.runtime.trafficAccess.servicePort).toBe(9090);
+  });
+  it("requires another review when a file replaces validated text", async () => {
+    await builder(); click("Scenario"); change("Import scenario YAML or JSON", "first"); click("Validate scenario");
+    await screen.findByText("Compatibility review");
+    fireEvent.change(screen.getByLabelText("Choose scenario file"), { target: { files: [{ size: 6, text: async () => "second" }] } });
+    await screen.findByDisplayValue("second");
+    expect(screen.queryByText("Load reviewed scenario")).not.toBeInTheDocument();
+  });
+  it("rejects unsafe rendered fields and file lists without replacing valid journeys", async () => {
+    const onPlan = await builder();
+    const document = config();
+    click("Advanced");
+    document.traffic.journeys = [{ name: {} }];
+    edit("Complete assessment configuration", document);
+    expect(screen.getByText(/Journey name, method/)).toBeInTheDocument();
+    document.traffic.journeys = [{ requestEncoding: "multipart", multipart: { files: {} } }];
+    edit("Complete assessment configuration", document);
+    expect(screen.getByText(/Journey multipart.files/)).toBeInTheDocument();
+    document.traffic.journeys = [];
+    document.traffic.load = { model: {} };
+    edit("Complete assessment configuration", document);
+    expect(screen.getByText("Load model must be text.")).toBeInTheDocument();
+    click("Experiments"); change("Experiment family", "dependency_delay");
+    edit("Experiment configuration", { family: {} });
+    expect(screen.getByText("Experiment family must be text.")).toBeInTheDocument();
+    click("Traffic");
+    edit("Journey 1 advanced options", { requestEncoding: "multipart", multipart: { files: [{ filename: {} }] } });
+    expect(screen.getByText(/Journey multipart.files/)).toBeInTheDocument();
+    expect((await planned(onPlan)).config.traffic.journeys).toEqual(config().traffic.journeys);
+  });
+  it("skips occupied journey names after removing a middle journey", async () => {
+    const onPlan = await builder(); click("Traffic"); click("Add journey"); click("Add journey");
+    click("Remove journey 2"); click("Add journey");
+    expect((await planned(onPlan)).config.traffic.journeys.map((item: { name: string }) => item.name)).toEqual(["baseline", "journey-3", "journey-4"]);
+  });
   it.each(["scenario", "advanced"])("preserves the full deployment when editing via %s import", async (source) => {
     const onPlan = await builder();
     const document = config();
