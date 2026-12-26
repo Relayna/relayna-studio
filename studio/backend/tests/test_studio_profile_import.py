@@ -76,7 +76,8 @@ def imported(monkeypatch):
     )
     records = {}
 
-    async def save(service_id, env, profile):
+    async def save(service_id, env, profile, *, expected_base_url):
+        assert expected_base_url == "http://translation.internal"
         key = (service_id, env, profile["id"])
         if key in records and records[key] != profile:
             raise HTTPException(409, "Already imported")
@@ -209,7 +210,7 @@ def test_import_discards_sensitive_inputs_and_execution_extras(imported):
 async def test_merged_profiles_follow_environment(imported):
     _, bridge, service, *_ = imported
     bridge.profiles = {"svc": {"environment": "staging", "profiles": [{"id": "deployment"}]}}
-    await bridge.profile_store.save("svc", "staging", {"id": "saved"})
+    await bridge.profile_store.save("svc", "staging", {"id": "saved"}, expected_base_url=service.base_url)
     assert [p["id"] for p in (await bridge.settings("svc", "staging"))["profiles"]] == ["deployment", "saved"]
     assert (await bridge.settings("svc", "production"))["profiles"] == []
 
