@@ -9,7 +9,7 @@ import redis_test_support
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
 from redis_transactions import FakeTransactions
-from relayna_studio import ServiceStatus, create_studio_app, get_studio_runtime
+from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
 from relayna_studio.events import RedisStudioEventStore, StudioEventEnvelope, StudioEventStream, StudioPullSyncWorker
 from test_studio_federation import install_service, make_capability_document, make_record
 
@@ -102,6 +102,8 @@ class FakePipeline:
 
 
 class FakeRedis(FakeTransactions):
+    instances: list[FakeRedis] = []
+
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
@@ -359,7 +361,7 @@ def test_studio_pull_sync_refuses_stored_disallowed_base_url_before_request(monk
 
     with TestClient(app):
         runtime = get_studio_runtime(app)
-        service = make_record(
+        service: ServiceRecord = make_record(
             service_id="unsafe-api",
             base_url="http://10.0.0.10:8000",
             status=ServiceStatus.HEALTHY,
