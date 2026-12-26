@@ -185,6 +185,8 @@ class _ProfileStore:
                     select(operator_settings.c.value).where(operator_settings.c.setting_key.startswith(_PREFIX))
                 )
             )
+            if not profiles:
+                return []
             records = (
                 (
                     await session.execute(
@@ -199,15 +201,14 @@ class _ProfileStore:
                 .mappings()
                 .all()
             )
+        used_by: dict[str, set[str]] = {p["id"]: set() for p in profiles}
+        for record in records:
+            for field in _CONFIGS.values():
+                profile_id = (record[field] or {}).get("profile_id")
+                if isinstance(profile_id, str) and profile_id in used_by:
+                    used_by[profile_id].add(record["service_id"])
         return [
-            self.public(
-                p,
-                sorted(
-                    r["service_id"]
-                    for r in records
-                    if any((r[field] or {}).get("profile_id") == p["id"] for field in _CONFIGS.values())
-                ),
-            )
+            self.public(p, sorted(used_by[p["id"]]))
             for p in sorted(profiles, key=lambda p: (p["environment"], p["provider"], p["name"].casefold()))
         ]
 
