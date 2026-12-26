@@ -575,16 +575,19 @@ class StudioSearchService(StudioSearchIndexer):
             page = [StudioServiceSearchItem(**document.model_dump()) for document in documents]
             return StudioServiceSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
 
-        first_candidates = getattr(self.store, "_first_service_text_candidates", None)
-        if query_terms and not query.cursor and callable(first_candidates):
+        text_candidates = getattr(self.store, "_service_text_candidates", None)
+        # Keep the combined SQL query bounded. Longer queries use the per-token path.
+        if 0 < len(query_terms) <= 8 and not query.cursor and callable(text_candidates):
             limit = max(1, query.limit)
-            candidates = await first_candidates(filters, query_terms, limit=limit)
+            candidates = await text_candidates(filters, query_terms, limit=limit)
             if candidates is not None:
                 result = _service_search_response(candidates, query_terms, query)
                 # A substring or URL hit may fail Python's same-field prefix
                 # check. A full window then cannot prove the next cursor.
                 if len(candidates) <= limit or result.next_cursor:
                     return result
+            candidates = await text_candidates(filters, query_terms, limit=None)
+            return _service_search_response(candidates, query_terms, query)
 
         filter_sets = [
             await self.store.list_service_document_ids_for_filter(field, value) for field, value in filters.items()

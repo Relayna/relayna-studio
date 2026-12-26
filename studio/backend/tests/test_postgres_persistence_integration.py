@@ -627,7 +627,7 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
     async def compare(query: StudioServiceSearchQuery):
         with monkeypatch.context() as legacy:
             legacy.setattr(store, "_search_service_page", None, raising=False)
-            legacy.setattr(store, "_first_service_text_candidates", None, raising=False)
+            legacy.setattr(store, "_service_text_candidates", None, raising=False)
             expected = await service.search_services(query)
         actual = await service.search_services(query)
         assert actual == expected
@@ -732,6 +732,12 @@ async def test_postgres_service_search_bounds_rows_and_queries(database: StudioD
         assert [item.service_id for item in selective.items] == ["svc-1001"]
         assert rows == [1]
 
+        # URL hits qualify as candidates but cannot populate matched_fields.
+        rows.clear()
+        url_only = await service.search_services(StudioServiceSearchQuery(query="example", limit=25))
+        assert url_only.count == 0 and url_only.next_cursor is None
+        assert rows == [26, 1001]
+
         # A substring in the first window must not hide a later match or lose the cursor.
         async with database.transaction() as session:
             await session.execute(
@@ -739,7 +745,9 @@ async def test_postgres_service_search_bounds_rows_and_queries(database: StudioD
                 .where(service_projections.c.service_id == first.items[0].service_id)
                 .values(name="A reprojected service")
             )
+        rows.clear()
         refilled = await service.search_services(StudioServiceSearchQuery(query="project", limit=25))
+        assert rows == [26, 1001]
         assert refilled.next_cursor
         assert [item.service_id for item in refilled.items] == [
             item.service_id for item in [*first.items[1:], second.items[0]]

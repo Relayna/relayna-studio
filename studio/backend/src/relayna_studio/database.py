@@ -1462,20 +1462,27 @@ class PostgresStudioSearchStore:
     async def list_service_document_ids_for_token(self, token: str) -> set[str]:
         return await self._service_ids(self._service_token_filter(token))
 
-    async def _first_service_text_candidates(
-        self, filters: dict[str, str], terms: list[str], *, limit: int
+    async def _service_text_candidates(
+        self, filters: dict[str, str], terms: list[str], *, limit: int | None
     ) -> list[StudioServiceSearchDocument] | None:
-        # Bound the number of LIKE clauses. Longer queries use the per-token path.
-        if len(terms) > 8:
-            return None
         table = service_projections.c
+        candidates = (
+            select(service_projections)
+            .where(*(self._service_filter(field, value) for field, value in filters.items()))
+            .where(*(self._service_token_filter(term) for term in terms))
+        )
+        if limit is None:
+            # Recheck all candidates directly, without sending their IDs back
+            # to PostgreSQL for hydration. Release the connection before parsing.
+            async with self.database.sessions() as session:
+                result = await session.execute(candidates)
+            return [_service_projection_from_row(row) for row in result.mappings()]
+
         # Sort uncertain names first so LIMIT cannot hide an earlier Python
         # lowercase key. Only trust a truncated window if every name is ASCII.
         ascii_name = self._ascii_service_name()
         statement = (
-            select(service_projections, ascii_name.label("ascii_name"))
-            .where(*(self._service_filter(field, value) for field, value in filters.items()))
-            .where(*(self._service_token_filter(term) for term in terms))
+            candidates.add_columns(ascii_name.label("ascii_name"))
             .order_by(ascii_name, func.lower(table.name.collate("C")), table.service_id.collate("C"))
             .limit(limit + 1)
         )
