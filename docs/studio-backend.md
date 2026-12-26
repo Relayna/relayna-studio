@@ -849,7 +849,6 @@ from fastapi import FastAPI
 from relayna.api import (
     BROKER_DLQ_CAPABILITY_ROUTE_IDS,
     DLQ_CAPABILITY_ROUTE_IDS,
-    STATUS_CAPABILITY_ROUTE_IDS,
     create_capabilities_router,
     create_dlq_router,
     create_relayna_lifespan,
@@ -882,7 +881,6 @@ app.include_router(
     create_capabilities_router(
         topology=topology,
         supported_routes=merge_capability_route_ids(
-            STATUS_CAPABILITY_ROUTE_IDS,
             DLQ_CAPABILITY_ROUTE_IDS,
             BROKER_DLQ_CAPABILITY_ROUTE_IDS,
         ),
@@ -1105,7 +1103,7 @@ The response is a stable, read-only catalog:
   "services": [
     {
       "studio_service_id": "payments-api",
-      "name": "payments-api",
+      "name": "payments-api-682a1c47",
       "display_name": "Payments API",
       "base_url": "https://payments.example.test",
       "environment": "prod",
@@ -1116,11 +1114,11 @@ The response is a stable, read-only catalog:
         "supported_routes": ["status.latest", "history.list"],
         "feature_flags": ["execution_graphs"]
       },
-      "default_route_pattern": "/services/payments-api/*"
+      "default_route_pattern": "/services/payments-api-682a1c47/*"
     },
     {
       "studio_service_id": "Payments API",
-      "name": "payments-api-185bfb25",
+      "name": "payments-api-27a5be46",
       "display_name": "Payments API Legacy",
       "base_url": "https://payments-legacy.example.test",
       "environment": "prod",
@@ -1128,7 +1126,7 @@ The response is a stable, read-only catalog:
       "auth_mode": "internal_network",
       "status": "degraded",
       "capabilities": {},
-      "default_route_pattern": "/services/payments-api-185bfb25/*"
+      "default_route_pattern": "/services/payments-api-27a5be46/*"
     }
   ]
 }

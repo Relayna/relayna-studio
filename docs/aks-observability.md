@@ -229,9 +229,7 @@ loki.source.kubernetes "pods" {
 loki.process "relayna" {
   stage.json {
     expressions = {
-      level          = "level",
-      task_id        = "task_id",
-      correlation_id = "correlation_id",
+      level = "level",
     }
   }
 
@@ -445,7 +443,9 @@ OTEL_SERVICE_NAME=orders-api
 ## Studio service registration
 
 Register each Relayna service with `log_config`, `metrics_config`, and
-`trace_config` when all observability phases are enabled:
+`trace_config` when all observability phases are enabled. Leave
+`correlation_id_label` null for the Alloy pipeline above. Set it only when
+your Loki streams carry a correlation ID label.
 
 ```json
 {
@@ -470,7 +470,7 @@ Register each Relayna service with `log_config`, `metrics_config`, and
     "task_match_mode": "contains",
     "task_match_template": "{task_id}",
     "task_id_label": null,
-    "correlation_id_label": "correlation_id",
+    "correlation_id_label": null,
     "level_label": "level"
   },
   "metrics_config": {
@@ -576,12 +576,17 @@ def configure_observability(*, service: str, app: str, env: str) -> structlog.Bo
 ```
 
 Expose Relayna federation routes, metrics, status history, events, execution
-graphs, and observations from the API process:
+graphs, and observations from the API process. Supply the service's Relayna
+`topology` and mount the fixed `/events/feed` route before `/events/{task_id}`
+so Studio receives JSON when it polls the feed.
 
 ```python
 from fastapi import FastAPI
 
 from relayna.api import (
+    EVENTS_CAPABILITY_ROUTE_IDS,
+    EXECUTION_CAPABILITY_ROUTE_IDS,
+    STATUS_CAPABILITY_ROUTE_IDS,
     create_capabilities_router,
     create_events_router,
     create_execution_router,
@@ -589,6 +594,7 @@ from relayna.api import (
     create_relayna_lifespan,
     create_status_router,
     get_relayna_runtime,
+    merge_capability_route_ids,
 )
 
 app = FastAPI(
@@ -603,8 +609,18 @@ app = FastAPI(
 runtime = get_relayna_runtime(app)
 logger = configure_observability(service="orders-api", app="orders-api", env="prod-aks")
 
-app.include_router(create_capabilities_router(topology=topology))
+app.include_router(
+    create_capabilities_router(
+        topology=topology,
+        supported_routes=merge_capability_route_ids(
+            STATUS_CAPABILITY_ROUTE_IDS,
+            EVENTS_CAPABILITY_ROUTE_IDS,
+            EXECUTION_CAPABILITY_ROUTE_IDS,
+        ),
+    )
+)
 app.include_router(create_metrics_router(runtime.metrics))
+app.include_router(create_events_router(service_event_store=runtime.service_event_store))
 app.include_router(
     create_status_router(
         sse_stream=runtime.sse_stream,
@@ -612,19 +628,20 @@ app.include_router(
         latest_status_store=runtime.store,
     )
 )
-app.include_router(create_events_router(service_event_store=runtime.service_event_store))
 app.include_router(create_execution_router(execution_graph_service=runtime.execution_graph_service))
 ```
 
 Wire the worker to the same Redis observation store, expose worker metrics, and
 emit task-aware JSON logs. Relayna handles trace propagation across RabbitMQ
-headers; the worker only needs the OpenTelemetry SDK configured at startup.
+headers. Configure the OpenTelemetry SDK at startup, supply your initialized
+`rabbitmq_client`, and call `await run_worker()` from the worker entry point.
 
 ```python
 from redis.asyncio import Redis
 
 from relayna.api import RelaynaMetrics, start_metrics_http_server
-from relayna.consumer import RetryPolicy, TaskConsumer
+from relayna.consumer import RetryPolicy, TaskConsumer, TaskContext
+from relayna.contracts import TaskEnvelope
 from relayna.observability import RedisObservationStore, make_redis_observation_sink
 
 redis = Redis.from_url("redis://redis.default.svc.cluster.local:6379/0")
@@ -633,11 +650,11 @@ logger = configure_observability(service="orders-api", app="orders-worker", env=
 metrics = RelaynaMetrics(service="orders-api")
 
 
-async def handle_order(message: dict) -> None:
+async def handle_order(message: TaskEnvelope, context: TaskContext) -> None:
     logger.info(
         "order_handler_started",
-        task_id=message["task_id"],
-        correlation_id=message.get("correlation_id"),
+        task_id=message.task_id,
+        correlation_id=message.correlation_id,
         stage="worker",
     )
     ...
@@ -651,8 +668,10 @@ consumer = TaskConsumer(
     metrics=metrics,
 )
 
-start_metrics_http_server(metrics, port=8001)
-await consumer.run_forever()
+
+async def run_worker() -> None:
+    start_metrics_http_server(metrics, port=8001)
+    await consumer.run_forever()
 ```
 
 Use low-cardinality pod labels and Prometheus scrape annotations on both API and
@@ -669,10 +688,15 @@ metadata:
     prometheus.io/path: "/metrics"
 ```
 
-Register the service in Studio with all three provider configs:
+Register the service with a Studio administrator account. In Entra mode,
+use a signed-in admin session with its CSRF token. For an operator-mode
+sandbox, set `STUDIO_URL` to the trusted HTTPS origin and load
+`STUDIO_OPERATOR_TOKEN` from your secret manager. The `internal_network`
+setting describes how Studio connects to Orders API.
 
 ```bash
-curl -X POST http://studio-backend.studio.svc.cluster.local:8000/studio/services \
+curl --fail-with-body --proto '=https' "${STUDIO_URL:?}/studio/services" \
+  --header @- <<< "Authorization: Bearer ${STUDIO_OPERATOR_TOKEN:?}" \
   -H 'Content-Type: application/json' \
   -d '{
     "service_id": "orders-api",
@@ -744,16 +768,16 @@ kube-state-metrics with Relayna-compatible scrape, log-label, and OTLP trace
 forwarding defaults for all four phases. Review storage classes, resource
 requests, retention, auth, and network policy before using it in production.
 
-Useful overrides:
+To override the defaults, export these variables before running the script:
 
 ```bash
-NAMESPACE=observability
-STORAGE_CLASS=managed-csi
-LOKI_STORAGE_SIZE=10Gi
-PROMETHEUS_STORAGE_SIZE=20Gi
-TEMPO_STORAGE_SIZE=10Gi
-LOKI_RETENTION=168h
-PROMETHEUS_RETENTION=15d
-TEMPO_RETENTION=168h
-TEMPO_IMAGE=grafana/tempo:latest
+export NAMESPACE=observability
+export STORAGE_CLASS=managed-csi
+export LOKI_STORAGE_SIZE=10Gi
+export PROMETHEUS_STORAGE_SIZE=20Gi
+export TEMPO_STORAGE_SIZE=10Gi
+export LOKI_RETENTION=168h
+export PROMETHEUS_RETENTION=15d
+export TEMPO_RETENTION=168h
+export TEMPO_IMAGE=grafana/tempo:latest
 ```

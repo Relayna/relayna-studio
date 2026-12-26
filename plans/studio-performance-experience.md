@@ -236,10 +236,10 @@ flows. It will collect latency/command evidence when the environment permits.
 
 ## Concrete Steps
 
-Run from `/Users/jobz/Works/relayna` unless noted:
+Run from the repository root.
 
     make -C studio/backend test
-    cd studio/backend && uv run pytest --cov=relayna_studio --cov-report=term-missing tests
+    (cd studio/backend && uv run pytest --cov=relayna_studio --cov-report=term-missing tests)
     make -C apps/studio test
     make -C apps/studio build
     bash .codex/skills/code-change-verification/scripts/run.sh

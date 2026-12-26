@@ -73,6 +73,8 @@ def test_alloy_reads_only_local_pods_through_the_api(manifests):
     assert 'loki.source.kubernetes "pods"' in config
     assert "__path__" not in config
     assert "stage.cri" not in config
+    assert 'stage.json { expressions = { level = "level", } }' in config
+    assert 'stage.labels { values = { level = "level", } }' in config
     assert "targets = discovery.kubernetes.pods.targets" in config
     assert "targets = discovery.relabel.pod_logs.output" in config
     assert 'target_label = "service"' in config
