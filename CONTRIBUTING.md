@@ -26,6 +26,19 @@ Frontend formatting checks indentation, line endings, and whitespace using
 EditorConfig. Oxlint enforces correctness rules. Five rules with existing
 violations are configured as warnings.
 
+For a responsive layout check, open a local Studio screen with **synthetic data**
+in Playwright CLI. Once the screen is ready, run both captures in the same
+session from the repository root. Use the same session flag if you named it.
+
+```bash
+mkdir -p output/playwright
+playwright-cli run-code --filename scripts/studio-viewports.js
+```
+
+Review both PNGs in `output/playwright/`. The command also reports horizontal
+overflow in CSS pixels at 1440 × 960 and 390 × 844. Investigate any positive
+value. It restores the original viewport when the session has a fixed size.
+
 For backend integration tests and `make -C studio/backend coverage`, configure
 disposable PostgreSQL 16 and Redis 7 using `RELAYNA_STUDIO_TEST_DATABASE_URL`
 and `RELAYNA_STUDIO_TEST_REDIS_URL`. See the

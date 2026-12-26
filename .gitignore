@@ -12,3 +12,5 @@ reports/
 
 apps/studio/coverage/
 studio-dist/
+
+/output/playwright/studio-*.png
