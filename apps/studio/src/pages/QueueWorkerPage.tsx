@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { fetchCockpit } from "../api";
@@ -117,7 +117,7 @@ function Trend({
   );
 }
 
-function ServiceEvidence({
+const ServiceEvidence = memo(function ServiceEvidence({
   service,
   read,
   now,
@@ -522,7 +522,7 @@ function ServiceEvidence({
       )}
     </SectionCard>
   );
-}
+});
 
 export function QueueWorkerPage() {
   const state = useStudioServices();

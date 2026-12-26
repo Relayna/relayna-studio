@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from itertools import batched
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -27,6 +29,7 @@ from .registry import OutboundUrlPolicyError, StudioOutboundUrlPolicy
 LOGGER = logging.getLogger(__name__)
 MAX_BATCH_WAIT_SECONDS = 604800
 NOTIFIED_PAIR_NAMESPACE = "notified-v2"
+_HISTORY_READ_SIZE = 256
 
 
 class FailedTaskEmailNotificationError(RuntimeError):
@@ -103,6 +106,11 @@ class FailedTaskNotificationHistoryStore(Protocol):
     async def save_pending(self, pending: dict[str, Any]) -> None: ...
 
     async def clear_pending(self) -> None: ...
+
+
+@runtime_checkable
+class _BatchNotificationHistoryStore(Protocol):
+    async def notified_pairs(self, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]: ...
 
 
 class RedisFailedTaskEmailSettingsStore:
@@ -243,14 +251,8 @@ class FailedTaskEmailNotificationService:
         pending = await self._load_pending_batch()
         # A crash can leave the batch in place after individual delivery markers commit.
         if pending["items"]:
-            retries = []
-            for item in pending["items"]:
-                service_id = _string_field(item, "service_id")
-                failure_id = _string_field(item, "failure_id")
-                if service_id and failure_id and not await self._is_notified(service_id, failure_id):
-                    retries.append(item)
-            pending["items"] = retries
-            if not retries:
+            pending["items"] = [item async for item in self._unnotified_items(pending["items"])]
+            if not pending["items"]:
                 pending["started_at"] = _utc_now()
         await self._queue_new_items(pending)
         pending["items"] = await self._confirm_reused_failures(pending["items"])
@@ -267,23 +269,44 @@ class FailedTaskEmailNotificationService:
         return await self._send_batch_notification(pending["items"])
 
     async def _queue_new_items(self, pending: dict[str, Any]) -> None:
-        pending_keys: set[tuple[str, str]] | None = None
-        for item in await self._list_unreviewed_failed_task_items():
-            service_id = _string_field(item, "service_id")
-            failure_id = _string_field(item, "failure_id")
-            if not service_id or not failure_id:
-                continue
-            if pending_keys is None:
-                pending_keys = {_item_key(existing) for existing in pending["items"]}
-            key = (service_id, failure_id)
-            if key in pending_keys:
-                continue
-            if await self._is_notified(service_id, failure_id):
-                continue
+        items = await self._list_unreviewed_failed_task_items()
+        if not items:
+            return
+        pending_keys = {_item_key(existing) for existing in pending["items"]}
+        async for item in self._unnotified_items(items, pending_keys=pending_keys):
             if not pending.get("started_at"):
                 pending["started_at"] = _utc_now()
             pending["items"].append(item)
-            pending_keys.add(key)
+
+    async def _unnotified_items(
+        self, items: list[dict[str, Any]], *, pending_keys: set[tuple[str, str]] | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
+        history = self.history_store
+        for batch in batched(items, _HISTORY_READ_SIZE):
+            candidates = []
+            for item in batch:
+                service_id = _string_field(item, "service_id")
+                failure_id = _string_field(item, "failure_id")
+                if service_id and failure_id:
+                    candidates.append(((service_id, failure_id), item))
+
+            delivered = None
+            if isinstance(history, _BatchNotificationHistoryStore):
+                keys = dict.fromkeys(key for key, _ in candidates if not pending_keys or key not in pending_keys)
+                if not keys:
+                    continue
+                delivered = await history.notified_pairs(list(keys))
+
+            # Keep saved retries in order. Only new items need first-seen deduplication.
+            for key, item in candidates:
+                if pending_keys is not None and key in pending_keys:
+                    continue
+                notified = key in delivered if delivered is not None else await self._is_notified(*key)
+                if notified:
+                    continue
+                if pending_keys is not None:
+                    pending_keys.add(key)
+                yield item
 
     async def _send_email(self, *, title: str, body: str) -> None:
         try:
