@@ -466,6 +466,13 @@ function metricsResponse(taskId?: string | null) {
   };
 }
 
+async function flushRender() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
 async function flushRenderPromises() {
   await act(async () => {
     await Promise.resolve();
@@ -1041,12 +1048,6 @@ describe("App", () => {
     const baseImpl = fetchMock.getMockImplementation();
     let serviceListCalls = 0;
     let resolveRefresh: ((response: Response) => void) | null = null;
-    async function flushServicesRender() {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    }
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1054,9 +1055,6 @@ describe("App", () => {
 
       if (url === "/studio/services" && method === "GET") {
         serviceListCalls += 1;
-        if (serviceListCalls === 1) {
-          return serviceListResponse(services);
-        }
         if (serviceListCalls === 2) {
           return await new Promise<Response>((resolve) => {
             resolveRefresh = resolve;
@@ -1069,7 +1067,7 @@ describe("App", () => {
 
     const { unmount } = render(<App />);
 
-    await flushServicesRender();
+    await flushRender();
     expect(screen.getByText("Registered Services")).toBeInTheDocument();
 
     expect(serviceListCalls).toBe(1);
@@ -1134,17 +1132,7 @@ describe("App", () => {
   });
 
   it("maps AKS-friendly app and service labels into the generic log configuration payload", async () => {
-    let observedPayload:
-      | {
-          log_config?: {
-            pod_label?: string | null;
-            pod_match_mode?: string;
-            pod_value_template?: string | null;
-            source_label?: string | null;
-            service_selector_labels?: Record<string, string>;
-          } | null;
-        }
-      | null = null;
+    let observedPayload: Pick<MockServiceRecord, "log_config"> | null = null;
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1178,35 +1166,19 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Register Service" }));
 
     await screen.findByText("Registered service 'orders-api'.");
-    expect(observedPayload).not.toBeNull();
-    if (!observedPayload) {
-      throw new Error("Expected the service create payload to be captured.");
-    }
-    const capturedPayload = observedPayload as {
-      log_config?: {
-        pod_label?: string | null;
-        pod_match_mode?: string;
-        pod_value_template?: string | null;
-        source_label?: string | null;
-        service_selector_labels?: Record<string, string>;
-      } | null;
-    };
-    expect(capturedPayload.log_config?.source_label).toBe("app");
-    expect(capturedPayload.log_config?.pod_label).toBe("instance");
-    expect(capturedPayload.log_config?.pod_match_mode).toBe("regex");
-    expect(capturedPayload.log_config?.pod_value_template).toBe("{namespace}/{pod}:.*");
-    expect(capturedPayload.log_config?.service_selector_labels).toEqual({ service: "orders-service" });
+    expect(observedPayload).toEqual(expect.objectContaining({
+      log_config: expect.objectContaining({
+        source_label: "app",
+        pod_label: "instance",
+        pod_match_mode: "regex",
+        pod_value_template: "{namespace}/{pod}:.*",
+        service_selector_labels: { service: "orders-service" },
+      }),
+    }));
   });
 
   it("clears source_label when the app label key is removed in the editor", async () => {
-    let observedPayload:
-      | {
-          log_config?: {
-            source_label?: string | null;
-            service_selector_labels?: Record<string, string>;
-          } | null;
-        }
-      | null = null;
+    let observedPayload: Pick<MockServiceRecord, "log_config"> | null = null;
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1231,18 +1203,12 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Service" }));
 
     await screen.findByText("Updated service 'payments-api'.");
-    expect(observedPayload).not.toBeNull();
-    if (!observedPayload) {
-      throw new Error("Expected the service update payload to be captured.");
-    }
-    const capturedPayload: {
-      log_config?: {
-        source_label?: string | null;
-        service_selector_labels?: Record<string, string>;
-      } | null;
-    } = observedPayload;
-    expect(capturedPayload.log_config?.source_label).toBeNull();
-    expect(capturedPayload.log_config?.service_selector_labels).toEqual({ app: "payments-api" });
+    expect(observedPayload).toEqual(expect.objectContaining({
+      log_config: expect.objectContaining({
+        source_label: null,
+        service_selector_labels: { app: "payments-api" },
+      }),
+    }));
   });
 
   it("isolates activity, logs and a pending connection test when switching services", async () => {
@@ -2506,12 +2472,6 @@ describe("App", () => {
     let serviceListCalls = 0;
     let resolveBackgroundPoll: ((response: Response) => void) | null = null;
     const staleServices = [buildMockService()];
-    async function flushRender() {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    }
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -2519,16 +2479,10 @@ describe("App", () => {
 
       if (url === "/studio/services" && method === "GET") {
         serviceListCalls += 1;
-        if (serviceListCalls === 1) {
-          return serviceListResponse(services);
-        }
         if (serviceListCalls === 2) {
           return await new Promise<Response>((resolve) => {
             resolveBackgroundPoll = resolve;
           });
-        }
-        if (serviceListCalls === 3) {
-          return serviceListResponse(services);
         }
       }
 
@@ -4025,13 +3979,6 @@ describe("App", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-04-08T10:01:00Z"));
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
-
-    async function flushRender() {
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-    }
 
     render(<App />);
 
