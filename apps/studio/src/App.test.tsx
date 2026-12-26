@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildServicePayload, serviceToDraft } from "./api";
 import { App } from "./App";
 import { jsonResponse } from "./test/json-response";
-import type { ExecutionGraph, ServiceRecord } from "./types";
+import type { ExecutionGraph, ServiceMetricsConfig, ServiceRecord } from "./types";
 
 vi.mock("@xyflow/react", async () => {
   const React = await import("react");
@@ -479,6 +479,112 @@ async function flushRenderPromises() {
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
+  });
+}
+
+async function advanceAndFlush(milliseconds: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(milliseconds);
+  });
+  await flushRenderPromises();
+}
+
+function metricsConfigFor(podLabel: string): ServiceMetricsConfig {
+  return {
+    provider: "prometheus",
+    base_url: "https://prometheus.example.test",
+    namespace: "prod",
+    service_selector_labels: { app: "payments-api" },
+    namespace_label: "namespace",
+    pod_label: podLabel,
+    container_label: "container",
+    step_seconds: 30,
+    task_window_padding_seconds: 120,
+  };
+}
+
+function registerPodServices() {
+  const metricsConfig = metricsConfigFor("kubernetes_pod_name");
+  services[0] = { ...services[0], metrics_config: metricsConfig };
+  services.push({
+    ...buildMockService(),
+    service_id: "orders-api",
+    name: "Orders API",
+    base_url: "https://orders.example.test",
+    metrics_config: {
+      ...metricsConfig,
+      service_selector_labels: { app: "orders-api" },
+    },
+  });
+}
+
+function paymentsPodsResponse(includeNewWorker = false) {
+  const pods = [
+    { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
+    { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
+  ];
+  if (includeNewWorker) {
+    pods.push({ name: "payments-worker-ghi", namespace: "prod", phase: "Running", labels: { app: "worker" } });
+  }
+  return jsonResponse({ service_id: "payments-api", count: pods.length, pods });
+}
+
+function ordersResponse(url: string, method: string) {
+  if (method !== "GET") return;
+  if (url === "/studio/services/orders-api/pods") {
+    return jsonResponse({
+      service_id: "orders-api",
+      count: 2,
+      pods: [
+        { name: "orders-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
+        { name: "orders-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
+      ],
+    });
+  }
+  if (url.startsWith("/studio/services/orders-api/events?") || url.startsWith("/studio/services/orders-api/logs?")) {
+    return jsonResponse({ count: 0, items: [], next_cursor: null });
+  }
+  if (url.startsWith("/studio/services/orders-api/metrics")) {
+    return jsonResponse(metricsResponse(null));
+  }
+}
+
+function mockPodDiscovery() {
+  const baseImpl = fetchMock.getMockImplementation()!;
+  let podRequestCount = 0;
+  fetchMock.mockImplementation(async (input, init) => {
+    if (String(input) === "/studio/services/payments-api/pods" && (init?.method || "GET") === "GET") {
+      podRequestCount += 1;
+      return paymentsPodsResponse(podRequestCount > 1);
+    }
+    return baseImpl(input, init);
+  });
+}
+
+function getRequests() {
+  return fetchMock.mock.calls
+    .filter(([, init]) => (init?.method || "GET") === "GET")
+    .map(([input]) => new URL(String(input), "http://studio.test"));
+}
+
+function expectPodRequests(serviceId: string, pod: string) {
+  const requests = getRequests().filter((url) => url.searchParams.get("pod") === pod);
+  expect(requests.map((url) => url.pathname)).toContain(`/studio/services/${serviceId}/logs`);
+  const splitMetrics = requests.filter((url) => url.searchParams.get("split_by_pod") === "true");
+  expect(splitMetrics.map((url) => url.pathname)).toContain(`/studio/services/${serviceId}/metrics`);
+}
+
+async function navigateToOrdersAndCheckPods() {
+  act(() => {
+    window.history.pushState({}, "", "/services/orders-api");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+
+  expect(await screen.findByRole("heading", { name: "Orders API" })).toBeInTheDocument();
+  expect(await screen.findByText("Selected pods: orders-api-abc, orders-worker-def")).toBeInTheDocument();
+  await waitFor(() => {
+    expectPodRequests("orders-api", "orders-api-abc");
+    expectPodRequests("orders-api", "orders-worker-def");
   });
 }
 
@@ -1286,20 +1392,7 @@ describe("App", () => {
 
   it("renders current service pods and filters logs and metric charts by selected pods", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -1336,37 +1429,8 @@ describe("App", () => {
     expect(await screen.findByText("Selected pods: payments-api-abc, payments-worker-def")).toBeInTheDocument();
 
     await waitFor(() => {
-      const matchingWorkerLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/logs" &&
-          parsed.searchParams.get("pod") === "payments-worker-def"
-        );
-      });
-      const matchingApiLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return parsed.pathname === "/studio/services/payments-api/logs" && parsed.searchParams.get("pod") === "payments-api-abc";
-      });
-      const matchingWorkerMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/metrics" &&
-          parsed.searchParams.get("pod") === "payments-worker-def" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      const matchingApiMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/payments-api/metrics" &&
-          parsed.searchParams.get("pod") === "payments-api-abc" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      expect(matchingWorkerLogCall).toBeTruthy();
-      expect(matchingApiLogCall).toBeTruthy();
-      expect(matchingWorkerMetricCall).toBeTruthy();
-      expect(matchingApiMetricCall).toBeTruthy();
+      expectPodRequests("payments-api", "payments-api-abc");
+      expectPodRequests("payments-api", "payments-worker-def");
     });
 
     fireEvent.click(screen.getByRole("button", { name: /payments-worker-def/ }));
@@ -1409,66 +1473,16 @@ describe("App", () => {
 
   it("does not carry explicit empty pod selection across service navigation", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    const metricsConfig = {
-      provider: "prometheus",
-      base_url: "https://prometheus.example.test",
-      namespace: "prod",
-      service_selector_labels: { app: "payments-api" },
-      namespace_label: "namespace",
-      pod_label: "kubernetes_pod_name",
-      container_label: "container",
-      step_seconds: 30,
-      task_window_padding_seconds: 120,
-    };
-    services[0] = {
-      ...services[0],
-      metrics_config: metricsConfig,
-    };
-    services.push({
-      ...buildMockService(),
-      service_id: "orders-api",
-      name: "Orders API",
-      base_url: "https://orders.example.test",
-      metrics_config: {
-        ...metricsConfig,
-        service_selector_labels: { app: "orders-api" },
-      },
-    });
+    registerPodServices();
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
       const method = init?.method || "GET";
       if (url === "/studio/services/payments-api/pods" && method === "GET") {
-        return jsonResponse({
-          service_id: "payments-api",
-          count: 2,
-          pods: [
-            { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
+        return paymentsPodsResponse();
       }
-      if (url === "/studio/services/orders-api/pods" && method === "GET") {
-        return jsonResponse({
-          service_id: "orders-api",
-          count: 2,
-          pods: [
-            { name: "orders-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "orders-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
-      }
-      if (url.startsWith("/studio/services/orders-api/events?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/logs?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/metrics") && method === "GET") {
-        return jsonResponse(metricsResponse(null));
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
+      return ordersResponse(url, method) ?? baseImpl?.(input, init) ?? jsonResponse({});
     });
 
     render(<App />);
@@ -1477,58 +1491,12 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Deselect All Pods" }));
     expect(await screen.findByText("Selected pods: none")).toBeInTheDocument();
 
-    act(() => {
-      window.history.pushState({}, "", "/services/orders-api");
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
-
-    expect(await screen.findByRole("heading", { name: "Orders API" })).toBeInTheDocument();
-    expect(await screen.findByText("Selected pods: orders-api-abc, orders-worker-def")).toBeInTheDocument();
-    await waitFor(() => {
-      const matchingOrdersLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return parsed.pathname === "/studio/services/orders-api/logs" && parsed.searchParams.get("pod") === "orders-api-abc";
-      });
-      const matchingOrdersMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/orders-api/metrics" &&
-          parsed.searchParams.get("pod") === "orders-worker-def" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      expect(matchingOrdersLogCall).toBeTruthy();
-      expect(matchingOrdersMetricCall).toBeTruthy();
-    });
+    await navigateToOrdersAndCheckPods();
   });
 
   it("loads the next service while the previous pod reload is pending", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    const metricsConfig = {
-      provider: "prometheus",
-      base_url: "https://prometheus.example.test",
-      namespace: "prod",
-      service_selector_labels: { app: "payments-api" },
-      namespace_label: "namespace",
-      pod_label: "kubernetes_pod_name",
-      container_label: "container",
-      step_seconds: 30,
-      task_window_padding_seconds: 120,
-    };
-    services[0] = {
-      ...services[0],
-      metrics_config: metricsConfig,
-    };
-    services.push({
-      ...buildMockService(),
-      service_id: "orders-api",
-      name: "Orders API",
-      base_url: "https://orders.example.test",
-      metrics_config: {
-        ...metricsConfig,
-        service_selector_labels: { app: "orders-api" },
-      },
-    });
+    registerPodServices();
 
     let paymentPodCalls = 0;
     let resolveOldPods!: (response: Response) => void;
@@ -1539,35 +1507,9 @@ describe("App", () => {
       if (url === "/studio/services/payments-api/pods" && method === "GET") {
         paymentPodCalls += 1;
         if (paymentPodCalls === 2) return new Promise<Response>((resolve) => { resolveOldPods = resolve; });
-        return jsonResponse({
-          service_id: "payments-api",
-          count: 2,
-          pods: [
-            { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
+        return paymentsPodsResponse();
       }
-      if (url === "/studio/services/orders-api/pods" && method === "GET") {
-        return jsonResponse({
-          service_id: "orders-api",
-          count: 2,
-          pods: [
-            { name: "orders-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "orders-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
-      }
-      if (url.startsWith("/studio/services/orders-api/events?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/logs?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
-      }
-      if (url.startsWith("/studio/services/orders-api/metrics") && method === "GET") {
-        return jsonResponse(metricsResponse(null));
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
+      return ordersResponse(url, method) ?? baseImpl?.(input, init) ?? jsonResponse({});
     });
 
     render(<App />);
@@ -1576,29 +1518,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reload Pods" }));
     await waitFor(() => expect(paymentPodCalls).toBe(2));
 
-    act(() => {
-      window.history.pushState({}, "", "/services/orders-api");
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
-
-    expect(await screen.findByRole("heading", { name: "Orders API" })).toBeInTheDocument();
-    expect(await screen.findByText("Selected pods: orders-api-abc, orders-worker-def")).toBeInTheDocument();
-    await waitFor(() => {
-      const matchingOrdersLogCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return parsed.pathname === "/studio/services/orders-api/logs" && parsed.searchParams.get("pod") === "orders-api-abc";
-      });
-      const matchingOrdersMetricCall = fetchMock.mock.calls.find(([input]) => {
-        const parsed = new URL(String(input), "http://studio.test");
-        return (
-          parsed.pathname === "/studio/services/orders-api/metrics" &&
-          parsed.searchParams.get("pod") === "orders-worker-def" &&
-          parsed.searchParams.get("split_by_pod") === "true"
-        );
-      });
-      expect(matchingOrdersLogCall).toBeTruthy();
-      expect(matchingOrdersMetricCall).toBeTruthy();
-    });
+    await navigateToOrdersAndCheckPods();
     await act(async () => {
       resolveOldPods(jsonResponse({ service_id: "payments-api", count: 1, pods: [
         { name: "stale-payment-pod", namespace: "prod", phase: "Running", labels: {} },
@@ -1616,106 +1536,26 @@ describe("App", () => {
   it("keeps default all-pods selection when pod refresh discovers a new pod", async () => {
     vi.useFakeTimers();
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let podRequestCount = 0;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-      if (url === "/studio/services/payments-api/pods" && method === "GET") {
-        podRequestCount += 1;
-        const pods = [
-          { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-          { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-        ];
-        if (podRequestCount > 1) {
-          pods.push({ name: "payments-worker-ghi", namespace: "prod", phase: "Running", labels: { app: "worker" } });
-        }
-        return jsonResponse({ service_id: "payments-api", count: pods.length, pods });
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    mockPodDiscovery();
 
     render(<App />);
 
     await flushRenderPromises();
     expect(screen.getByText("Selected pods: payments-api-abc, payments-worker-def")).toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("Selected pods: payments-api-abc, payments-worker-def, payments-worker-ghi")).toBeInTheDocument();
-    const matchingNewPodLogCall = fetchMock.mock.calls.find(([input]) => {
-      const parsed = new URL(String(input), "http://studio.test");
-      return (
-        parsed.pathname === "/studio/services/payments-api/logs" &&
-        parsed.searchParams.get("pod") === "payments-worker-ghi"
-      );
-    });
-    const matchingNewPodMetricCall = fetchMock.mock.calls.find(([input]) => {
-      const parsed = new URL(String(input), "http://studio.test");
-      return (
-        parsed.pathname === "/studio/services/payments-api/metrics" &&
-        parsed.searchParams.get("pod") === "payments-worker-ghi" &&
-        parsed.searchParams.get("split_by_pod") === "true"
-      );
-    });
-    expect(matchingNewPodLogCall).toBeTruthy();
-    expect(matchingNewPodMetricCall).toBeTruthy();
+    expectPodRequests("payments-api", "payments-worker-ghi");
   });
 
   it("preserves manual pod selection across background pod refreshes", async () => {
     vi.useFakeTimers();
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
-    const baseImpl = fetchMock.getMockImplementation();
-    let podRequestCount = 0;
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      const method = init?.method || "GET";
-      if (url === "/studio/services/payments-api/pods" && method === "GET") {
-        podRequestCount += 1;
-        const pods = [
-          { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-          { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-        ];
-        if (podRequestCount > 1) {
-          pods.push({ name: "payments-worker-ghi", namespace: "prod", phase: "Running", labels: { app: "worker" } });
-        }
-        return jsonResponse({ service_id: "payments-api", count: pods.length, pods });
-      }
-      return baseImpl?.(input, init) ?? jsonResponse({});
-    });
+    mockPodDiscovery();
 
     render(<App />);
 
@@ -1724,19 +1564,11 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /payments-worker-def/ }));
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: payments-api-abc, payments-worker-def, payments-worker-ghi")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(50_000);
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: none")).not.toBeInTheDocument();
   });
@@ -1744,20 +1576,7 @@ describe("App", () => {
   it("preserves manual pod selection when repeated pod refreshes temporarily return no pods", async () => {
     vi.useFakeTimers();
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
     const baseImpl = fetchMock.getMockImplementation();
     let podRequestCount = 0;
@@ -1769,14 +1588,7 @@ describe("App", () => {
         if (podRequestCount === 2 || podRequestCount === 3) {
           return jsonResponse({ service_id: "payments-api", count: 0, pods: [] });
         }
-        return jsonResponse({
-          service_id: "payments-api",
-          count: 2,
-          pods: [
-            { name: "payments-api-abc", namespace: "prod", phase: "Running", labels: { app: "service-api" } },
-            { name: "payments-worker-def", namespace: "prod", phase: "Running", labels: { app: "worker" } },
-          ],
-        });
+        return paymentsPodsResponse();
       }
       return baseImpl?.(input, init) ?? jsonResponse({});
     });
@@ -1788,27 +1600,15 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /payments-worker-def/ }));
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("No current pods matched this service selector.")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: none")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("No current pods matched this service selector.")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: none")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
-    });
-
-    await flushRenderPromises();
+    await advanceAndFlush(10_000);
     expect(screen.getByText("Selected pods: payments-api-abc")).toBeInTheDocument();
     expect(screen.queryByText("Selected pods: payments-api-abc, payments-worker-def")).not.toBeInTheDocument();
   });
@@ -1937,20 +1737,7 @@ describe("App", () => {
 
   it("renders service metrics and manual metrics window requests", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "pod",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("pod") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -2007,20 +1794,7 @@ describe("App", () => {
 
   it("renders pod metric charts and applies Service Pods and long-range filters", async () => {
     window.history.replaceState({}, "", "/services/payments-api");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "kubernetes_pod_name",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("kubernetes_pod_name") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -3901,20 +3675,7 @@ describe("App", () => {
 
   it("renders approximate task metrics and manual metrics window requests", async () => {
     window.history.replaceState({}, "", "/tasks/payments-api/task-123");
-    services[0] = {
-      ...services[0],
-      metrics_config: {
-        provider: "prometheus",
-        base_url: "https://prometheus.example.test",
-        namespace: "prod",
-        service_selector_labels: { app: "payments-api" },
-        namespace_label: "namespace",
-        pod_label: "pod",
-        container_label: "container",
-        step_seconds: 30,
-        task_window_padding_seconds: 120,
-      },
-    };
+    services[0] = { ...services[0], metrics_config: metricsConfigFor("pod") };
 
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
