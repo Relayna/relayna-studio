@@ -10,13 +10,11 @@ vi.mock("@xyflow/react", async () => {
   const React = await import("react");
 
   return {
-    Background: () => React.createElement("div", { "data-testid": "rf-background" }),
-    Controls: () => React.createElement("div", { "data-testid": "rf-controls" }),
-    MiniMap: () => React.createElement("div", { "data-testid": "rf-minimap" }),
-    Panel: ({ children }: { children: React.ReactNode }) =>
-      React.createElement("div", { "data-testid": "rf-panel" }, children),
-    ReactFlowProvider: ({ children }: { children: React.ReactNode }) =>
-      React.createElement("div", { "data-testid": "rf-provider" }, children),
+    Background: () => null,
+    Controls: () => null,
+    MiniMap: () => null,
+    Panel: ({ children }: { children: React.ReactNode }) => children,
+    ReactFlowProvider: ({ children }: { children: React.ReactNode }) => children,
     ReactFlow: ({
       children,
       edges,
@@ -46,21 +44,9 @@ vi.mock("@xyflow/react", async () => {
   };
 });
 
-type MockServiceRecord = {
-  service_id: string;
-  name: string;
-  base_url: string;
-  environment: string;
-  tags: string[];
-  auth_mode: string;
-  status: "registered" | "healthy" | "unavailable" | "disabled";
-  capabilities?: Record<string, unknown> | null;
-  last_seen_at?: string | null;
-  log_config?: Record<string, unknown> | null;
-  metrics_config?: Record<string, unknown> | null;
-  trace_config?: Record<string, unknown> | null;
-  health?: Record<string, unknown> | null;
-};
+type PartialServiceFields = "log_config" | "metrics_config" | "trace_config" | "health";
+type MockServiceRecord = Omit<ServiceRecord, PartialServiceFields> &
+  Partial<Record<PartialServiceFields, Record<string, unknown> | null>>;
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -85,9 +71,7 @@ class MockEventSource {
   }
 
   emit(type: string, data: unknown) {
-    const listeners = this.listeners.get(type) || [];
-    const event = { data: JSON.stringify(data) } as MessageEvent<string>;
-    listeners.forEach((listener) => listener(event));
+    this.emitRaw(type, JSON.stringify(data));
   }
 
   emitRaw(type: string, data: string) {
@@ -186,28 +170,61 @@ function buildMockService(): MockServiceRecord {
 
 const services: MockServiceRecord[] = [buildMockService()];
 
+function taskRef(taskId: string) {
+  return {
+    service_id: "payments-api",
+    task_id: taskId,
+    correlation_id: "corr-123",
+    parent_refs: [],
+    child_refs: [],
+  };
+}
+
+function indexedDlqRecord(taskId: string) {
+  return {
+    service_id: "payments-api",
+    dlq_id: "dlq-1",
+    queue_name: "payments.dlq",
+    source_queue_name: "payments.stage",
+    retry_queue_name: "payments.retry",
+    task_id: taskId,
+    correlation_id: "corr-123",
+    reason: "upstream_timeout",
+    retry_attempt: 2,
+    max_retries: 5,
+    body_encoding: "json",
+    dead_lettered_at: "2026-04-08T10:00:00Z",
+    state: "dead_lettered",
+    replay_count: 0,
+  };
+}
+
+function failedTaskSummary() {
+  return {
+    service_id: "payments-api",
+    service_name: "Payments API",
+    failure_id: "failure-1",
+    task_id: "task-123",
+    correlation_id: "corr-123",
+    queue_name: "payments.stage",
+    source_queue_name: "payments.stage",
+    retry_queue_name: "payments.retry",
+    dlq_name: "payments.dlq",
+    status: "DLQ",
+    attempt: 3,
+    max_attempts: 3,
+    failed_at: "2026-05-26T10:30:00Z",
+    error_type: "RuntimeError",
+    error_message: "boom",
+    investigation_status: "unreviewed",
+    retry_status: "not_retried",
+    payload_available: true,
+  };
+}
+
 function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record<string, unknown>> }) {
   const taskId = options?.taskId || "task-123";
-  const dlqItems =
-    options?.dlqItems ||
-    [
-      {
-        service_id: "payments-api",
-        dlq_id: "dlq-1",
-        queue_name: "payments.dlq",
-        source_queue_name: "payments.stage",
-        retry_queue_name: "payments.retry",
-        task_id: taskId,
-        correlation_id: "corr-123",
-        reason: "upstream_timeout",
-        retry_attempt: 2,
-        max_retries: 5,
-        body_encoding: "json",
-        dead_lettered_at: "2026-04-08T10:00:00Z",
-        state: "dead_lettered",
-        replay_count: 0,
-      },
-    ];
+  const dlqItems = options?.dlqItems ?? [indexedDlqRecord(taskId)];
   return {
     service: services[0],
     service_id: "payments-api",
@@ -222,13 +239,7 @@ function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record
     latest_status: {
       service_id: "payments-api",
       task_id: taskId,
-      task_ref: {
-        service_id: "payments-api",
-        task_id: taskId,
-        correlation_id: "corr-123",
-        parent_refs: [],
-        child_refs: [],
-      },
+      task_ref: taskRef(taskId),
       event: { status: "running" },
     },
     history: {
@@ -245,13 +256,7 @@ function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record
     execution_graph: {
       service_id: "payments-api",
       task_id: taskId,
-      task_ref: {
-        service_id: "payments-api",
-        task_id: taskId,
-        correlation_id: "corr-123",
-        parent_refs: [],
-        child_refs: [],
-      },
+      task_ref: taskRef(taskId),
       topology_kind: "shared_tasks_shared_status",
       summary: {
         status: "running",
@@ -666,27 +671,8 @@ describe("App", () => {
           service_id: "payments-api",
           items: [
             {
-              service_id: "payments-api",
-              dlq_id: "dlq-1",
-              queue_name: "payments.dlq",
-              source_queue_name: "payments.stage",
-              retry_queue_name: "payments.retry",
-              task_id: "task-123",
-              correlation_id: "corr-123",
-              reason: "upstream_timeout",
-              retry_attempt: 2,
-              max_retries: 5,
-              body_encoding: "json",
-              dead_lettered_at: "2026-04-08T10:00:00Z",
-              state: "dead_lettered",
-              replay_count: 0,
-              task_ref: {
-                service_id: "payments-api",
-                task_id: "task-123",
-                correlation_id: "corr-123",
-                parent_refs: [],
-                child_refs: [],
-              },
+              ...indexedDlqRecord("task-123"),
+              task_ref: taskRef("task-123"),
             },
           ],
           next_cursor: "cursor-2",
@@ -714,13 +700,7 @@ describe("App", () => {
               body: { task_id: "task-123" },
               raw_body_b64: "eyJ0YXNrX2lkIjoidGFzay0xMjMifQ==",
               redelivered: false,
-              task_ref: {
-                service_id: "payments-api",
-                task_id: "task-123",
-                correlation_id: "corr-123",
-                parent_refs: [],
-                child_refs: [],
-              },
+              task_ref: taskRef("task-123"),
             },
           ],
         });
@@ -751,31 +731,8 @@ describe("App", () => {
         return jsonResponse({
           items: [
             {
-              service_id: "payments-api",
-              service_name: "Payments API",
-              failure_id: "failure-1",
-              task_id: "task-123",
-              correlation_id: "corr-123",
-              queue_name: "payments.stage",
-              source_queue_name: "payments.stage",
-              retry_queue_name: "payments.retry",
-              dlq_name: "payments.dlq",
-              status: "DLQ",
-              attempt: 3,
-              max_attempts: 3,
-              failed_at: "2026-05-26T10:30:00Z",
-              error_type: "RuntimeError",
-              error_message: "boom",
-              investigation_status: "unreviewed",
-              retry_status: "not_retried",
-              payload_available: true,
-              task_ref: {
-                service_id: "payments-api",
-                task_id: "task-123",
-                correlation_id: "corr-123",
-                parent_refs: [],
-                child_refs: [],
-              },
+              ...failedTaskSummary(),
+              task_ref: taskRef("task-123"),
             },
           ],
           next_cursor: null,
@@ -785,37 +742,14 @@ describe("App", () => {
       }
       if (url === "/studio/failed-tasks/payments-api/failure-1" && method === "GET") {
         return jsonResponse({
-          service_id: "payments-api",
-          service_name: "Payments API",
-          failure_id: "failure-1",
-          task_id: "task-123",
-          correlation_id: "corr-123",
-          queue_name: "payments.stage",
-          source_queue_name: "payments.stage",
-          retry_queue_name: "payments.retry",
-          dlq_name: "payments.dlq",
-          status: "DLQ",
-          attempt: 3,
-          max_attempts: 3,
-          failed_at: "2026-05-26T10:30:00Z",
-          error_type: "RuntimeError",
-          error_message: "boom",
-          investigation_status: "unreviewed",
-          retry_status: "not_retried",
-          payload_available: true,
+          ...failedTaskSummary(),
           body: { task_id: "task-123" },
           input_preview: { task_id: "task-123" },
           metadata: { tenant: "default" },
           last_logs: [{ message: "failed" }],
           raw_body_b64: "e30=",
           body_encoding: "json",
-          task_ref: {
-            service_id: "payments-api",
-            task_id: "task-123",
-            correlation_id: "corr-123",
-            parent_refs: [],
-            child_refs: [],
-          },
+          task_ref: taskRef("task-123"),
         });
       }
       if (
@@ -1091,7 +1025,6 @@ describe("App", () => {
       service_id: "unrefreshed-api",
       name: "Unrefreshed API",
       base_url: "https://unrefreshed.example.test",
-      health: { ...(buildMockService().health || {}), overall_status: "unknown" },
     });
     render(<App />);
 
@@ -1121,7 +1054,6 @@ describe("App", () => {
       }
       return await baseImpl!(input, init);
     });
-    window.history.replaceState({}, "", "/services");
     render(<App />);
     expect(await screen.findByText("Registered Services")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Access" })).not.toBeInTheDocument();
@@ -2698,7 +2630,6 @@ describe("App", () => {
   });
 
   it("edits every registry form field and resets the editor to a new draft", async () => {
-    window.history.replaceState({}, "", "/services");
     render(<App />);
 
     fireEvent.click(await screen.findAllByRole("button", { name: /^Edit/ }).then((buttons) => buttons[0]));
@@ -2763,7 +2694,6 @@ describe("App", () => {
   });
 
   it("invalidates an in-flight service search when Clear is clicked", async () => {
-    window.history.replaceState({}, "", "/services");
     const base = fetchMock.getMockImplementation()!;
     let finish!: (value: Response) => void;
     fetchMock.mockImplementation((input, init) => String(input).startsWith("/studio/services/search?")
@@ -2800,7 +2730,6 @@ describe("App", () => {
   });
 
   it("covers service search result, empty, and non-error failure states", async () => {
-    window.history.replaceState({}, "", "/services");
     const baseImpl = fetchMock.getMockImplementation();
     let searchCalls = 0;
     fetchMock.mockImplementation(async (input, init) => {
@@ -3187,27 +3116,10 @@ describe("App", () => {
     const baseImpl = fetchMock.getMockImplementation();
     let listCalls = 0;
     const detail = {
-      service_id: "payments-api",
-      service_name: "Payments API",
-      failure_id: "failure-1",
-      task_id: "task-123",
-      correlation_id: "corr-123",
-      queue_name: "payments.stage",
-      source_queue_name: "payments.stage",
-      retry_queue_name: "payments.retry",
-      dlq_name: "payments.dlq",
-      status: "DLQ",
-      attempt: 3,
-      max_attempts: 3,
-      failed_at: "2026-05-26T10:30:00Z",
-      error_type: "RuntimeError",
-      error_message: "boom",
+      ...failedTaskSummary(),
       traceback: "traceback",
-      investigation_status: "unreviewed",
       investigation_note: "initial note",
-      retry_status: "not_retried",
       retry_note: "retry later",
-      payload_available: true,
       body: { task_id: "task-123" },
       input_preview: null,
       metadata: {},
@@ -4354,7 +4266,7 @@ describe("App", () => {
   });
 
   it("saves, reloads and clears scoped task searches without leaking other environments", async () => {
-    const stored = new Map<string, string>(); vi.stubGlobal("localStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key) });
+    const stored = new Map<string, string>(); vi.stubGlobal("localStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) });
     localStorage.setItem("studio:saved-searches", JSON.stringify([false, "service_id=payments-api&task_id=old"]));
     window.history.replaceState({}, "", "/tasks/search?environment=prod&task_id=task-123"); render(<App />); await screen.findByText("Matches:");
     for (const [placeholder, value] of [["service_id", "payments-api"], ["correlation_id", "corr-123"], ["status", "failed"], ["stage", "charge"]]) fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
@@ -4363,7 +4275,6 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save search" })); const saved = JSON.parse(localStorage.getItem("studio:saved-searches")!); expect(saved).toEqual(expect.arrayContaining([expect.stringContaining("correlation_id=corr-123")]));
     fireEvent.change(screen.getByLabelText("Saved searches"), { target: { value: "service_id=payments-api&task_id=old" } }); await waitFor(() => expect(window.location.search).toContain("task_id=old"));
     fireEvent.click(screen.getByRole("button", { name: "Clear" })); expect(screen.queryByText("Matches:")).not.toBeInTheDocument();
-    localStorage.removeItem("studio:saved-searches");
   });
 
   it("bulk reviews only selected failures, reports partial mutations and retries service reads", async () => {
