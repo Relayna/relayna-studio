@@ -9,7 +9,7 @@ vi.mock("../api", () => ({ requestJson: mocks.request }));
 vi.mock("../monitor-workspace", () => ({ MonitorWorkspace: (props: unknown) => {
   mocks.workspace(props);
   const [params] = useSearchParams();
-  return <output data-testid="window">{params.get("monitor_window")} / {params.get("monitor_from")} / {params.get("monitor_to")}</output>;
+  return <output data-testid="window" data-query={params.toString()}>{params.get("monitor_window")} / {params.get("monitor_from")} / {params.get("monitor_to")}</output>;
 } }));
 const service = { service_id: "svc", name: "orders" } as ServiceRecord;
 const run = { id: "run1", created_at: "2026-10-03T00:00:00Z", started_at: "2026-10-03T00:01:00Z", finished_at: "2026-10-03T00:03:00Z" } as LoadRun;
@@ -18,6 +18,32 @@ describe("run monitoring window", () => {
   it("opens completed runs at their exact run window without overwriting initialization", async () => {
     render(<MemoryRouter><RunMonitor base="/load" service={service} run={run} active /></MemoryRouter>);
     await waitFor(() => expect(screen.getByTestId("window")).toHaveTextContent("custom / 2026-10-03T00:01:00Z / 2026-10-03T00:03:00Z"));
+  });
+  it("drops the previous event and task before mounting the new workspace", () => {
+    render(<MemoryRouter initialEntries={["/?monitor_run=previous&monitor_task=old&monitor_event=timestamp"]}><RunMonitor base="/load" service={service} run={run} active /></MemoryRouter>);
+    const query = new URLSearchParams(screen.getByTestId("window").dataset.query);
+    expect(query.get("monitor_run")).toBe(run.id);
+    expect(query.has("monitor_event")).toBe(false);
+    expect(query.has("monitor_task")).toBe(false);
+  });
+  it("changes the task source when polling first provides a native execution", async () => {
+    const view = render(<MemoryRouter><RunMonitor base="/load" service={service} run={run} active /></MemoryRouter>);
+    const before = mocks.workspace.mock.lastCall![0];
+    expect((await before.taskSearch({})).count).toBe(0);
+    view.rerender(<MemoryRouter><RunMonitor base="/load" service={service} run={{ ...run, chamber: { run_id: "native" } }} active /></MemoryRouter>);
+    const after = mocks.workspace.mock.lastCall![0];
+    expect(after.taskSourceKey).not.toBe(before.taskSourceKey);
+    mocks.request.mockResolvedValue({ items: [{ task_id: "new" }] });
+    expect((await after.taskSearch({})).items[0].task_id).toBe("new");
+  });
+  it("filters retained tasks by ID and status without requesting another run", async () => {
+    const tasks = ["failed", "completed"].map((terminal_status, index) => ({ task_id: `task-${index}`, terminal_status, success: index === 1, total_duration_ms: 10 }));
+    render(<MemoryRouter><RunMonitor base="/load" service={service} run={{ ...run, tasks }} active /></MemoryRouter>);
+    const search = mocks.workspace.mock.lastCall![0].taskSearch;
+    expect(await search({ task_id: "task-1" })).toMatchObject({ count: 1, items: [{ task_id: "task-1" }] });
+    expect(await search({ status: "failed" })).toMatchObject({ count: 1, items: [{ task_id: "task-0" }] });
+    expect(await search({ task_id: "task-1", status: "failed" })).toMatchObject({ count: 0, items: [] });
+    expect(mocks.request).not.toHaveBeenCalled();
   });
   it("preserves the operator's chosen window when reopening the same run", async () => {
     render(<MemoryRouter initialEntries={["/?monitor_run=run1&monitor_window=custom&monitor_from=2026-10-02T00:00:00Z&monitor_to=2026-10-04T00:00:00Z"]}><RunMonitor base="/load" service={service} run={run} active /></MemoryRouter>);
