@@ -105,7 +105,7 @@
 .studio-permission-banner { align-items: center; background: var(--studio-warning-soft); border-bottom: 1px solid var(--studio-warning); color: var(--studio-warning); display: flex; gap: 16px; justify-content: space-between; padding: 10px 24px; }
 .studio-permission-banner button { background: transparent; border: 1px solid currentColor; border-radius: 999px; color: inherit; cursor: pointer; padding: 4px 10px; }
 
-.studio-access-user { display: grid; grid-template-columns: minmax(220px, 1fr) 180px 180px auto; gap: 14px; align-items: end; padding: 16px; }
+.studio-access-user { display: grid; grid-template-columns: minmax(220px, 1fr) 180px 180px; gap: 14px; align-items: end; padding: 16px; }
 .studio-access-user > div, .studio-access-user label { display: grid; gap: 5px; }
 .studio-access-user span, .studio-access-user small, .studio-access-user label { color: var(--studio-text-muted); font-size: 12px; }
 

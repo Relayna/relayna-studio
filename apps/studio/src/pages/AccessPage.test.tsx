@@ -62,22 +62,41 @@ describe("AccessPage", () => {
     expect(selects[0]).toBeDisabled();
     expect(selects[1]).toBeDisabled();
     fireEvent.change(selects[2], { target: { value: "admin" } });
-    await waitFor(() => expect(mocks.updateStudioUser).toHaveBeenCalledWith(pending.user_id, { role: "admin" }));
+    await waitFor(() => expect(selects[2]).toHaveValue("admin"));
+    expect(mocks.updateStudioUser).toHaveBeenCalledWith(pending.user_id, { role: "admin" });
     fireEvent.change(selects[3], { target: { value: "active" } });
-    await waitFor(() => expect(mocks.updateStudioUser).toHaveBeenCalledWith(pending.user_id, { status: "active" }));
-    fireEvent.click(screen.getAllByRole("button", { name: "Refresh" })[1]);
+    await waitFor(() => expect(selects[3]).toHaveValue("active"));
+    expect(mocks.updateStudioUser).toHaveBeenCalledWith(pending.user_id, { status: "active" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(mocks.listStudioUsers).toHaveBeenCalledTimes(2));
+  });
+
+  it("locks both fields on the member being edited and waits to refresh the list", async () => {
+    mocks.listStudioUsers.mockResolvedValue({ users: [pending, { ...pending, user_id: "other" }] });
+    let finish!: (member: StudioMember) => void;
+    mocks.updateStudioUser.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<AccessPage />);
+    const [role, status, otherRole] = await screen.findAllByRole("combobox");
+    fireEvent.change(role, { target: { value: "admin" } });
+    expect(role).toBeDisabled();
+    expect(status).toBeDisabled();
+    expect(otherRole).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+    fireEvent.change(status, { target: { value: "active" } });
+    expect(mocks.updateStudioUser).toHaveBeenCalledTimes(1);
+    finish({ ...pending, role: "admin" });
+    await waitFor(() => expect(status).toBeEnabled());
+    expect(role).toHaveValue("admin");
   });
 
   it("shows load and update failures", async () => {
     mocks.listStudioUsers.mockRejectedValueOnce(new Error("Member list failed"));
-    const first = render(<AccessPage />);
+    render(<AccessPage />);
     expect(await screen.findByText("Member list failed")).toBeInTheDocument();
-    first.unmount();
 
     mocks.listStudioUsers.mockResolvedValueOnce({ count: 1, users: [pending] });
     mocks.updateStudioUser.mockRejectedValueOnce(new Error("Update failed"));
-    render(<AccessPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     fireEvent.change((await screen.findAllByRole("combobox"))[0], { target: { value: "admin" } });
     expect(await screen.findByText("Update failed")).toBeInTheDocument();
   });
