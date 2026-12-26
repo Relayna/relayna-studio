@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useLiveEvents } from "../live-events";
 import { Link } from "../scoped-link";
@@ -338,6 +338,40 @@ export function preferredTracePathNodeId(path: StudioTracePathResponse) {
   return orderedNodes.find((node) => node.span_id || node.trace_id)?.id || orderedNodes[0]?.id || null;
 }
 
+const tracePreviewSize = 50;
+
+function useTracePreview<T>(items: T[], label: "nodes" | "spans", selected?: T | null) {
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  if (items.length <= tracePreviewSize) return { id, rows: items, controls: null };
+
+  const selectedIndex = selected == null ? -1 : items.indexOf(selected);
+  const pinned = !expanded && selectedIndex >= tracePreviewSize;
+  const rows = pinned
+    ? [...items.slice(0, tracePreviewSize - 1), items[selectedIndex]]
+    : expanded ? items : items.slice(0, tracePreviewSize);
+
+  const controls = (
+    <div className="studio-action-row" style={{ alignItems: "center" }}>
+      <span className="studio-inline-meta" role="status">
+        Showing {rows.length} of {items.length} {label}.
+        {pinned && ` Includes the first ${tracePreviewSize - 1} and selected node ${selectedIndex + 1}.`}
+        {!expanded && " Show all to search with browser Find."}
+      </span>
+      <button
+        type="button"
+        style={secondaryButtonStyle}
+        aria-expanded={expanded}
+        aria-controls={id}
+        onClick={() => setExpanded(!expanded)}
+      >
+        {expanded ? `Show fewer ${label}` : `Show all ${label}`}
+      </button>
+    </div>
+  );
+  return { id, rows, controls };
+}
+
 function TracePathExplorer({
   tracePath,
   selectedNode,
@@ -353,11 +387,16 @@ function TracePathExplorer({
   onSelectSpan: (span: StudioTraceSpan) => void;
   onFilterLogs?: (traceId: string) => void;
 }) {
-  const displayNodes = orderTracePathNodes(tracePath.nodes, tracePath.edges);
+  const displayNodes = useMemo(
+    () => orderTracePathNodes(tracePath.nodes, tracePath.edges),
+    [tracePath.nodes, tracePath.edges],
+  );
   const activeNode = selectedNode || displayNodes[0] || null;
   const visibleSpans = showTaskSpans ? tracePath.spans : tracePath.spans.filter(
     (span) => activeNode && (span.span_id === activeNode.span_id || span.trace_id === activeNode.trace_id),
   );
+  const nodes = useTracePreview(displayNodes, "nodes", activeNode);
+  const spans = useTracePreview(visibleSpans, "spans");
 
   return (
     <div className="studio-stack-md">
@@ -368,14 +407,16 @@ function TracePathExplorer({
         <MetricCard label="DLQ Evidence" value={String(tracePath.summary.dlq_count)} />
       </div>
 
-      <div className="studio-stack-sm task-trace-nodes">
-        {displayNodes.map((node) => {
+      {nodes.controls}
+      <div id={nodes.id} className="studio-stack-sm task-trace-nodes">
+        {nodes.rows.map((node) => {
           const palette = traceNodePalette(node.state);
           const selected = activeNode?.id === node.id;
           return (
             <button
               type="button"
               key={node.id}
+              aria-pressed={selected}
               onClick={() => onSelectNode(node)}
               className="studio-subcard"
               style={{
@@ -450,26 +491,29 @@ function TracePathExplorer({
             </div>
           ) : null}
           {visibleSpans.length ? (
-            <div className="studio-stack-sm">
+            <>
               <strong style={{ fontSize: 13 }}>{showTaskSpans ? "Recorded Spans" : "Related Spans"}</strong>
-              {visibleSpans.map((span) => (
-                <div
-                  key={`${span.trace_id}-${span.span_id}`}
-                  className="studio-subcard"
-                  style={{ borderRadius: 8, padding: 10, display: "flex", justifyContent: "space-between", gap: 12 }}
-                >
-                  <span style={{ display: "grid", gap: 4 }}>
-                    <strong style={{ fontSize: 13 }}>{span.name}</strong>
-                    <span style={mutedTextStyle}>
-                      {span.service || span.source || "unknown"} · {formatDuration(span.duration_ms ?? null)}
+              {spans.controls}
+              <div id={spans.id} className="studio-stack-sm">
+                {spans.rows.map((span) => (
+                  <div
+                    key={`${span.trace_id}-${span.span_id}`}
+                    className="studio-subcard"
+                    style={{ borderRadius: 8, padding: 10, display: "flex", justifyContent: "space-between", gap: 12 }}
+                  >
+                    <span style={{ display: "grid", gap: 4 }}>
+                      <strong style={{ fontSize: 13 }}>{span.name}</strong>
+                      <span style={mutedTextStyle}>
+                        {span.service || span.source || "unknown"} · {formatDuration(span.duration_ms ?? null)}
+                      </span>
                     </span>
-                  </span>
-                  <button type="button" onClick={() => onSelectSpan(span)} style={secondaryButtonStyle}>
-                    View Span
-                  </button>
-                </div>
-              ))}
-            </div>
+                    <button type="button" onClick={() => onSelectSpan(span)} style={secondaryButtonStyle}>
+                      View Span
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
           ) : null}
           <div className="studio-stack-sm">
             <strong style={{ fontSize: 13 }}>Evidence</strong>
@@ -892,6 +936,7 @@ export function TaskDetailPage() {
       ) : null}
       {taskTracePath?.nodes.length ? (
         <TracePathExplorer
+          key={`${serviceId}:${taskId}`}
           tracePath={taskTracePath}
           selectedNode={selectedTracePathNode}
           showTaskSpans={showExecutionPath}
