@@ -202,6 +202,15 @@ def test_invalid_operator_profiles_fail_at_startup(configured, change):
         _load_profiles()
 
 
+@pytest.mark.parametrize("child", [True, {"type": "array", "maxItems": 3, "items": False}])
+def test_boolean_subschemas_fail_at_startup_with_a_form_error(configured, child):
+    document, path = configured
+    document["translation-staging"]["profiles"][0]["input_schema"]["properties"]["text"] = child
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="concrete type"):
+        _load_profiles()
+
+
 def test_supported_nested_schema_and_rejected_unbounded_array():
     child = {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 3}
     _check_schema({"type": "object", "additionalProperties": False, "properties": {"counts": child}})

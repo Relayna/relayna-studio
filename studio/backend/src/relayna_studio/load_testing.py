@@ -103,7 +103,9 @@ def _form_size(schema: dict[str, Any]) -> int:
     return 1
 
 
-def _check_schema(schema: dict[str, Any], depth: int = 0) -> None:
+def _check_schema(schema: dict[str, Any] | bool, depth: int = 0) -> None:
+    if isinstance(schema, bool):
+        raise ValueError("Each request field needs a concrete type")
     Draft202012Validator.check_schema(schema)
     if depth > 8 or set(schema) - _SCHEMA_KEYS:
         raise ValueError("Request schema uses unsupported form keywords")
