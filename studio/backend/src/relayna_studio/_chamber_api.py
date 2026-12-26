@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import UploadFile
 
-from ._chamber_connection import _chamber_response, _ConnectionUpdate, _redact
+from ._chamber_connection import _chamber_response, _ConnectionUpdate, _decode_chamber_object, _redact
 from .audit_context import current_actor_user_id
 from .auth import StudioMemberStatus, StudioRole
 
@@ -476,7 +476,7 @@ def _workspace_router(bridge: Any) -> APIRouter:
                 upload=(file.filename or "upload.bin", content, file.content_type or "application/octet-stream"),
                 field=field,
             )
-        return json.loads(raw)
+        return _decode_chamber_object(raw)
 
     @router.get("/download/{run_id}/{kind}")
     async def download(

@@ -300,8 +300,17 @@ def test_deployment_fallback_disable_and_missing_encryption_key(workspace, monke
     ],
 )
 def test_ui_origin_rejects_credential_path_and_invalid_port(url):
-    with pytest.raises((HTTPException, ValueError)):
+    with pytest.raises(HTTPException) as error:
         _origin(url)
+    assert error.value.status_code == 422
+
+
+def test_malformed_chamber_host_is_rejected_before_save_or_probe(workspace):
+    client, _, database, _, calls, *_ = workspace
+    payload = {"url": "https://[", "token": "synthetic-token"}
+    assert client.put(API + "/connection", json=payload).status_code == 422
+    assert client.post(API + "/connection/test", json=payload).status_code == 422
+    assert not database.statements and not calls
 
 
 def test_connection_health_distinguishes_api_compatibility_auth_and_readiness(workspace):
@@ -425,6 +434,16 @@ def test_rerun_checks_service_and_reference_before_creating_upstream_plan(worksp
     assert client.get(f"{run}?reference={reference}").status_code == 200
     service.environment = "staging"
     assert client.post(bound, json={}).status_code == 200
+
+
+@pytest.mark.parametrize("body", [b"", b"<html>private</html>", b"[]", b"null", b"\xff"])
+def test_upload_rejects_invalid_chamber_responses(workspace, body):
+    client, _, _, _, _, state, *_ = workspace
+    state["response"] = httpx.Response(201, content=body)
+    response = client.post(API + "/uploads", files={"file": ("input.txt", b"hello")})
+    assert response.status_code == 502
+    assert "invalid response" in response.json()["detail"]
+    assert "private" not in response.text
 
 
 def test_upload_download_recovery_and_rerun_are_native_and_bounded(workspace):

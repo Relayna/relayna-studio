@@ -38,7 +38,10 @@ class _ConnectionUpdate(BaseModel):
 
 
 def _origin(value: str) -> str:
-    parts = urlsplit(value.strip())
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError as exc:
+        raise HTTPException(422, "The Chamber host is invalid.") from exc
     if (
         parts.scheme not in {"http", "https"}
         or not parts.hostname
@@ -91,6 +94,9 @@ class _ConnectionStore:
                 )
             if isinstance(value, dict) and value.get("source") != "deployment":
                 return value
+        return self._deployment()
+
+    def _deployment(self) -> dict[str, Any]:
         return {
             "source": "deployment",
             "url": self.deployment_url,
@@ -135,11 +141,7 @@ class _ConnectionStore:
         if payload.mode == "disabled":
             return {"source": "disabled", "url": "", "id": uuid4().hex}
         if payload.mode == "deployment":
-            return {
-                "source": "deployment",
-                "url": self.deployment_url,
-                "id": sha256(self.deployment_url.encode()).hexdigest()[:24],
-            }
+            return self._deployment()
         url = _origin(payload.url)
         try:
             self.policy.validate_url(url, label="Chamber connection")
@@ -483,6 +485,10 @@ async def _chamber_json(
     key: str | None = None,
 ) -> dict[str, Any]:
     raw, _ = await _chamber_response(client, store, connection, method, path, payload=payload, key=key)
+    return _decode_chamber_object(raw)
+
+
+def _decode_chamber_object(raw: bytes) -> dict[str, Any]:
     try:
         data = json.loads(raw)
         if not isinstance(data, dict):
