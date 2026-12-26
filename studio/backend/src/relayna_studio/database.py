@@ -1257,6 +1257,17 @@ class PostgresStudioSearchStore:
                 )
             )
 
+    async def _update_task_service_metadata(self, document: StudioTaskSearchDocument, changes: dict[str, str]) -> None:
+        async with self.database.transaction() as session:
+            await session.execute(
+                update(task_projections)
+                .where(
+                    task_projections.c.service_id == document.service_id,
+                    task_projections.c.task_id == document.task_id,
+                )
+                .values(**changes)
+            )
+
     async def delete_task_document(self, document_id: str) -> None:
         document = await self.get_task_document(document_id)
         if document is None:
