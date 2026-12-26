@@ -15,6 +15,7 @@ import pytest_asyncio
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, ConnectError, ConnectTimeout, MockTransport
+from postgres_reset import reset_database
 from redis.asyncio import Redis
 from relayna_studio import app as studio_app_module
 from relayna_studio import backfill as backfill_module
@@ -53,7 +54,6 @@ from relayna_studio.database import (
     audit_log,
     events,
     health_history,
-    metadata,
     notification_deliveries,
     operator_settings,
     outbox,
@@ -117,9 +117,7 @@ async def database() -> AsyncIterator[StudioDatabase]:
     database = StudioDatabase(DATABASE_URL, pool_size=4, pool_max_overflow=4)
     await database.check_ready()
     await database.check_schema()
-    table_names = ", ".join(f'"{table.name}"' for table in reversed(metadata.sorted_tables))
-    async with database.engine.begin() as connection:
-        await connection.execute(text(f"TRUNCATE {table_names} RESTART IDENTITY CASCADE"))
+    await reset_database(database)
     yield database
     await database.dispose()
 
@@ -2090,3 +2088,27 @@ async def test_outbox_idle_delay_is_bounded_and_resets_after_delivery(database, 
     with patch("relayna_studio.database.asyncio.wait_for", record_delay):
         await relay.run_forever()
     assert delays == [0.5, 1.0, 1.0, 0.25]
+
+
+@pytest.mark.asyncio
+async def test_fixture_reset_removes_related_rows_and_restarts_ids_without_disabling_audit(database):
+    await PostgresServiceRegistryStore(database).create(service_record())
+    statement = audit_log.insert().values(action="probe", target_type="test").returning(audit_log.c.id)
+    async with database.engine.begin() as conn:
+        await conn.execute(statement)
+        await conn.execute(
+            text("""
+            INSERT INTO studio_incidents (incident_id, service_id, environment, dimensions, status)
+            VALUES ('incident', 'payments-api', 'production', '{}', 'open')
+        """)
+        )
+        await conn.execute(_incident_history.insert().values(incident_id="incident", action="probe", details={}))
+
+    await reset_database(database)
+    async with database.engine.begin() as conn:
+        for table in (services, _incident_history, audit_log):
+            assert await conn.scalar(select(func.count()).select_from(table)) == 0
+        assert await conn.scalar(statement) == 1
+    with pytest.raises(DBAPIError, match="append-only"):
+        async with database.engine.begin() as conn:
+            await conn.execute(delete(audit_log))
