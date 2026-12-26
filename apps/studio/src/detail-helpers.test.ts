@@ -402,6 +402,39 @@ describe("task detail helpers", () => {
     expect(deriveTaskLogWindow(historyDetail, null, "2026-01-02T00:00:00Z")).toEqual({ from: "2026-01-01T01:00:00Z", to: "2026-01-02T00:00:00Z", warning: null });
   });
 
+  it("merges newly ready trace nodes with waiting roots by kind and input position", () => {
+    const nodes = [
+      traceNode({ id: "early", kind: "event" }),
+      traceNode({ id: "root" }),
+      traceNode({ id: "waiting", kind: "event" }),
+      traceNode({ id: "late", kind: "event" }),
+      traceNode({ id: "stage", kind: "stage" }),
+      traceNode({ id: "span", kind: "span" }),
+    ];
+    const edges = ["late", "stage", "early"].map((target) => ({
+      id: target, source: "root", target, kind: "contains", evidence: [],
+    }));
+    edges.push({ id: "span", source: "stage", target: "span", kind: "contains", evidence: [] });
+    expect(orderTracePathNodes(nodes, edges).map((node) => node.id)).toEqual([
+      "root", "stage", "span", "early", "waiting", "late",
+    ]);
+  });
+
+  it("preserves duplicate trace node selection and appends blocked nodes in input order", () => {
+    const first = traceNode({ id: "root", label: "First root" });
+    const child = traceNode({ id: "child", label: "Last child", kind: "event" });
+    const blocked = traceNode({ id: "blocked", kind: "span" });
+    const cycle = traceNode({ id: "cycle" });
+    const nodes = [
+      blocked, first, traceNode({ id: "child" }), cycle, traceNode({ id: "root", label: "Second root" }), child,
+    ];
+    const edges = [
+      ["root", "child"], ["root", "child"], ["missing", "child"], ["root", "missing"],
+      ["cycle", "blocked"], ["blocked", "cycle"],
+    ].map(([source, target], index) => ({ id: String(index), source, target, kind: "contains", evidence: [] }));
+    expect(orderTracePathNodes(nodes, edges)).toEqual([first, child, blocked, cycle]);
+  });
+
   it("orders trace nodes and calculates timing, width, palette, and preferred selection", () => {
     expect(traceNodePalette("failed").color).toBe("var(--rn-color-error)");
     expect(traceNodePalette("missing").color).toBe("var(--rn-color-neutral)");
