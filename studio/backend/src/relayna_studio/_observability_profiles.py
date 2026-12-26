@@ -14,8 +14,7 @@ from uuid import uuid4
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from sqlalchemy import String, any_, cast, delete, select, text
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 
@@ -462,7 +461,7 @@ def _create_profile_router(store: _ProfileStore, clients: Mapping[str, httpx.Asy
     async def parse(request: Request) -> _ProfileInput:
         try:
             return _ProfileInput.model_validate(await request.json())
-        except (ValidationError, ValueError, RequestValidationError):
+        except ValueError:
             raise HTTPException(
                 422, "Invalid profile settings. Check the name, environment, endpoint, and provider defaults."
             ) from None
