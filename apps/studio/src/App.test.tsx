@@ -313,7 +313,8 @@ function taskDetailResponse(options?: { taskId?: string; dlqItems?: Array<Record
   };
 }
 
-function taskTracePathResponse(taskId = "task-123") {
+function taskTracePathResponse() {
+  const taskId = "task-123";
   return {
     service_id: "payments-api",
     task_id: taskId,
@@ -536,17 +537,6 @@ describe("App", () => {
       }
       if (url === "/studio/admin/users" && method === "GET") {
         return jsonResponse({ count: 1, users: [(await adminSessionResponse().json()).user] });
-      }
-      if (url === "/studio/admin/users/reader-oid" && method === "PATCH") {
-        return jsonResponse({
-          ...(await adminSessionResponse().json()).user,
-          user_id: "reader-oid",
-          object_id: "reader-oid",
-          email: "reader@example.test",
-          display_name: "Read Only User",
-          role: "readonly",
-          status: "active",
-        });
       }
       if (url === "/studio/services" && method === "GET") {
         return serviceListResponse(services);
@@ -883,38 +873,8 @@ describe("App", () => {
           next_cursor: null,
         });
       }
-      if (url === "/studio/tasks/payments-api/task-123/traces" && method === "GET") {
-        return jsonResponse({
-          service_id: "payments-api",
-          task_id: "task-123",
-          trace_ids: ["trace-abc"],
-          warnings: [],
-          spans: [
-            {
-              trace_id: "trace-abc",
-              span_id: "span-123",
-              parent_span_id: "parent-456",
-              name: "payments.process_payment",
-              kind: "consumer",
-              service: "payments-api",
-              source: "tempo",
-              start_time: "2026-04-08T10:00:00Z",
-              end_time: "2026-04-08T10:00:01Z",
-              duration_ms: 1000,
-              attributes: { "messaging.system": "rabbitmq", task_id: "task-123" },
-              backend_url: "https://tempo-public.example.test/api/traces/trace-abc",
-            },
-          ],
-        });
-      }
       if (url === "/studio/tasks/payments-api/task-123/trace-path" && method === "GET") {
         return jsonResponse(taskTracePathResponse());
-      }
-      if (url === "/studio/tasks/payments-api/task-empty-dlq/trace-path" && method === "GET") {
-        return jsonResponse(taskTracePathResponse("task-empty-dlq"));
-      }
-      if (url.startsWith("/studio/tasks/payments-api/task-empty-dlq/logs?") && method === "GET") {
-        return jsonResponse({ count: 0, items: [], next_cursor: null });
       }
       throw new Error(`Unhandled fetch: ${method} ${url}`);
     });
@@ -1069,8 +1029,9 @@ describe("App", () => {
     window.history.replaceState({}, "", "/access");
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Studio Access" })).toBeInTheDocument();
-    expect(screen.getByText("admin@example.test")).toBeInTheDocument();
-    expect(screen.getAllByRole("combobox").length).toBeGreaterThanOrEqual(2);
+    expect(await screen.findByText("admin@example.test")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Role" })).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "Status" })).toBeDisabled();
   });
 
   it("polls the registered services list silently and stops after unmount", async () => {
@@ -3229,7 +3190,7 @@ describe("App", () => {
     confirmSpy.mockRestore();
   });
 
-  it("renders failed-task loading failures, disabled email settings, and update failures", async () => {
+  it("reports a failed task list request and disables unconfigured email settings", async () => {
     window.history.replaceState({}, "", "/failed-tasks");
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => {
@@ -3241,9 +3202,6 @@ describe("App", () => {
       if (url === "/studio/failed-task-email-settings" && method === "GET") {
         return jsonResponse({ configured: false, enabled: false, batch_wait_seconds: 172800, max_batch_wait_seconds: 604800, receivers: [] });
       }
-      if (url === "/studio/failed-task-email-settings" && method === "PATCH") {
-        throw "failed-settings";
-      }
       return await baseImpl!(input, init);
     });
     render(<App />);
@@ -3252,14 +3210,9 @@ describe("App", () => {
     expect(await screen.findByText("Not configured")).toBeInTheDocument();
     expect(screen.getByText("Wait: 2 days")).toBeInTheDocument();
     expect(screen.getByLabelText("Enabled")).toBeDisabled();
-
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url === "/studio/failed-task-email-settings" && (init?.method || "GET") === "PATCH") {
-        throw "failed-settings";
-      }
-      return await baseImpl!(input, init);
-    });
+    expect(screen.getByLabelText("Email batch wait seconds")).toBeDisabled();
+    expect(screen.getByPlaceholderText("0")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save Wait" })).toBeDisabled();
   });
 
   it("submits task search and renders indexed task results", async () => {
@@ -3574,10 +3527,9 @@ describe("App", () => {
     });
 
     render(<App />);
-    await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    expect(screen.getByText("Current signal")).toBeInTheDocument();
+    expect(await screen.findByText("Current signal")).toBeInTheDocument();
     expect(screen.getByText("Task has no terminal failure signal.")).toBeInTheDocument();
     expect(screen.queryByText("Failure summary")).not.toBeInTheDocument();
   });
@@ -3701,10 +3653,9 @@ describe("App", () => {
     Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
 
     render(<App />);
-    await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
     expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
     expect(writeText).toHaveBeenCalled();
     expect(execCommand).toHaveBeenCalledWith("copy");
@@ -3717,10 +3668,9 @@ describe("App", () => {
     Object.defineProperty(document, "execCommand", { configurable: true, value: vi.fn().mockReturnValue(false) });
 
     render(<App />);
-    await openTaskTelemetry();
 
     expect(await screen.findByText("Task Detail")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
     expect(await screen.findByRole("button", { name: "Selected" })).toBeInTheDocument();
   });
 
