@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter
-from pydantic import ValidationError
 
 from relayna.api import HEALTH_WORKERS_ROUTE_ID, WorkerHeartbeatListResponse
 from relayna.observability import RuntimePressureSnapshot, RuntimeQueueObservation
@@ -186,23 +185,18 @@ async def _read_cockpit(
             ):
                 raise ValueError("Pressure signal has a non-finite reading.")
             result["queues"] = _queues(payload, now, stale_after)
-            result["signals"] = [
-                signal.model_dump(mode="json")
-                | {
-                    "observed_at": (
-                        signal.observed_at if "observed_at" in signal.model_fields_set else payload.reported_at
-                    ).isoformat(),
-                    "freshness": _freshness(
-                        signal.observed_at if "observed_at" in signal.model_fields_set else payload.reported_at,
-                        now,
-                        stale_after,
-                    )
-                    if _freshness(payload.reported_at, now, stale_after) == "fresh"
-                    else "stale",
-                }
-                for signal in payload.signals
-            ]
             state = _freshness(payload.reported_at, now, stale_after)
+            signals = []
+            for signal in payload.signals:
+                observed_at = signal.observed_at if "observed_at" in signal.model_fields_set else payload.reported_at
+                signals.append(
+                    signal.model_dump(mode="json")
+                    | {
+                        "observed_at": observed_at.isoformat(),
+                        "freshness": _freshness(observed_at, now, stale_after) if state == "fresh" else "stale",
+                    }
+                )
+            result["signals"] = signals
             partial = any(s.severity.value == "unknown" for s in payload.signals)
             partial = partial or any(q["freshness"] != "fresh" for q in result["queues"])
             sources["pressure"] = {
@@ -212,7 +206,7 @@ async def _read_cockpit(
             }
         except StudioFederationError as exc:
             sources["pressure"] = _source_error(exc)
-        except (ValidationError, ValueError, TypeError):
+        except (ValueError, TypeError):
             sources["pressure"] = {"state": "unavailable", "detail": "Runtime pressure returned invalid evidence."}
 
     async def workers_read() -> None:
@@ -230,7 +224,7 @@ async def _read_cockpit(
             }
         except StudioFederationError as exc:
             sources["workers"] = _source_error(exc)
-        except (ValidationError, ValueError, TypeError):
+        except (ValueError, TypeError):
             sources["workers"] = {"state": "unavailable", "detail": "Worker provider returned invalid evidence."}
 
     async def metrics_read() -> None:

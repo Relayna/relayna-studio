@@ -16,10 +16,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import delete, insert, select, update
 
+from ._observability_profiles import _ProfileStore
 from ._profile_import import _admin
 from .database import StudioDatabase, _append_audit, operator_settings, services
 from .failed_task_notifications import FailedTaskEmailClient
-from .registry import ServiceNotFoundError
+from .registry import PrometheusMetricsConfig, ServiceNotFoundError
 
 if TYPE_CHECKING:
     from .app import StudioRuntime
@@ -247,12 +248,18 @@ async def _service(runtime: StudioRuntime, goal: _GoalInput):
     return service
 
 
-async def _sample(runtime: StudioRuntime, base_url: str, expression: str, now: datetime) -> float | None:
-    runtime.outbound_policy.validate_url(base_url, label="Reliability Prometheus URL")
-    response = await runtime.http_client.get(
+def _runtime_service(config: PrometheusMetricsConfig, service_id: str) -> str:
+    return config.runtime_service_label_value or config.service_selector_labels.get("service") or service_id
+
+
+async def _sample(
+    client: httpx.AsyncClient, base_url: str, headers: dict[str, str], expression: str, now: datetime
+) -> float | None:
+    response = await client.get(
         base_url.rstrip("/") + "/api/v1/query",
         params={"query": expression, "time": str(now.timestamp())},
-        headers={"Accept": "application/json"},
+        headers=headers,
+        follow_redirects=False,
         timeout=5,
     )
     response.raise_for_status()
@@ -274,7 +281,8 @@ async def _sample(runtime: StudioRuntime, base_url: str, expression: str, now: d
     sample = rows[0]["value"]
     if not isinstance(sample, list) or len(sample) != 2:
         raise ValueError("Expected a timestamp/value pair.")
-    if abs(float(sample[0]) - now.timestamp()) > 30:
+    timestamp = float(sample[0])
+    if not math.isfinite(timestamp) or abs(timestamp - now.timestamp()) > 30:
         raise ValueError("Prometheus returned an unexpected evaluation timestamp.")
     value = float(sample[1])
     if not math.isfinite(value):
@@ -304,13 +312,17 @@ async def _preview(runtime: StudioRuntime, goal: _Goal) -> dict[str, Any]:
         }
     if config is None:
         return {**result, "state": "unsupported", "detail": "Configure Prometheus for this service."}
-    queries = _queries(
-        goal, config.runtime_service_label_value or config.service_selector_labels.get("service") or service.service_id
-    )
+    queries = _queries(goal, _runtime_service(config, service.service_id))
     result["queries"] = queries
     try:
-        values = {key: await _sample(runtime, config.base_url, expression, now) for key, expression in queries.items()}
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, OverflowError):
+        profiles = _ProfileStore(runtime.database, runtime.outbound_policy)
+        config, headers = await profiles.resolve(config, service.environment)
+        runtime.outbound_policy.validate_url(config.base_url, label="Reliability Prometheus URL")
+        client = runtime._provider_clients_by_name["prometheus"]
+        values = {
+            key: await _sample(client, config.base_url, headers, expression, now) for key, expression in queries.items()
+        }
+    except (HTTPException, httpx.HTTPError, ValueError, KeyError, TypeError, OverflowError):
         return {
             **result,
             "detail": "Prometheus evidence is unavailable, partial, or ambiguous; inspect provider and series scope.",
@@ -371,6 +383,7 @@ def _export(goal: _Goal, runtime_service: str, public_url: str = "") -> dict[str
         "environment": goal.environment,
         "owner": goal.owner,
     }
+    path = "/reliability?" + urlencode({"service_id": goal.service_id, "environment": goal.environment})
     # Strip all source labels so rule identity and no-evidence routing are stable.
     rule = {
         "alert": "RelaynaReliabilityGoal",
@@ -379,11 +392,8 @@ def _export(goal: _Goal, runtime_service: str, public_url: str = "") -> dict[str
         "labels": labels,
         "annotations": {
             "summary": goal.name,
-            "studio_url": public_url
-            + "/reliability?"
-            + urlencode({"service_id": goal.service_id, "environment": goal.environment}),
-            "studio_path": "/reliability?"
-            + urlencode({"service_id": goal.service_id, "environment": goal.environment}),
+            "studio_url": public_url + path,
+            "studio_path": path,
         },
     }
     missing = {
@@ -433,6 +443,26 @@ def _export(goal: _Goal, runtime_service: str, public_url: str = "") -> dict[str
     }
 
 
+def _record_receipt(delivery: dict[str, Any], key: str, status: str, now: datetime) -> None:
+    episodes = delivery.setdefault("episodes", {})
+    delivery["sent"] = delivery.get("sent", 0) + 1
+    # JSONB discards key order. The locked send counter also orders same-second receipts.
+    episode = episodes.setdefault(key, {})
+    episode[status] = _iso(now)
+    episode["sequence"] = delivery["sent"]
+    if len(episodes) > 100:
+        # Legacy episodes have only UTC timestamps. Break ties consistently.
+        oldest = min(
+            episodes,
+            key=lambda k: (
+                episodes[k].get("sequence", 0),
+                episodes[k].get("resolved") or episodes[k]["firing"],
+                k,
+            ),
+        )
+        del episodes[oldest]
+
+
 async def _deliver(runtime: StudioRuntime, store: _Store, alert: _Alert, public_url: str = "") -> dict[str, Any]:
     goal_id = alert.labels.get("relayna_goal_id", "")
     failure: str | None = None
@@ -475,9 +505,8 @@ async def _deliver(runtime: StudioRuntime, store: _Store, alert: _Alert, public_
         if _timestamp(alert.startsAt) > _now() + timedelta(seconds=30):
             raise HTTPException(422, "Alert start time is in the future.")
         delivery = dict(document.get("delivery", {}))
-        episodes = dict(delivery.get("episodes", {}))
         episode_key = hashlib.sha256((alert.labels["alertname"] + alert.startsAt).encode()).hexdigest()
-        episode = dict(episodes.get(episode_key, {}))
+        episode = delivery.get("episodes", {}).get(episode_key, {})
         delivery["received"] = delivery.get("received", 0) + 1
         delivery["last_received_at"] = _iso(_now())
         if episode.get(alert.status) or episode.get("resolved"):
@@ -502,15 +531,12 @@ async def _deliver(runtime: StudioRuntime, store: _Store, alert: _Alert, public_
                             f"{public_url}{_investigation(goal, _timestamp(alert.startsAt))}"
                         ),
                     )
-                    state = "sent"
-                    episode[alert.status] = _iso(_now())
-                    episodes[episode_key] = episode
-                    # Bound receipt storage. Alertmanager owns long-lived alert history.
-                    delivery["episodes"] = dict(list(episodes.items())[-100:])
-                    delivery["sent"] = delivery.get("sent", 0) + 1
                 except Exception:
                     state = "failed"
                     failure = "Email transport failed; Alertmanager should retry."
+                else:
+                    state = "sent"
+                    _record_receipt(delivery, episode_key, alert.status, _now())
             delivery.update(
                 last_status=alert.status,
                 alert_started_at=alert.startsAt,
@@ -593,11 +619,7 @@ def _create_reliability_router(
             raise HTTPException(409, "Confirm environment isolation for SDK runtime metrics before export.")
         if config is None:
             raise HTTPException(409, "Configure service Prometheus before exporting rules.")
-        return _export(
-            goal,
-            config.runtime_service_label_value or config.service_selector_labels.get("service") or service.service_id,
-            public_origin,
-        )
+        return _export(goal, _runtime_service(config, service.service_id), public_origin)
 
     @router.post("/studio/ingest/reliability-alerts")
     async def receive_alerts(request: Request):

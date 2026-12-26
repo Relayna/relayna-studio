@@ -129,6 +129,10 @@ class StudioRuntime:
     recovery_service: _RecoveryService | None = None
     recovery_task: asyncio.Task[None] | None = None
 
+    @property
+    def _provider_clients_by_name(self) -> dict[str, httpx.AsyncClient]:
+        return dict(zip(("loki", "prometheus", "tempo"), self._provider_http_clients, strict=True))
+
 
 class _StudioLifespan:
     def __init__(
@@ -747,7 +751,7 @@ def create_studio_app(
     app.include_router(
         _create_profile_router(
             _ProfileStore(runtime.database, runtime.outbound_policy),
-            dict(zip(("loki", "prometheus", "tempo"), runtime._provider_http_clients, strict=True)),
+            runtime._provider_clients_by_name,
         )
     )
     app.include_router(create_studio_search_router(search_service=runtime.search_service))

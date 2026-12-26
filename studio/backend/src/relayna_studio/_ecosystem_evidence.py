@@ -247,8 +247,7 @@ class _SpooltailEvidence:
 
     async def _usage(self, service_id: str, task_id: str) -> list[_UsageRow] | None:
         scope = self.gateway
-        service = scope.services.get(service_id) if scope is not None else None
-        if not service or scope is None:
+        if scope is None or not (service := scope.services.get(service_id)):
             return None
         payload = await self._get(
             scope.base_url,
@@ -259,15 +258,18 @@ class _SpooltailEvidence:
         rows = payload.get("rows")
         if not isinstance(rows, list):
             return None
+        # Empty and out-of-scope results are valid. An entirely malformed page is unavailable.
+        available = not rows
         result = []
         for raw in rows[:_USAGE_LIMIT]:
             try:
                 row = _UsageRow.model_validate(raw)
             except ValidationError:
                 continue
+            available = True
             if row.service_name == service and row.task_id == task_id:
                 result.append(row)
-        return result
+        return result if available else None
 
     @staticmethod
     def _summarize_usage(components: list[dict[str, Any]], *, source_available: bool) -> dict[str, Any]:

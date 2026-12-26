@@ -95,16 +95,18 @@ async def _observation(redis: Any, prefix: str, source: str, scope: str, stale_a
         if outcome == "ok"
         else "unavailable"
     )
+    detail = (
+        "Delivery means the provider accepted the email. Inbox receipt is unconfirmed."
+        if source == "delivery"
+        else "A successful pull may be empty."
+    )
     return _Check(
         source=source,
         scope=scope,
         state=state,
         checked_at=_stamp(attempted),
         last_successful_at=_stamp(success),
-        detail=(
-            "Last completed attempt; a successful pull may be empty. "
-            "Delivery means provider accepted email, not inbox receipt. Evidence expires after 7 days."
-        ),
+        detail=f"{detail} Evidence expires after 7 days.",
         next_check="Compare this attempt with retained evidence; check worker logs if absent or failing.",
     )
 
@@ -558,26 +560,25 @@ def _create_doctor_router(runtime: StudioRuntime) -> APIRouter:
         response.headers["Cache-Control"] = "no-store"
         return await doctor.studio()
 
-    @router.get("/studio/services/{service_id}/doctor", response_model=_Report)
-    async def service_doctor(service_id: str, response: Response) -> _Report:
+    async def service_report(
+        service_id: str, response: Response, *, live: bool = False, task_id: str | None = None
+    ) -> _Report:
         response.headers["Cache-Control"] = "no-store"
         try:
-            return await doctor.service(service_id)
+            return await doctor.service(service_id, live=live, task_id=task_id)
         except ServiceNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Service not found.") from exc
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail="Service registry read timed out.") from exc
 
+    @router.get("/studio/services/{service_id}/doctor", response_model=_Report)
+    async def service_doctor(service_id: str, response: Response) -> _Report:
+        return await service_report(service_id, response)
+
     @router.post("/studio/services/{service_id}/doctor/check", response_model=_Report)
     async def check_service(
         service_id: str, response: Response, task_id: str | None = Query(default=None, min_length=1, max_length=255)
     ) -> _Report:
-        response.headers["Cache-Control"] = "no-store"
-        try:
-            return await doctor.service(service_id, live=True, task_id=task_id)
-        except ServiceNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="Service not found.") from exc
-        except TimeoutError as exc:
-            raise HTTPException(status_code=504, detail="Service registry read timed out.") from exc
+        return await service_report(service_id, response, live=True, task_id=task_id)
 
     return router

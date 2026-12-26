@@ -53,8 +53,7 @@ def _resolve(incident_id: str, states: dict[str, dict[str, Any]]) -> str:
 
 
 def _summarize(state: dict[str, Any], evidence: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
-    dated = [(item, _timestamp(item.get("failed_at"))) for item in evidence]
-    times = [stamp for _, stamp in dated if stamp is not None]
+    times = [stamp for item in evidence if (stamp := _timestamp(item.get("failed_at"))) is not None]
     recent = sum(1 for stamp in times if now - timedelta(hours=1) <= stamp <= now)
     preceding = sum(1 for stamp in times if now - timedelta(hours=2) <= stamp < now - timedelta(hours=1))
     return {

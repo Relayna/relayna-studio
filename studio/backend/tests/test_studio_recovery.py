@@ -24,7 +24,7 @@ from relayna_studio._recovery import (
 from relayna_studio.database import StudioDatabase, _recovery_plans, audit_log
 from relayna_studio.federation import StudioFederationError
 from relayna_studio.registry import ServiceRecord
-from sqlalchemy import select, text, update
+from sqlalchemy import literal, select, text, update
 
 DATABASE_URL = os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL", "")
 real_database = pytest.mark.skipif(not DATABASE_URL, reason="Recovery concurrency tests require PostgreSQL.")
@@ -286,12 +286,39 @@ async def test_multiple_instances_claim_once_and_share_rate_deadline(database, u
     first, second = _RecoveryService(database, upstream.federation), _RecoveryService(database, upstream.federation)
     plan, _ = await create(first)
     plan = await first.control(plan["plan_id"], _Control(action="batch", version=0), None)
-    await asyncio.gather(first._dispatch(plan), second._dispatch(plan))
-    assert upstream.federation._mutate_failed_task.await_count == 1
-    await second._dispatch(await second.store.get(plan["plan_id"]))
-    assert upstream.federation._mutate_failed_task.await_count == 1
-    await pump(second, plan["plan_id"])
-    assert upstream.federation._mutate_failed_task.await_count == 2
+    # Keep the row lock and SQL round trips real, independent of how long they take.
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    deadline = start + timedelta(seconds=plan["interval_seconds"])
+    with patch("relayna_studio._recovery.func.clock_timestamp", return_value=literal(start)) as clock:
+        await asyncio.gather(first._dispatch(plan), second._dispatch(plan))
+        assert upstream.federation._mutate_failed_task.await_count == 1
+        current = await second.store.get(plan["plan_id"])
+        assert datetime.fromisoformat(current["next_dispatch_at"]) == deadline
+        clock.return_value = literal(deadline - timedelta(microseconds=1))
+        await second._dispatch(current)
+        assert upstream.federation._mutate_failed_task.await_count == 1
+        clock.return_value = literal(deadline)
+        await second._dispatch(await second.store.get(plan["plan_id"]))
+        assert upstream.federation._mutate_failed_task.await_count == 2
+
+
+@real_database
+@pytest.mark.asyncio
+async def test_revoked_actor_preflight_cannot_pause_a_resumed_plan(database, upstream):
+    service = _RecoveryService(database, upstream.federation)
+    plan, _ = await create(service)
+    plan_id = plan["plan_id"]
+    revoked = SimpleNamespace(user_id="revoked", email="revoked@example.test")
+    stale = await service.control(plan_id, _Control(action="batch", version=0), revoked)
+    paused = await service.control(plan_id, _Control(action="pause", version=stale["version"]), None)
+    resumed = await service.control(plan_id, _Control(action="resume", version=paused["version"]), None)
+
+    # Another worker still holds the snapshot from before the pause.
+    await service._dispatch(stale)
+    assert await service.store.get(plan_id) == resumed
+    upstream.federation._mutate_failed_task.assert_not_awaited()
+    await service._dispatch(resumed)
+    upstream.federation._mutate_failed_task.assert_awaited_once()
 
 
 @real_database
