@@ -9,12 +9,15 @@ from enum import StrEnum
 from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Response, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
+from starlette.routing import Match
+from starlette.types import Scope
 
 from relayna.api import CapabilityDocument, build_legacy_fallback_capability_document
 
@@ -43,6 +46,37 @@ def _normalize_optional_string(value: Any) -> str | None:
     return normalized or None
 
 
+_UNSUPPORTED_METRIC_SELECTOR_LABELS = {"task_id", "correlation_id", "request_id", "worker_id"}
+
+
+def _required_string(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("value must be a string")
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("value must not be empty")
+    return normalized
+
+
+def _normalize_selector_labels(value: Any, *, metrics: bool) -> dict[str, str]:
+    if value is None:
+        raise ValueError("service_selector_labels must not be empty")
+    if not isinstance(value, dict):
+        raise ValueError("service_selector_labels must be an object")
+    normalized: dict[str, str] = {}
+    for raw_key, raw_value in value.items():
+        key = _normalize_optional_string(raw_key)
+        field_value = _normalize_optional_string(raw_value)
+        if key is None or field_value is None:
+            raise ValueError("service_selector_labels must contain non-empty string keys and values")
+        if metrics and key in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
+            raise ValueError(f"metrics_config must not use high-cardinality selector label '{key}'")
+        normalized[key] = field_value
+    if not normalized:
+        raise ValueError("service_selector_labels must not be empty")
+    return normalized
+
+
 class LokiLogConfig(BaseModel):
     _profile_revision: int | None = PrivateAttr(default=None)
     profile_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
@@ -68,12 +102,7 @@ class LokiLogConfig(BaseModel):
     @field_validator("pod_label", "pod_value_template", mode="before")
     @classmethod
     def _normalize_required_strings(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
-        return normalized
+        return _required_string(value)
 
     @field_validator(
         "tenant_id",
@@ -91,23 +120,7 @@ class LokiLogConfig(BaseModel):
     @field_validator("service_selector_labels", mode="before")
     @classmethod
     def _normalize_service_selector_labels(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            raise ValueError("service_selector_labels must not be empty")
-        if not isinstance(value, dict):
-            raise ValueError("service_selector_labels must be an object")
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
-            key = _normalize_optional_string(raw_key)
-            field_value = _normalize_optional_string(raw_value)
-            if key is None or field_value is None:
-                raise ValueError("service_selector_labels must contain non-empty string keys and values")
-            normalized[key] = field_value
-        if not normalized:
-            raise ValueError("service_selector_labels must not be empty")
-        return normalized
-
-
-_UNSUPPORTED_METRIC_SELECTOR_LABELS = {"task_id", "correlation_id", "request_id", "worker_id"}
+        return _normalize_selector_labels(value, metrics=False)
 
 
 class PrometheusMetricsConfig(BaseModel):
@@ -132,11 +145,7 @@ class PrometheusMetricsConfig(BaseModel):
     @field_validator("namespace", "namespace_label", "pod_label", "container_label", mode="before")
     @classmethod
     def _normalize_required_string(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
+        normalized = _required_string(value)
         if normalized in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
             raise ValueError(f"metrics_config must not use high-cardinality selector label '{normalized}'")
         return normalized
@@ -149,22 +158,7 @@ class PrometheusMetricsConfig(BaseModel):
     @field_validator("service_selector_labels", mode="before")
     @classmethod
     def _normalize_service_selector_labels(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            raise ValueError("service_selector_labels must not be empty")
-        if not isinstance(value, dict):
-            raise ValueError("service_selector_labels must be an object")
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
-            key = _normalize_optional_string(raw_key)
-            field_value = _normalize_optional_string(raw_value)
-            if key is None or field_value is None:
-                raise ValueError("service_selector_labels must contain non-empty string keys and values")
-            if key in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
-                raise ValueError(f"metrics_config must not use high-cardinality selector label '{key}'")
-            normalized[key] = field_value
-        if not normalized:
-            raise ValueError("service_selector_labels must not be empty")
-        return normalized
+        return _normalize_selector_labels(value, metrics=True)
 
 
 class TempoTraceConfig(BaseModel):
@@ -237,18 +231,11 @@ class ServiceRecord(BaseModel):
     @field_validator("service_id", "name", "environment", "auth_mode", mode="before")
     @classmethod
     def _strip_required_strings(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
-        return normalized
+        return _required_string(value)
 
     @field_validator("base_url", mode="before")
     @classmethod
     def _normalize_base_url(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("base_url must be a string")
         return normalize_base_url(value)
 
     @field_validator("tags", mode="before")
@@ -273,11 +260,11 @@ class ServiceRecord(BaseModel):
 
 class CreateServiceRequest(BaseModel):
     service_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=255)
     base_url: str
-    environment: str = Field(min_length=1)
+    environment: str = Field(min_length=1, max_length=128)
     tags: list[str] = Field(default_factory=list)
-    auth_mode: str = Field(min_length=1)
+    auth_mode: str = Field(min_length=1, max_length=64)
     log_config: LokiLogConfig | None = None
     metrics_config: PrometheusMetricsConfig | None = None
     trace_config: TempoTraceConfig | None = None
@@ -307,11 +294,11 @@ class CreateServiceRequest(BaseModel):
 
 
 class UpdateServiceRequest(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=255)
     base_url: str | None = None
-    environment: str | None = None
+    environment: str | None = Field(default=None, max_length=128)
     tags: list[str] | None = None
-    auth_mode: str | None = None
+    auth_mode: str | None = Field(default=None, max_length=64)
     status: ServiceStatus | None = None
     log_config: LokiLogConfig | None = None
     metrics_config: PrometheusMetricsConfig | None = None
@@ -379,16 +366,21 @@ def _gateway_service_name_fingerprint(value: str) -> str:
 
 
 def _gateway_unique_service_names(records: list[ServiceRecord]) -> dict[str, str]:
-    base_names = {record.service_id: _gateway_safe_service_name(record.service_id) or "service" for record in records}
-    name_counts = Counter(base_names.values())
-    return {
-        service_id: (
-            base_name
-            if name_counts[base_name] == 1 and _gateway_safe_service_name(service_id)
-            else f"{base_name}-{_gateway_service_name_fingerprint(service_id)}"
-        )
-        for service_id, base_name in base_names.items()
-    }
+    slugs = {record.service_id: _gateway_safe_service_name(record.service_id) for record in records}
+    counts = Counter(slug or "service" for slug in slugs.values())
+    # Reserve unambiguous slugs first, even when they look like generated names.
+    names = {key: slug for key, slug in slugs.items() if slug and counts[slug] == 1}
+    used = set(names.values())
+    for service_id in sorted(slugs.keys() - names.keys()):
+        candidate = f"{slugs[service_id] or 'service'}-{_gateway_service_name_fingerprint(service_id)}"
+        name = candidate
+        suffix = 2
+        while name in used:
+            name = f"{candidate}-{suffix}"
+            suffix += 1
+        names[service_id] = name
+        used.add(name)
+    return names
 
 
 def _gateway_service_status(record: ServiceRecord) -> str:
@@ -430,6 +422,8 @@ def gateway_service_exports_from_records(records: list[ServiceRecord]) -> list[G
 
 
 def normalize_base_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise ValueError("base_url must be a string")
     stripped = url.strip()
     if not stripped:
         raise ValueError("base_url must not be empty")
@@ -492,12 +486,10 @@ def _default_async_client_factory(timeout_seconds: float) -> httpx.AsyncClient:
 
 DEFAULT_CAPABILITY_REFRESH_ALLOWED_HOSTS = (
     ".svc.local",
-    ".svc.cluster.local",
     ".cluster.local",
     ".example.com",
     ".example.net",
     ".example.org",
-    ".example.test",
     ".invalid",
     ".test",
 )
@@ -639,6 +631,10 @@ class ServiceRegistryStore(Protocol):
     async def delete(self, service_id: str) -> None: ...
 
 
+def _decode_members(values: set[Any]) -> set[str]:
+    return {value.decode() if isinstance(value, bytes) else str(value) for value in values}
+
+
 class RedisServiceRegistryStore:
     def __init__(self, redis: Any, *, prefix: str = "studio:services", health_prefix: str = "studio:health") -> None:
         self._redis = redis
@@ -656,7 +652,7 @@ class RedisServiceRegistryStore:
         return await self._write_record(record.service_id, record, create=True)
 
     async def list_records(self) -> list[ServiceRecord]:
-        service_ids = sorted(self._decode_members(await self._redis.smembers(self._all_key())))
+        service_ids = sorted(_decode_members(await self._redis.smembers(self._all_key())))
         if not service_ids:
             return []
         payloads = await self._redis.mget([self._record_key(service_id) for service_id in service_ids])
@@ -753,13 +749,6 @@ class RedisServiceRegistryStore:
 
     def _env_url_key(self, environment: str, normalized_base_url: str) -> str:
         return f"{self._prefix}:by-env-url:{environment}:{normalized_base_url}"
-
-    @staticmethod
-    def _decode_members(values: set[Any]) -> set[str]:
-        decoded: set[str] = set()
-        for value in values:
-            decoded.add(value.decode() if isinstance(value, bytes) else str(value))
-        return decoded
 
 
 class ServiceRegistryService:
@@ -896,13 +885,26 @@ class ServiceRegistryService:
         return saved
 
 
+class _RegistryRoute(APIRoute):
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        # ASGI decodes %2F before routing. Match the original segments so a
+        # service like "orders/health" stays distinct from the health endpoint.
+        raw_path = scope.get("raw_path")
+        if not raw_path or b"%2f" not in raw_path.lower():
+            return super().matches(scope)
+        match, child = super().matches({**scope, "path": raw_path.decode("utf-8", errors="replace")})
+        if match != Match.NONE and "service_id" in child["path_params"]:
+            child["path_params"]["service_id"] = unquote(child["path_params"]["service_id"])
+        return match, child
+
+
 def create_service_registry_router(
     *,
     service_registry: ServiceRegistryService,
     health_service: StudioHealthRefreshService | None = None,
     prefix: str = "/studio/services",
 ) -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(route_class=_RegistryRoute)
 
     async def attach_health(record: ServiceRecord) -> ServiceRecord:
         if health_service is None:
@@ -919,21 +921,22 @@ def create_service_registry_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    async def list_with_health() -> list[ServiceRecord]:
+        services = await service_registry.list_services()
+        return await health_service.build_service_records(services) if health_service is not None else services
+
     @router.get(prefix, response_model=ServiceListResponse)
     async def list_services() -> ServiceListResponse:
-        services = await service_registry.list_services()
-        if health_service is not None:
-            services = await health_service.build_service_records(services)
+        services = await list_with_health()
         return ServiceListResponse(count=len(services), services=services)
 
     @router.get("/studio/gateway/services", response_model=GatewayServiceExportResponse)
     async def list_gateway_services() -> GatewayServiceExportResponse:
-        services = await service_registry.list_services()
-        if health_service is not None:
-            services = await health_service.build_service_records(services)
+        services = await list_with_health()
         exports = gateway_service_exports_from_records(services)
         return GatewayServiceExportResponse(count=len(exports), services=exports)
 
+    @router.get(f"{prefix}" + "/{service_id}/record", response_model=ServiceRecord)
     @router.get(f"{prefix}" + "/{service_id}", response_model=ServiceRecord)
     async def get_service(service_id: str) -> ServiceRecord:
         try:
