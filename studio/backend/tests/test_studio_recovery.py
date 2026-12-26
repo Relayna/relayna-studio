@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
@@ -25,6 +27,7 @@ from relayna_studio.database import StudioDatabase, _recovery_plans, audit_log
 from relayna_studio.federation import StudioFederationError
 from relayna_studio.registry import ServiceRecord
 from sqlalchemy import literal, select, text, update
+from sqlalchemy.ext.asyncio import create_async_engine
 
 DATABASE_URL = os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL", "")
 real_database = pytest.mark.skipif(not DATABASE_URL, reason="Recovery concurrency tests require PostgreSQL.")
@@ -238,6 +241,90 @@ async def test_plan_summaries_match_full_reports_and_page_scope(database, upstre
     assert row["report"].items() <= full["report"].items()
     assert await service.store.list("staging", 1, summary=True) == {"items": [], "count": 1, "offset": 1}
     assert await service.store.list("production", 0, summary=True) == {"items": [], "count": 0, "offset": 0}
+
+
+@real_database
+@pytest.mark.asyncio
+async def test_summary_decodes_only_page_metadata_and_counts(database, upstream):
+    service = _RecoveryService(database, upstream.federation)
+    plan, _ = await create(service, count=1)
+    plan["items"][0]["override_payload"] = {"private": "x" * 2200}
+    # Timestamp ties cross the page boundary. Order by the table key, but
+    # display the plan ID from the document, just like a full report.
+    rows = [
+        {
+            "plan_id": f"key-{i:02}",
+            "document": {
+                **plan,
+                "plan_id": f"plan-{52 - i}",
+                "created_at": "2026-01-01T00:00:00Z" if i == 52 else plan["created_at"],
+            },
+        }
+        for i in reversed(range(53))
+    ]
+    async with database.transaction() as session:
+        await session.execute(update(_recovery_plans).values(document={**plan, "environment": "production"}))
+        await session.execute(_recovery_plans.insert(), rows)
+    decoded = []
+
+    def decode(value):
+        decoded.append(value)
+        return json.loads(value)
+
+    with patch("relayna_studio.database.create_async_engine", partial(create_async_engine, json_deserializer=decode)):
+        reader = StudioDatabase(DATABASE_URL)
+    try:
+        store = _RecoveryService(reader, upstream.federation).store
+        first = await store.list("staging", 0, summary=True)
+        second = await store.list("staging", 50, summary=True)
+        assert first["count"] == second["count"] == 53
+        assert len(first["items"]) == 50 and len(second["items"]) == 3
+        assert first["items"][0]["plan_id"] == "plan-0"
+        assert len(decoded) == 53
+        assert all("override_payload" not in row and "request_hash" not in row for row in decoded)
+        for page in (first, second):
+            full = await store.list("staging", page["offset"])
+            assert [row["plan_id"] for row in page["items"]] == [row["plan_id"] for row in full["items"]]
+            assert all(row["items"][0]["override_payload"] == {"private": "x" * 2200} for row in full["items"])
+    finally:
+        await reader.dispose()
+
+
+@real_database
+@pytest.mark.asyncio
+async def test_summary_preserves_missing_and_malformed_evidence(database, upstream):
+    service = _RecoveryService(database, upstream.federation)
+    plan, _ = await create(service, count=1)
+
+    async def summary(document):
+        async with database.transaction() as session:
+            await session.execute(update(_recovery_plans).values(document=document))
+        return (await service.store.list(None, 0, summary=True))["items"][0]
+
+    for items in (
+        [],
+        [{"dispatch_state": None}, {"dispatch_state": "unknown", "outcome": ["succeeded"]}],
+        [{"dispatch_state": "dispatching", "outcome": "succeeded"}],
+    ):
+        document = {**plan, "items": items}
+        row = await summary(document)
+        assert row["report"].items() <= _report(document)["report"].items()
+
+    assert (await summary({**plan, "service_name": None}))["service_name"] is None
+    assert (await summary({**plan, "created_at": None}))["created_at"] is None
+    for malformed in (None, [], "invalid"):
+        with pytest.raises(TypeError):
+            await summary(malformed)
+    for key in ("plan_id", "service_name", "environment", "state", "created_at", "items"):
+        with pytest.raises(KeyError, match=key):
+            await summary({name: value for name, value in plan.items() if name != key})
+    with pytest.raises(KeyError, match="dispatch_state"):
+        await summary({**plan, "items": [{}]})
+    for items in (None, [{"dispatch_state": []}], [{"dispatch_state": {}}]):
+        with pytest.raises(TypeError):
+            await summary({**plan, "items": items})
+    with pytest.raises(AttributeError):
+        await summary({**plan, "items": [None]})
 
 
 @real_database
