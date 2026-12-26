@@ -18,6 +18,32 @@ from ._chamber_connection import _chamber_response, _ConnectionUpdate, _decode_c
 from .audit_context import current_actor_user_id
 from .auth import StudioMemberStatus, StudioRole
 
+_MAX_UPLOAD_BYTES = 128 * 1024 * 1024
+_UPLOAD_TOO_LARGE = "Studio uploads are limited to 128 MiB per file."
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    # Starlette counts bytes as it writes the spool. A limit-sized read can
+    # allocate 128 MiB even when the file on disk is much smaller.
+    size = file.size
+    if size is not None and size > _MAX_UPLOAD_BYTES:
+        # Confirm overflow without loading the first 128 MiB into memory.
+        await file.seek(_MAX_UPLOAD_BYTES)
+        if await file.read(1):
+            raise HTTPException(413, _UPLOAD_TOO_LARGE)
+        await file.seek(0)
+    elif size is not None and 0 <= size < _MAX_UPLOAD_BYTES:
+        content = await file.read(size + 1)
+        if len(content) == size:
+            return content
+        # Retry a mismatched count from the start so we never forward a prefix.
+        del content
+        await file.seek(0)
+    content = await file.read(_MAX_UPLOAD_BYTES + 1)
+    if len(content) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(413, _UPLOAD_TOO_LARGE)
+    return content
+
 
 def _admin(request: Request) -> None:
     _reader(request)
@@ -463,9 +489,7 @@ def _workspace_router(bridge: Any) -> APIRouter:
             field = str(form.get("field") or "file")
             if not isinstance(file, UploadFile) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", field):
                 raise HTTPException(422, "Choose a file and valid multipart field name.")
-            content = await file.read(128 * 1024 * 1024 + 1)
-            if len(content) > 128 * 1024 * 1024:
-                raise HTTPException(413, "Studio uploads are limited to 128 MiB per file.")
+            content = await _read_upload(file)
             current = await connection_for(service_id)
             raw, _ = await _chamber_response(
                 bridge.client,
