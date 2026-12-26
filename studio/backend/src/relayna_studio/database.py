@@ -2165,7 +2165,10 @@ class StudioMutationAuditMiddleware(BaseHTTPMiddleware):
             r"/studio/services/(?P<service_id>[^/]+)/load-tests/chamber/(?P<operation>.+)", request.url.path
         )
         if chamber_match is not None and request.method in {"POST", "PUT", "DELETE"}:
-            operation = chamber_match.group("operation").replace("/", ".")
+            # Keep variable run and job IDs in details.path, outside the bounded action column.
+            operation = re.sub(r"^(runs|jobs)/[^/]+/", r"\1/", chamber_match.group("operation")).replace("/", ".")
+            if len(f"chamber.{operation}.requested") > 128:
+                operation = "unknown"
             target_type = "chamber"
             target_id = chamber_match.group("service_id")
         elif profile_match is not None and request.method in {"POST", "DELETE"}:

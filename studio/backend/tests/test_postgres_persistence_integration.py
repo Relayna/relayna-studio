@@ -1516,6 +1516,29 @@ async def test_service_deletion_revokes_profiles_before_id_reuse(database):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resource,operation,status", [("runs", "archive", 200), ("jobs", "cleanup-verified", 403)])
+async def test_chamber_audit_preserves_long_ids_in_path(database, resource, operation, status):
+    app = FastAPI()
+    path = f"/studio/services/payments-api/load-tests/chamber/{resource}/{'x' * 200}/{operation}"
+
+    @app.post(path, status_code=status)
+    async def mutate():
+        return {}
+
+    app.add_middleware(StudioMutationAuditMiddleware, database=database)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://studio.test") as client:
+        assert (await client.post(path)).status_code == status
+    async with database.sessions() as session:
+        rows = (await session.execute(select(audit_log).order_by(audit_log.c.id))).mappings().all()
+    outcome = "succeeded" if status == 200 else "failed"
+    assert [row["action"] for row in rows] == [
+        f"chamber.{resource}.{operation}.requested",
+        f"chamber.{resource}.{operation}.{outcome}",
+    ]
+    assert {row["details"]["path"] for row in rows} == {path}
+
+
+@pytest.mark.asyncio
 async def test_chamber_mutations_audit_actor_and_outcome_without_credentials(database):
     from relayna_studio.audit_context import reset_actor_user_id, set_actor_user_id
 
