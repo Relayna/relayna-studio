@@ -26,6 +26,8 @@ import {
 } from "../ui";
 import type { ServiceDraft, ServiceRecord, StudioServiceSearchItem } from "../types";
 
+const REGISTRY_PAGE_SIZE = 25;
+
 type ConfirmationRequest = {
   title: string;
   body: string;
@@ -42,6 +44,12 @@ export function ServicesPage() {
   const servicesState = useStudioServices();
   const hasSnapshot = Boolean(servicesState.updatedAt);
   const scopedServices = servicesState.services.filter((service) => !environment || service.environment === environment);
+  const [registryPage, setRegistryPage] = useState(1);
+  const registryRange = useRef<HTMLSpanElement>(null);
+  const pageCount = Math.max(1, Math.ceil(scopedServices.length / REGISTRY_PAGE_SIZE));
+  const page = Math.min(registryPage, pageCount);
+  const pageStart = (page - 1) * REGISTRY_PAGE_SIZE;
+  const visibleServices = scopedServices.slice(pageStart, pageStart + REGISTRY_PAGE_SIZE);
   const searchVersion = useRef(0);
   const { isAdmin } = useStudioAuth();
   const [setupOpen, setSetupOpen] = useState(false);
@@ -68,10 +76,21 @@ export function ServicesPage() {
 
   useEffect(() => {
     searchVersion.current++;
+    setRegistryPage(1);
     setSearchLoading(false);
     setSearchDraft((current) => ({ ...current, environment }));
     setSearchResults(null);
   }, [environment]);
+
+  // Keep the clamped page if the registry later grows again.
+  useEffect(() => {
+    setRegistryPage((current) => Math.min(current, pageCount));
+  }, [pageCount]);
+
+  function changePage(next: number) {
+    setRegistryPage(next);
+    registryRange.current?.focus();
+  }
 
   function startCreate() {
     setShowEditor(true);
@@ -90,7 +109,8 @@ export function ServicesPage() {
 
   function closeEditor() {
     setShowEditor(false);
-    editorOpener.current?.focus();
+    if (editorOpener.current?.isConnected) editorOpener.current.focus();
+    else registryRange.current?.focus();
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -160,6 +180,7 @@ export function ServicesPage() {
 
   function clearServiceSearch() {
     searchVersion.current++;
+    setRegistryPage(1);
     setSearchLoading(false);
     setSearchDraft({
       query: "",
@@ -899,6 +920,19 @@ export function ServicesPage() {
         ) : null}
         {scopedServices.length > 0 ? (
           <>
+            {pageCount > 1 && (
+              <nav aria-label="Registered services pages" className="studio-action-row" style={{ alignItems: "center" }}>
+                <span ref={registryRange} role="status" tabIndex={-1} style={mutedTextStyle}>
+                  Services {pageStart + 1}–{pageStart + visibleServices.length} of {scopedServices.length}
+                </span>
+                <div className="studio-action-row">
+                  <button type="button" style={secondaryButtonStyle} disabled={page === 1} onClick={() => changePage(1)}>First</button>
+                  <button type="button" style={secondaryButtonStyle} disabled={page === 1} onClick={() => changePage(page - 1)}>Previous</button>
+                  <button type="button" style={secondaryButtonStyle} disabled={page === pageCount} onClick={() => changePage(page + 1)}>Next</button>
+                  <button type="button" style={secondaryButtonStyle} disabled={page === pageCount} onClick={() => changePage(pageCount)}>Last</button>
+                </div>
+              </nav>
+            )}
             <div className="studio-table-wrap studio-desktop-only">
               <table className="studio-table">
                 <thead>
@@ -912,7 +946,7 @@ export function ServicesPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {scopedServices.map((service) => (
+                  {visibleServices.map((service) => (
                     <tr key={service.service_id}>
                       <td>
                         <div style={{ display: "grid", gap: 4 }}>
@@ -951,7 +985,7 @@ export function ServicesPage() {
             </div>
 
             <div className="studio-card-list studio-mobile-only">
-              {scopedServices.map((service) => (
+              {visibleServices.map((service) => (
                 <article key={`${service.service_id}-card`} className="studio-subcard studio-list-card">
                   <div className="studio-list-card__top">
                     <div style={{ display: "grid", gap: 4 }}>
@@ -990,6 +1024,12 @@ export function ServicesPage() {
                 </article>
               ))}
             </div>
+            {pageCount > 1 && (
+              <div className="studio-action-row">
+                <button type="button" style={secondaryButtonStyle} disabled={page === 1} onClick={() => changePage(page - 1)}>Previous page</button>
+                <button type="button" style={secondaryButtonStyle} disabled={page === pageCount} onClick={() => changePage(page + 1)}>Next page</button>
+              </div>
+            )}
           </>
         ) : null}
       </SectionCard>
