@@ -5,6 +5,8 @@ Use Python 3.13 or later with uv for the backend and the version in
 
 ```bash
 make -C studio/backend sync
+# For integration tests, set the two disposable test URLs described below first.
+make -C studio/backend test-db-upgrade
 make -C studio/backend format-check
 make -C studio/backend lint
 make -C studio/backend typecheck

@@ -1,0 +1,21 @@
+import os
+import subprocess
+from pathlib import Path
+
+
+def test_schema_setup_requires_and_uses_only_the_test_url(tmp_path: Path) -> None:
+    # Stand in for Alembic so the guard can be exercised without any database.
+    probe = tmp_path / "alembic"
+    probe.write_text('#!/bin/sh\necho "$RELAYNA_STUDIO_DATABASE_URL $*"\n')
+    probe.chmod(0o700)
+    backend = Path(__file__).resolve().parents[1] / "studio" / "backend"
+    command = ["make", "-s", f'ALEMBIC="{probe}"', "test-db-upgrade"]
+    env = {"PATH": os.environ["PATH"], "RELAYNA_STUDIO_DATABASE_URL": "ambient"}
+    denied = subprocess.run(command, cwd=backend, env=env, capture_output=True, text=True)
+    assert denied.returncode != 0
+    assert "Set RELAYNA_STUDIO_TEST_DATABASE_URL" in denied.stderr
+    assert not denied.stdout
+
+    env["RELAYNA_STUDIO_TEST_DATABASE_URL"] = "disposable"
+    prepared = subprocess.run(command, cwd=backend, env=env, capture_output=True, text=True, check=True)
+    assert prepared.stdout.strip() == "disposable upgrade head"
