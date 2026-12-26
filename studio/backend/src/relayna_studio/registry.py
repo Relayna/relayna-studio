@@ -43,6 +43,37 @@ def _normalize_optional_string(value: Any) -> str | None:
     return normalized or None
 
 
+_UNSUPPORTED_METRIC_SELECTOR_LABELS = {"task_id", "correlation_id", "request_id", "worker_id"}
+
+
+def _required_string(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("value must be a string")
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("value must not be empty")
+    return normalized
+
+
+def _normalize_selector_labels(value: Any, *, metrics: bool) -> dict[str, str]:
+    if value is None:
+        raise ValueError("service_selector_labels must not be empty")
+    if not isinstance(value, dict):
+        raise ValueError("service_selector_labels must be an object")
+    normalized: dict[str, str] = {}
+    for raw_key, raw_value in value.items():
+        key = _normalize_optional_string(raw_key)
+        field_value = _normalize_optional_string(raw_value)
+        if key is None or field_value is None:
+            raise ValueError("service_selector_labels must contain non-empty string keys and values")
+        if metrics and key in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
+            raise ValueError(f"metrics_config must not use high-cardinality selector label '{key}'")
+        normalized[key] = field_value
+    if not normalized:
+        raise ValueError("service_selector_labels must not be empty")
+    return normalized
+
+
 class LokiLogConfig(BaseModel):
     _profile_revision: int | None = PrivateAttr(default=None)
     profile_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
@@ -68,12 +99,7 @@ class LokiLogConfig(BaseModel):
     @field_validator("pod_label", "pod_value_template", mode="before")
     @classmethod
     def _normalize_required_strings(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
-        return normalized
+        return _required_string(value)
 
     @field_validator(
         "tenant_id",
@@ -91,23 +117,7 @@ class LokiLogConfig(BaseModel):
     @field_validator("service_selector_labels", mode="before")
     @classmethod
     def _normalize_service_selector_labels(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            raise ValueError("service_selector_labels must not be empty")
-        if not isinstance(value, dict):
-            raise ValueError("service_selector_labels must be an object")
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
-            key = _normalize_optional_string(raw_key)
-            field_value = _normalize_optional_string(raw_value)
-            if key is None or field_value is None:
-                raise ValueError("service_selector_labels must contain non-empty string keys and values")
-            normalized[key] = field_value
-        if not normalized:
-            raise ValueError("service_selector_labels must not be empty")
-        return normalized
-
-
-_UNSUPPORTED_METRIC_SELECTOR_LABELS = {"task_id", "correlation_id", "request_id", "worker_id"}
+        return _normalize_selector_labels(value, metrics=False)
 
 
 class PrometheusMetricsConfig(BaseModel):
@@ -132,11 +142,7 @@ class PrometheusMetricsConfig(BaseModel):
     @field_validator("namespace", "namespace_label", "pod_label", "container_label", mode="before")
     @classmethod
     def _normalize_required_string(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
+        normalized = _required_string(value)
         if normalized in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
             raise ValueError(f"metrics_config must not use high-cardinality selector label '{normalized}'")
         return normalized
@@ -149,22 +155,7 @@ class PrometheusMetricsConfig(BaseModel):
     @field_validator("service_selector_labels", mode="before")
     @classmethod
     def _normalize_service_selector_labels(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            raise ValueError("service_selector_labels must not be empty")
-        if not isinstance(value, dict):
-            raise ValueError("service_selector_labels must be an object")
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
-            key = _normalize_optional_string(raw_key)
-            field_value = _normalize_optional_string(raw_value)
-            if key is None or field_value is None:
-                raise ValueError("service_selector_labels must contain non-empty string keys and values")
-            if key in _UNSUPPORTED_METRIC_SELECTOR_LABELS:
-                raise ValueError(f"metrics_config must not use high-cardinality selector label '{key}'")
-            normalized[key] = field_value
-        if not normalized:
-            raise ValueError("service_selector_labels must not be empty")
-        return normalized
+        return _normalize_selector_labels(value, metrics=True)
 
 
 class TempoTraceConfig(BaseModel):
@@ -237,18 +228,11 @@ class ServiceRecord(BaseModel):
     @field_validator("service_id", "name", "environment", "auth_mode", mode="before")
     @classmethod
     def _strip_required_strings(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("value must be a string")
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("value must not be empty")
-        return normalized
+        return _required_string(value)
 
     @field_validator("base_url", mode="before")
     @classmethod
     def _normalize_base_url(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("base_url must be a string")
         return normalize_base_url(value)
 
     @field_validator("tags", mode="before")
@@ -273,11 +257,11 @@ class ServiceRecord(BaseModel):
 
 class CreateServiceRequest(BaseModel):
     service_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=255)
     base_url: str
-    environment: str = Field(min_length=1)
+    environment: str = Field(min_length=1, max_length=128)
     tags: list[str] = Field(default_factory=list)
-    auth_mode: str = Field(min_length=1)
+    auth_mode: str = Field(min_length=1, max_length=64)
     log_config: LokiLogConfig | None = None
     metrics_config: PrometheusMetricsConfig | None = None
     trace_config: TempoTraceConfig | None = None
@@ -307,11 +291,11 @@ class CreateServiceRequest(BaseModel):
 
 
 class UpdateServiceRequest(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=255)
     base_url: str | None = None
-    environment: str | None = None
+    environment: str | None = Field(default=None, max_length=128)
     tags: list[str] | None = None
-    auth_mode: str | None = None
+    auth_mode: str | None = Field(default=None, max_length=64)
     status: ServiceStatus | None = None
     log_config: LokiLogConfig | None = None
     metrics_config: PrometheusMetricsConfig | None = None
@@ -435,6 +419,8 @@ def gateway_service_exports_from_records(records: list[ServiceRecord]) -> list[G
 
 
 def normalize_base_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise ValueError("base_url must be a string")
     stripped = url.strip()
     if not stripped:
         raise ValueError("base_url must not be empty")
@@ -497,12 +483,10 @@ def _default_async_client_factory(timeout_seconds: float) -> httpx.AsyncClient:
 
 DEFAULT_CAPABILITY_REFRESH_ALLOWED_HOSTS = (
     ".svc.local",
-    ".svc.cluster.local",
     ".cluster.local",
     ".example.com",
     ".example.net",
     ".example.org",
-    ".example.test",
     ".invalid",
     ".test",
 )
