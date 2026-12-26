@@ -4,8 +4,11 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -69,6 +72,9 @@ _TASK_HISTORY_LIMIT = 200
 SERVICE_WORKFLOW_TOPOLOGY_PATH = "/workflow/topology"
 SERVICE_DLQ_MESSAGES_PATH = "/dlq/messages"
 SERVICE_FAILED_TASKS_PATH = "/failed-tasks"
+_FAILED_TASK_PAGE_SIZE = 50
+_FAILED_TASK_PAGE_MAX_AGE_SECONDS = 10
+_FAILED_TASK_READ_TIMEOUT_SECONDS = 10
 SERVICE_FAILED_TASK_PATH = "/failed-tasks/{failure_id}"
 SERVICE_FAILED_TASK_INVESTIGATE_PATH = "/failed-tasks/{failure_id}/mark-investigated"
 SERVICE_FAILED_TASK_UNINVESTIGATE_PATH = "/failed-tasks/{failure_id}/mark-uninvestigated"
@@ -196,6 +202,37 @@ class StudioFederationError(RuntimeError):
 
 
 @dataclass(slots=True)
+class _FailedTaskPage:
+    service: ServiceRecord
+    filters: dict[str, str | None]
+    cursor: str | None
+    items: list[dict[str, Any]]
+    next_cursor: str | None
+    expires_at: float
+    reused: bool = False
+
+
+class _ReusedFailure(dict[str, Any]):
+    """Keep the source of a reused candidate out of its payload and delivery history."""
+
+    __slots__ = ("cursor", "service")
+
+    def __init__(self, item: dict[str, Any], source: _FailedTaskPage):
+        super().__init__(item)
+        self.service = source.service
+        self.cursor = source.cursor
+
+
+def _failed_task_scan(federation: StudioFederationService) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Share unfinished pages within one scan only when the default reader is in use."""
+    reader = federation.list_failed_tasks
+    # A custom reader may enforce permissions or narrow the results.
+    if getattr(reader, "__func__", None) is not StudioFederationService.list_failed_tasks:
+        return reader
+    return partial(federation._list_failed_task_page, scan_pages={})
+
+
+@dataclass(slots=True)
 class StudioFederationService:
     registry_service: ServiceRegistryService
     http_client: httpx.AsyncClient
@@ -287,29 +324,37 @@ class StudioFederationService:
         cursor: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
+        filters = {
+            "service_name": service_name,
+            "queue_name": queue_name,
+            "dlq_name": dlq_name,
+            "error_type": error_type,
+            "status": status,
+            "task_id": task_id,
+            "worker_id": worker_id,
+            "investigation_status": investigation_status,
+            "failed_from": failed_from,
+            "failed_to": failed_to,
+        }
         if service_id:
             service = await self._get_proxyable_service(service_id)
-            payload = await self._fetch_failed_tasks(
-                service,
-                service_name=service_name,
-                queue_name=queue_name,
-                dlq_name=dlq_name,
-                error_type=error_type,
-                status=status,
-                task_id=task_id,
-                worker_id=worker_id,
-                investigation_status=investigation_status,
-                failed_from=failed_from,
-                failed_to=failed_to,
-                cursor=cursor,
-                limit=limit,
-            )
+            payload = await self._fetch_failed_tasks(service, cursor=cursor, limit=limit, **filters)
             return {
                 "items": payload.get("items", [])[:limit],
                 "next_cursor": payload.get("next_cursor"),
                 "errors": [],
                 "scanned_services": [service.service_id],
             }
+        return await self._list_failed_task_page(cursor=cursor, limit=limit, scan_pages=None, **filters)
+
+    async def _list_failed_task_page(
+        self,
+        *,
+        cursor: str | None,
+        limit: int,
+        scan_pages: dict[str, _FailedTaskPage] | None,
+        **filters: str | None,
+    ) -> dict[str, Any]:
         # Store upstream positions, not offsets into a truncated merged first page.
         positions: dict[str, dict[str, Any]] = {}
         legacy_offset = 0
@@ -345,23 +390,35 @@ class StudioFederationService:
         async def read_until_item(service: ServiceRecord, position: dict[str, Any]) -> None:
             sid = service.service_id
             while True:
-                visited.add((sid, position.get("cursor")))
-                payload = await self._fetch_failed_tasks(
-                    service,
-                    service_name=service_name,
-                    queue_name=queue_name,
-                    dlq_name=dlq_name,
-                    error_type=error_type,
-                    status=status,
-                    task_id=task_id,
-                    worker_id=worker_id,
-                    investigation_status=investigation_status,
-                    failed_from=failed_from,
-                    failed_to=failed_to,
-                    cursor=position.get("cursor"),
-                    limit=50,
-                )
-                next_cursor = payload.get("next_cursor")
+                upstream = position.get("cursor")
+                visited.add((sid, upstream))
+                saved = scan_pages.pop(sid, None) if scan_pages is not None else None
+                if (
+                    saved
+                    and saved.cursor == upstream
+                    and saved.filters == filters
+                    and saved.service == service
+                    and monotonic() < saved.expires_at
+                ):
+                    saved.reused = True
+                    rows, next_cursor = saved.items, saved.next_cursor
+                else:
+                    # Snapshot the revision and mutable capabilities before awaiting the upstream read.
+                    registration = deepcopy(service) if scan_pages is not None else service
+                    payload = await self._fetch_failed_tasks(
+                        service, cursor=upstream, limit=_FAILED_TASK_PAGE_SIZE, **filters
+                    )
+                    rows, next_cursor = payload["items"], payload.get("next_cursor")
+                    saved = None
+                    if scan_pages is not None and rows and len(rows) <= _FAILED_TASK_PAGE_SIZE:
+                        saved = _FailedTaskPage(
+                            registration,
+                            filters,
+                            upstream,
+                            rows,
+                            next_cursor,
+                            monotonic() + _FAILED_TASK_PAGE_MAX_AGE_SECONDS,
+                        )
                 if next_cursor and (sid, next_cursor) in visited:
                     raise StudioFederationError(
                         status_code=502,
@@ -369,8 +426,10 @@ class StudioFederationService:
                         code="invalid_response_shape",
                         service_id=sid,
                     )
-                items = payload["items"][position["skip"] :]
+                items = rows[position["skip"] :]
                 if items or not next_cursor:
+                    if scan_pages is not None and items and saved:
+                        scan_pages[sid] = saved
                     pages[sid] = items
                     following[sid] = next_cursor
                     position["done"] = not items
@@ -386,7 +445,7 @@ class StudioFederationService:
                 return
             async with semaphore:
                 try:
-                    async with asyncio.timeout(10):
+                    async with asyncio.timeout(_FAILED_TASK_READ_TIMEOUT_SECONDS):
                         await read_until_item(service, position)
                 except (StudioFederationError, TimeoutError) as exc:
                     error = (
@@ -404,8 +463,11 @@ class StudioFederationService:
                     unavailable.add(sid)
                     return
 
-        await asyncio.gather(*(fetch_page(service) for service in services))
         by_id = {service.service_id: service for service in services}
+        if scan_pages is not None:
+            for sid in scan_pages.keys() - by_id.keys():
+                del scan_pages[sid]
+        await asyncio.gather(*(fetch_page(service) for service in services))
         page: list[dict[str, Any]] = []
         while len(page) < limit:
             candidates = [(sid, items[0]) for sid, items in pages.items() if items]
@@ -420,8 +482,11 @@ class StudioFederationService:
             if legacy_offset:
                 legacy_offset -= 1
             else:
-                page.append(item)
+                source = scan_pages.get(sid) if scan_pages else None
+                page.append(_ReusedFailure(item, source) if source and source.reused else item)
             if not pages[sid]:
+                if scan_pages is not None:
+                    scan_pages.pop(sid, None)
                 next_upstream = following[sid]
                 if next_upstream:
                     positions[sid] = {"cursor": next_upstream, "skip": 0}

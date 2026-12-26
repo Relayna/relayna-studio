@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, call, patch
@@ -21,7 +23,10 @@ from relayna_studio.failed_task_notifications import (
     build_failed_task_email_body,
     build_failed_task_email_title,
 )
+from relayna_studio.federation import StudioFederationService
+from relayna_studio.registry import ServiceStatus
 from test_studio_federation import FakeRedis as FederationRedis
+from test_studio_federation import make_record
 
 
 class FakeRedis(FederationRedis):
@@ -111,6 +116,217 @@ def make_notification_service(
             default_batch_wait_seconds=batch_wait_seconds,
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", ["reviewed", "denied", "dropped", "disabled", "replaced", "current"])
+async def test_notification_delivery_confirms_reused_candidates_once_per_page(refresh) -> None:
+    registry = AsyncMock()
+    records = [make_record(service_id=sid) for sid in ("a", "b")]
+    current = [record.model_copy(deep=True) for record in records]
+    if refresh == "disabled":
+        current[0].status = ServiceStatus.DISABLED
+    if refresh == "replaced":
+        current[0].base_url = "https://replacement.example.test"
+    registry.list_services.side_effect = lambda: records if registry.list_services.await_count <= 3 else current
+    reads = Counter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["investigation_status"] == "unreviewed"
+        host = request.url.host
+        reads[host] += 1
+        if host == "b.example.test":
+            return httpx.Response(200, json={"items": [{"failure_id": "b"}]})
+        rows = [{"failure_id": "a1"}, {"failure_id": "a2"}]
+        if reads[host] == 2:
+            if refresh == "reviewed":
+                rows.pop(0)
+            if refresh == "denied":
+                return httpx.Response(403)
+            if refresh == "dropped":
+                raise httpx.ReadError("connection lost")
+        return httpx.Response(200, json={"items": [dict(row, task_id=f"read-{reads[host]}") for row in rows]})
+
+    email = RecordingEmailClient()
+    worker = make_notification_service(email_client=email)
+    worker.config = replace(worker.config, scan_limit=1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker.federation_service = StudioFederationService(registry, client)
+        expected = {"current": ["a1", "a2"], "reviewed": ["a2"]}.get(refresh, [])
+        assert await worker.notify_new_failed_tasks() == 1 + len(expected)
+        assert [msg["title"].split(" / ")[1] for msg in email.sent] == ["b", *expected]
+        assert all("Task ID: read-2" in msg["body"] for msg in email.sent[1:])
+        assert reads == {"a.example.test": 1 if refresh in {"disabled", "replaced"} else 2, "b.example.test": 1}
+        if refresh in {"denied", "dropped"}:
+            assert await worker.notify_new_failed_tasks() == 2
+            assert [msg["title"].split(" / ")[1] for msg in email.sent] == ["b", "a1", "a2"]
+
+
+@pytest.mark.asyncio
+async def test_notification_batch_confirms_the_original_upstream_cursor_before_saving() -> None:
+    registry = AsyncMock()
+    registry.list_services.return_value = [make_record(service_id="a")]
+    cursors = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        cursors.append(cursor)
+        if cursor is None:
+            return httpx.Response(200, json={"items": [], "next_cursor": "filtered"})
+        rows = [{"failure_id": "first"}, {"failure_id": "second"}]
+        if len(cursors) == 3:
+            rows[1]["investigation_status"] = "investigated"
+        return httpx.Response(200, json={"items": rows})
+
+    worker = make_notification_service(batch_wait_seconds=300)
+    worker.config = replace(worker.config, scan_limit=1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker.federation_service = StudioFederationService(registry, client)
+        assert await worker.notify_new_failed_tasks() == 0
+    assert cursors == [None, "filtered", "filtered"]
+    pending = await worker._load_pending_batch()
+    assert [row["failure_id"] for row in pending["items"]] == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_notification_skips_refresh_for_already_delivered_and_saved_retries() -> None:
+    registry = AsyncMock()
+    registry.list_services.return_value = [make_record(service_id=sid) for sid in ("a", "b")]
+    reads = Counter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reads[request.url.host] += 1
+        return httpx.Response(200, json={"items": [{"failure_id": "one"}, {"failure_id": "two"}]})
+
+    email = RecordingEmailClient()
+    worker = make_notification_service(email_client=email)
+    worker.config = replace(worker.config, scan_limit=1)
+    await worker._mark_notified("a", "one")
+    await worker._mark_notified("b", "two")
+    retry = {"service_id": "a", "failure_id": "two", "task_id": "saved"}
+    await worker._save_pending_batch({"items": [retry], "started_at": "2020-01-01T00:00:00Z"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker.federation_service = StudioFederationService(registry, client)
+        assert await worker.notify_new_failed_tasks() == 2
+        assert "Task ID: saved" in email.sent[0]["body"]
+        assert reads == {"a.example.test": 1, "b.example.test": 1}
+        assert await worker.notify_new_failed_tasks() == 0
+        assert reads == {"a.example.test": 2, "b.example.test": 2}
+
+
+@pytest.mark.asyncio
+async def test_notification_scan_respects_federation_overrides_and_spec_mocks() -> None:
+    class RestrictedFederation(StudioFederationService):
+        async def list_failed_tasks(self, **kwargs):
+            raise PermissionError("denied")
+
+    worker = make_notification_service()
+    worker.federation_service = RestrictedFederation(AsyncMock(), AsyncMock())
+    with pytest.raises(PermissionError, match="denied"):
+        await worker._list_unreviewed_failed_task_items()
+
+    federation = AsyncMock(spec=StudioFederationService)
+    federation.list_failed_tasks.return_value = {"items": [failed_task_item()]}
+    federation._list_failed_task_page.side_effect = AssertionError("bypassed public filtering")
+    worker.federation_service = federation
+    assert await worker._list_unreviewed_failed_task_items() == [failed_task_item()]
+    federation.list_failed_tasks.assert_awaited_once_with(investigation_status="unreviewed", cursor=None, limit=200)
+
+
+@pytest.mark.asyncio
+async def test_notification_scan_refreshes_old_pages_even_after_a_cache_hit() -> None:
+    registry = AsyncMock()
+    registry.list_services.return_value = [make_record(service_id="a")]
+    reads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ids = ["first", "second", "since-reviewed"] if not reads else ["first", "second", "still-unreviewed"]
+        reads.append(request.url)
+        return httpx.Response(200, json={"items": [{"failure_id": value} for value in ids]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker = make_notification_service()
+        worker.config = replace(worker.config, scan_limit=1)
+        worker.federation_service = StudioFederationService(registry, client)
+        # Five seconds per merge. A hit on the second merge must not extend the first read's lifetime.
+        with patch("relayna_studio.federation.monotonic", side_effect=lambda: registry.list_services.await_count * 5):
+            items = await worker._list_unreviewed_failed_task_items()
+    assert [item["failure_id"] for item in items] == ["first", "second", "still-unreviewed"]
+    assert len(reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_notification_scan_reads_each_page_once_and_refreshes_next_scan() -> None:
+    registry = AsyncMock()
+    registry.list_services.return_value = [make_record(service_id=sid) for sid in ("a", "b")]
+    reads = []
+    generation = 1
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["investigation_status"] == "unreviewed"
+        cursor = request.url.params.get("cursor")
+        reads.append((request.url.host, cursor))
+        rows = [3, 2] if cursor is None else [1]
+        return httpx.Response(
+            200,
+            json={
+                "items": [{"failure_id": f"{generation}-{i}", "failed_at": str(i)} for i in rows],
+                "next_cursor": "next" if cursor is None else None,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker = make_notification_service()
+        worker.config = replace(worker.config, scan_limit=1)
+        worker.federation_service = StudioFederationService(registry, client)
+        for generation in (1, 2):
+            reads.clear()
+            items = await worker._list_unreviewed_failed_task_items()
+            assert [(item["service_id"], item["failure_id"]) for item in items] == [
+                (sid, f"{generation}-{i}") for i in (3, 2, 1) for sid in ("b", "a")
+            ]
+            assert Counter(reads) == Counter(
+                (f"{sid}.example.test", cursor) for sid in ("a", "b") for cursor in (None, "next")
+            )
+
+
+@pytest.mark.asyncio
+async def test_notification_scan_rechecks_registration_and_retries_failed_reads() -> None:
+    registry = AsyncMock()
+    records = [make_record(service_id=sid) for sid in ("a", "b", "c", "d", "e")]
+    updated = [record.model_copy(deep=True) for record in records]
+    updated[0].status = ServiceStatus.DISABLED
+    updated[1].base_url = "https://replacement.example.test"
+    updated[2] = records[2]
+    registry.list_services.side_effect = [records, updated, updated, updated]
+    reads = Counter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        reads[host] += 1
+        if host == "d.example.test" and reads[host] == 1:
+            raise httpx.ReadError("dropped")
+        if host == "c.example.test":
+            if reads[host] > 1:
+                return httpx.Response(403)
+            # Simulate the registry changing this same object while the first request is in flight.
+            records[2]._revision = "new"
+        return httpx.Response(200, json={"items": [{"failure_id": host}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        worker = make_notification_service()
+        worker.config = replace(worker.config, scan_limit=1)
+        worker.federation_service = StudioFederationService(registry, client)
+        items = await worker._list_unreviewed_failed_task_items()
+    assert [item["failure_id"] for item in items] == [
+        "e.example.test",
+        "d.example.test",
+        "replacement.example.test",
+    ]
+    assert reads["a.example.test"] == 1
+    assert reads["d.example.test"] == 2
+    assert reads["c.example.test"] == 3
+    assert reads["replacement.example.test"] == 1
 
 
 @pytest.mark.asyncio

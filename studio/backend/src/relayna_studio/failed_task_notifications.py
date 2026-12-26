@@ -16,7 +16,14 @@ from pydantic import BaseModel, Field
 from redis.exceptions import LockNotOwnedError
 
 from ._diagnostic_observations import _record
-from .federation import StudioFederationService
+from .federation import (
+    _FAILED_TASK_PAGE_SIZE,
+    _FAILED_TASK_READ_TIMEOUT_SECONDS,
+    StudioFederationError,
+    StudioFederationService,
+    _failed_task_scan,
+    _ReusedFailure,
+)
 from .registry import OutboundUrlPolicyError, StudioOutboundUrlPolicy
 
 LOGGER = logging.getLogger(__name__)
@@ -248,6 +255,7 @@ class FailedTaskEmailNotificationService:
             if not pending["items"]:
                 pending["started_at"] = _utc_now()
         await self._queue_new_items(pending)
+        pending["items"] = await self._confirm_reused_failures(pending["items"])
         if not pending["items"]:
             await self._clear_pending_batch()
             return 0
@@ -357,12 +365,58 @@ class FailedTaskEmailNotificationService:
         await self._clear_pending_batch()
         return len(valid_items)
 
+    async def _confirm_reused_failures(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Only new candidates from a previously read page need confirmation. Saved retries
+        # and fresh rows keep their original order and do not trigger another read.
+        pages: dict[tuple[str, str | None], list[_ReusedFailure]] = {}
+        for item in items:
+            if isinstance(item, _ReusedFailure):
+                pages.setdefault((item.service.service_id, item.cursor), []).append(item)
+        if not pages:
+            return items
+
+        federation = self.federation_service
+        services = {service.service_id: service for service in await federation._list_queryable_services()}
+        semaphore = asyncio.Semaphore(max(1, federation.search_max_concurrency))
+        confirmed: dict[tuple[str, str], dict[str, Any]] = {}
+
+        async def refresh(sid: str, cursor: str | None, candidates: list[_ReusedFailure]) -> None:
+            service = services.get(sid)
+            if service is None or not any(candidate.service == service for candidate in candidates):
+                return
+            async with semaphore:
+                try:
+                    async with asyncio.timeout(_FAILED_TASK_READ_TIMEOUT_SECONDS):
+                        payload = await federation._fetch_failed_tasks(
+                            service, investigation_status="unreviewed", cursor=cursor, limit=_FAILED_TASK_PAGE_SIZE
+                        )
+                except (StudioFederationError, TimeoutError):
+                    LOGGER.warning("Unable to confirm failed-task notifications for service %s. Will rescan.", sid)
+                    return
+            wanted = {_item_key(candidate) for candidate in candidates if candidate.service == service}
+            for row in payload["items"]:
+                key = _item_key(row)
+                if key in wanted and _string_field(row, "investigation_status") in (None, "unreviewed"):
+                    confirmed.setdefault(key, row)
+
+        await asyncio.gather(*(refresh(sid, cursor, candidates) for (sid, cursor), candidates in pages.items()))
+        result = []
+        for item in items:
+            if isinstance(item, _ReusedFailure):
+                current = confirmed.get(_item_key(item))
+                if current is not None:
+                    result.append(current)
+            else:
+                result.append(item)
+        return result
+
     async def _list_unreviewed_failed_task_items(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
+        list_page = _failed_task_scan(self.federation_service)
         while True:
-            payload = await self.federation_service.list_failed_tasks(
+            payload = await list_page(
                 investigation_status="unreviewed",
                 cursor=cursor,
                 limit=self.config.scan_limit,
