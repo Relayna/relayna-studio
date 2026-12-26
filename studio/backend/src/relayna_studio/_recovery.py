@@ -32,10 +32,6 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _iso(value: datetime) -> str:
-    return value.isoformat()
-
-
 def _date(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -133,21 +129,18 @@ def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
 def _report(plan: dict[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(plan)
     items = result["items"]
-    requested = [item for item in items if item.get("requested_at")]
-    accepted = [item for item in items if item.get("accepted_at")]
+    requested = sum(bool(item.get("requested_at")) for item in items)
+    failed = sum(item.get("outcome") == "failed" for item in items)
     progress = _progress_counts(items)
-    failed = [item for item in items if item.get("outcome") == "failed"]
     result["report"] = {
-        "selected": progress["selected"],
-        "requested": len(requested),
-        "accepted": len(accepted),
-        "observed_success": progress["observed_success"],
-        "observed_failure": len(failed),
-        "unknown_acceptance": progress["unknown_acceptance"],
+        **progress,
+        "requested": requested,
+        "accepted": sum(bool(item.get("accepted_at")) for item in items),
+        "observed_failure": failed,
         "unknown_outcome": sum(item.get("outcome") == "unknown" for item in items),
         "awaiting_outcome": sum(item.get("outcome") == "pending" for item in items),
-        "not_dispatched": sum(not item.get("requested_at") for item in items),
-        "repeated_failures": len(failed),
+        "not_dispatched": len(items) - requested,
+        "repeated_failures": failed,
         "cohort_recovery_seconds": None,
     }
     if progress["observed_success"] == len(items) and plan.get("started_at"):
@@ -162,6 +155,13 @@ def _report(plan: dict[str, Any]) -> dict[str, Any]:
         for key in ("fingerprint", "baseline_event", "receipt_marker"):
             item.pop(key, None)
     return result
+
+
+def _needs_observation(item: dict[str, Any]) -> bool:
+    return item["dispatch_state"] in {"dispatching", "unknown", "accepted"} and item["outcome"] not in {
+        "succeeded",
+        "failed",
+    }
 
 
 class _RecoveryStore:
@@ -242,7 +242,7 @@ class _RecoveryStore:
             now = await session.scalar(select(func.clock_timestamp()))
             assert isinstance(now, datetime)
             if edit(doc, now):
-                doc["updated_at"] = _iso(now)
+                doc["updated_at"] = now.isoformat()
                 values: dict[str, Any] = {"document": doc}
                 if action in {"recovery.batch", "recovery.resume"}:
                     values["next_poll_at"] = func.now()
@@ -294,11 +294,7 @@ class _RecoveryStore:
             if row is None:
                 return None
             doc = row["document"]
-            active = doc["state"] == "running" or any(
-                i["dispatch_state"] in {"dispatching", "unknown", "accepted"}
-                and i["outcome"] not in {"succeeded", "failed"}
-                for i in doc["items"]
-            )
+            active = doc["state"] == "running" or any(_needs_observation(item) for item in doc["items"])
             await session.execute(
                 update(_recovery_plans)
                 .where(_recovery_plans.c.plan_id == row["plan_id"])
@@ -405,12 +401,10 @@ class _RecoveryService:
             if existing["request_hash"] != request_hash:
                 raise HTTPException(409, "Request ID already belongs to a different recovery plan.")
             return existing
-        preview = await self.preview(
-            _PreviewRequest.model_validate(payload.model_dump(exclude={"request_id", "preview_digest"}))
-        )
+        preview = await self.preview(payload)
         if not preview["eligible"] or preview["preview_digest"] != payload.preview_digest:
             raise HTTPException(409, "Eligibility or preview changed. Preview the cohort again before saving.")
-        now = _iso(_now())
+        now = _now().isoformat()
         document = {
             **preview,
             "plan_id": str(payload.request_id),
@@ -453,7 +447,7 @@ class _RecoveryService:
                 if state in {"stopped", "completed"}:
                     raise HTTPException(409, "Dispatch has already finished.")
                 plan["state"] = "stopped"
-                plan["dispatch_finished_at"] = _iso(now)
+                plan["dispatch_finished_at"] = now.isoformat()
             elif control.action == "pause" and state == "running":
                 plan["state"] = "paused"
             elif control.action == "resume" and state == "paused":
@@ -471,7 +465,7 @@ class _RecoveryService:
             if plan["state"] == "running":
                 plan["execution_actor"] = actor.user_id if actor else None
                 plan["execution_email"] = actor.email if actor else "operator"
-                plan["started_at"] = plan["started_at"] or _iso(now)
+                plan["started_at"] = plan["started_at"] or now.isoformat()
             plan["version"] += 1
             return True
 
@@ -512,7 +506,11 @@ class _RecoveryService:
 
             def block(doc: dict[str, Any], now: datetime) -> bool:
                 target = next(i for i in doc["items"] if i["failure_id"] == failure_id)
-                if doc["state"] != "running" or target["dispatch_state"] != "pending":
+                if (
+                    doc["state"] != "running"
+                    or doc["version"] != plan["version"]
+                    or target["dispatch_state"] != "pending"
+                ):
                     return False
                 target.update(dispatch_state="pending" if retryable_preflight else "blocked", message=message)
                 doc["state"] = "paused"
@@ -535,10 +533,10 @@ class _RecoveryService:
                 or now < (_date(doc["next_dispatch_at"]) or now)
             ):
                 return False
-            target.update(dispatch_state="dispatching", requested_at=_iso(now), outcome="unknown")
+            target.update(dispatch_state="dispatching", requested_at=now.isoformat(), outcome="unknown")
             # Fresh baseline before sending protects reused task IDs from old terminal evidence.
             target["baseline_event"] = current.get("baseline_event")
-            doc["next_dispatch_at"] = _iso(now + timedelta(seconds=doc["interval_seconds"]))
+            doc["next_dispatch_at"] = (now + timedelta(seconds=doc["interval_seconds"])).isoformat()
             claimed = True
             return True
 
@@ -593,17 +591,12 @@ class _RecoveryService:
         await self.store.change(plan_id, edit, action)
 
     async def _observe(self, plan: dict[str, Any], item: dict[str, Any]) -> None:
-        if item["dispatch_state"] not in {"dispatching", "unknown", "accepted"} or item["outcome"] in {
-            "succeeded",
-            "failed",
-        }:
-            return
         now = _now()
         if item["dispatch_state"] == "dispatching" and now - (_date(item["requested_at"]) or now) < timedelta(
             seconds=60
         ):
             return
-        changes: dict[str, Any] = {"last_checked_at": _iso(now)}
+        changes: dict[str, Any] = {"last_checked_at": now.isoformat()}
         if item["dispatch_state"] != "accepted":
             changes.update(dispatch_state="unknown", outcome="unknown")
         try:
@@ -650,11 +643,11 @@ class _RecoveryService:
                 if label in {"completed", "failed", "dlq", "retry_exhausted", "terminal_failed"}:
                     changes.update(
                         outcome="succeeded" if label == "completed" else "failed",
-                        observed_at=_iso(timestamp),
+                        observed_at=timestamp.isoformat(),
                         observed_event={
                             "task_id": replacement,
                             "status": label,
-                            "timestamp": _iso(timestamp),
+                            "timestamp": timestamp.isoformat(),
                             "event_id": event.get(aliases.get("event_id", "event_id")),
                         },
                         message=None,
@@ -679,12 +672,7 @@ class _RecoveryService:
             return False
         await self._dispatch(plan)
         plan = await self.store.get(plan["plan_id"])
-        candidates = [
-            i
-            for i in plan["items"]
-            if i["dispatch_state"] in {"dispatching", "unknown", "accepted"}
-            and i["outcome"] not in {"succeeded", "failed"}
-        ]
+        candidates = [item for item in plan["items"] if _needs_observation(item)]
         for item in sorted(candidates, key=lambda i: i.get("last_checked_at") or "")[:5]:
             await self._observe(plan, item)
 
@@ -693,7 +681,7 @@ class _RecoveryService:
             if doc["state"] == "running" and used >= doc["allowance"]:
                 doc["state"] = "completed" if used == len(doc["items"]) else "paused"
                 if doc["state"] == "completed":
-                    doc["dispatch_finished_at"] = _iso(now)
+                    doc["dispatch_finished_at"] = now.isoformat()
                 doc["version"] += 1
                 return True
             return False
