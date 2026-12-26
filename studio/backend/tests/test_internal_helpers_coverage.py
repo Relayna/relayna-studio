@@ -834,13 +834,18 @@ async def test_failed_task_email_store_queue_and_send_failure_edges() -> None:
         config=config,
         settings_store=AsyncMock(),
     )
-    pending = {"started_at": "", "items": []}
-    assert not await service._should_queue_item({}, pending)
     redis.values[service._notified_key("svc", "one")] = "yes"
-    assert not await service._should_queue_item({"service_id": "svc", "failure_id": "one"}, pending)
-    pending["items"] = [{"service_id": "svc", "failure_id": "two"}]
-    assert not await service._should_queue_item({"service_id": "svc", "failure_id": "two"}, pending)
-    assert await service._should_queue_item({"service_id": "svc", "failure_id": "three"}, pending)
+    existing = {"service_id": "svc", "failure_id": "two"}
+    new = {"service_id": "svc", "failure_id": "three"}
+    pending = {"started_at": "", "items": [existing]}
+    federation_service.list_failed_tasks.return_value = {
+        "items": [{}, {"service_id": "svc", "failure_id": "one"}, existing]
+    }
+    await service._queue_new_items(pending)
+    assert pending == {"started_at": "", "items": [existing]}
+    federation_service.list_failed_tasks.return_value = {"items": [new]}
+    await service._queue_new_items(pending)
+    assert pending["items"] == [existing, new]
     assert pending["started_at"]
 
     email_client.send.side_effect = RuntimeError("offline")
