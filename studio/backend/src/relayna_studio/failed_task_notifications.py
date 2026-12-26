@@ -217,11 +217,7 @@ class FailedTaskEmailNotificationService:
 
     async def _notify_new_failed_tasks(self, settings: FailedTaskEmailRuntimeSettings) -> int:
         pending = await self._load_pending_batch()
-        for item in await self._list_unreviewed_failed_task_items():
-            if not isinstance(item, dict):
-                continue
-            if await self._should_queue_item(item, pending):
-                pending["items"].append(item)
+        await self._queue_new_items(pending)
         if not pending["items"]:
             await self._clear_pending_batch()
             return 0
@@ -233,18 +229,26 @@ class FailedTaskEmailNotificationService:
             return 0
         return await self._send_batch_notification(pending["items"])
 
-    async def _should_queue_item(self, item: dict[str, Any], pending: dict[str, Any]) -> bool:
-        service_id = _string_field(item, "service_id")
-        failure_id = _string_field(item, "failure_id")
-        if not service_id or not failure_id:
-            return False
-        if await self._is_notified(service_id, failure_id):
-            return False
-        if _item_key(item) in {_item_key(existing) for existing in pending["items"]}:
-            return False
-        if not pending.get("started_at"):
-            pending["started_at"] = _utc_now()
-        return True
+    async def _queue_new_items(self, pending: dict[str, Any]) -> None:
+        pending_keys: set[str] | None = None
+        for item in await self._list_unreviewed_failed_task_items():
+            if not isinstance(item, dict):
+                continue
+            service_id = _string_field(item, "service_id")
+            failure_id = _string_field(item, "failure_id")
+            if not service_id or not failure_id:
+                continue
+            if await self._is_notified(service_id, failure_id):
+                continue
+            if pending_keys is None:
+                pending_keys = {_item_key(existing) for existing in pending["items"]}
+            key = _item_key(item)
+            if key in pending_keys:
+                continue
+            if not pending.get("started_at"):
+                pending["started_at"] = _utc_now()
+            pending["items"].append(item)
+            pending_keys.add(key)
 
     async def _send_email(self, *, title: str, body: str) -> None:
         try:

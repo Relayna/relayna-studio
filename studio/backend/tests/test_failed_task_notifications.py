@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any, cast
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
-from relayna_studio import create_studio_app, get_studio_runtime
+from relayna_studio import create_studio_app, failed_task_notifications, get_studio_runtime
 from relayna_studio.failed_task_notifications import (
     FailedTaskEmailClient,
     FailedTaskEmailNotificationConfig,
@@ -169,6 +170,48 @@ async def test_failed_task_notification_deduplicates_repeated_scans() -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_task_notification_indexes_pending_once_and_keeps_first_seen_order() -> None:
+    pending = failed_task_item()
+    second = {**pending, "failure_id": "failure-2"}
+    other_service = {**pending, "service_id": "orders-api"}
+    history = AsyncMock()
+    history.load_pending.return_value = {"started_at": "", "items": [pending]}
+    history.is_notified.side_effect = [False, False, True, False, False]
+    service = make_notification_service(batch_wait_seconds=300)
+    service.history_store = history
+    service.federation_service = cast(
+        Any,
+        FakeFederationService(
+            [],
+            pages={
+                None: {"items": [second, {**pending, "task_id": "newer"}], "next_cursor": "next"},
+                "next": {
+                    "items": [
+                        {"service_id": "orders-api", "failure_id": "sent"},
+                        other_service,
+                        {**second, "failure_id": " failure-2 ", "task_id": "duplicate"},
+                    ]
+                },
+            },
+        ),
+    )
+
+    with patch.object(failed_task_notifications, "_item_key", wraps=failed_task_notifications._item_key) as key:
+        assert await service.notify_new_failed_tasks() == 0
+
+    assert history.is_notified.await_args_list == [
+        call("payments-api", "failure-2"),
+        call("payments-api", "failure-1"),
+        call("orders-api", "sent"),
+        call("orders-api", "failure-1"),
+        call("payments-api", "failure-2"),
+    ]
+    history.save_pending.assert_awaited_once()
+    assert history.save_pending.await_args.args[0]["items"] == [pending, second, other_service]
+    assert key.call_count <= 5  # One pending item and four undelivered candidates.
+
+
+@pytest.mark.asyncio
 async def test_failed_task_notification_pages_beyond_notified_first_page() -> None:
     redis = FakeRedis()
     email_client = RecordingEmailClient()
@@ -213,10 +256,13 @@ async def test_failed_task_notification_retries_when_email_send_fails() -> None:
 
     assert await service.notify_new_failed_tasks() == 0
     assert "studio:failed_task_email:notified:payments-api:failure-1" not in redis.values
+    assert json.loads(redis.values["studio:failed_task_email:pending"])["items"] == [failed_task_item()]
 
     service.email_client = cast(Any, RecordingEmailClient())
 
     assert await service.notify_new_failed_tasks() == 1
+    assert "studio:failed_task_email:pending" not in redis.values
+    assert await service.notify_new_failed_tasks() == 0
 
 
 @pytest.mark.asyncio
