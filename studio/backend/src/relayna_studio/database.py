@@ -65,10 +65,8 @@ from .auth import (
     StudioRole,
     StudioUserUpdate,
     _iso,
-    _LoginTransaction,
     _now,
-    _Session,
-    _token_digest,
+    _RedisSessions,
 )
 from .config import DEFAULT_DATABASE_POOL_MAX_OVERFLOW, DEFAULT_DATABASE_POOL_SIZE
 from .events import (
@@ -1654,13 +1652,12 @@ def _member_from_row(row: RowMapping) -> StudioMember:
     )
 
 
-class HybridStudioAuthStore:
+class HybridStudioAuthStore(_RedisSessions):
     """PostgreSQL members plus Redis-only OIDC transactions and sessions."""
 
     def __init__(self, database: StudioDatabase, redis: Redis, *, prefix: str) -> None:
+        super().__init__(redis, prefix=prefix)
         self.database = database
-        self.redis = redis
-        self.prefix = prefix.rstrip(":")
 
     async def initialize(self, config: StudioEntraConfig) -> None:
         async with self.database.sessions() as session:
@@ -1807,23 +1804,6 @@ class HybridStudioAuthStore:
                 },
             )
         return current.model_copy(update={"role": next_role, "status": next_status, "updated_at": _iso(now)})
-
-    async def save_login(self, raw_token: str, transaction: _LoginTransaction, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:login:{_token_digest(raw_token)}", transaction.dump(), ex=ttl, nx=True)
-
-    async def consume_login(self, raw_token: str) -> _LoginTransaction | None:
-        raw = await self.redis.getdel(f"{self.prefix}:login:{_token_digest(raw_token)}")
-        return _LoginTransaction.load(raw) if raw else None
-
-    async def save_session(self, raw_token: str, session: _Session, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:session:{_token_digest(raw_token)}", session.dump(), ex=ttl)
-
-    async def get_session(self, raw_token: str) -> _Session | None:
-        raw = await self.redis.get(f"{self.prefix}:session:{_token_digest(raw_token)}")
-        return _Session.load(raw) if raw else None
-
-    async def delete_session(self, raw_token: str) -> None:
-        await self.redis.delete(f"{self.prefix}:session:{_token_digest(raw_token)}")
 
 
 class PostgresFailedTaskEmailSettingsStore:

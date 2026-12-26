@@ -52,6 +52,7 @@ class _Login(BaseModel):
 class _OperatorAuth:
     def __init__(self, app: FastAPI, settings: StudioBackendSettings) -> None:
         self.app = app
+        self.app_state_key = settings.app_state_key
         self.token = settings.operator_token
         self.ttl = settings.session_ttl_seconds
         self.secure = settings.session_cookie_secure
@@ -63,7 +64,7 @@ class _OperatorAuth:
     def redis(self) -> Redis:
         from .app import get_studio_runtime
 
-        return get_studio_runtime(self.app).redis
+        return get_studio_runtime(self.app, app_state_key=self.app_state_key).redis
 
     def session_key(self, raw: str) -> str:
         return self.prefix + ":session:" + sha256(raw.encode()).hexdigest()

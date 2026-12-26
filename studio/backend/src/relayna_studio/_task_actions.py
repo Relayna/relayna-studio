@@ -20,6 +20,7 @@ from .federation import StudioFederationError, StudioFederationService
 from .registry import CapabilityRefreshError, ServiceNotFoundError
 
 _Action = Literal["approve", "deny", "cancel"]
+_MAX_EVENT_ID_LENGTH = 512
 _ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}"
 _STALE = "Task state changed or the action is unavailable. Reload before deciding."
 _UNKNOWN = "Action outcome unknown. Do not repeat it. Check task history and the upstream record."
@@ -33,7 +34,7 @@ class _Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: _Action
     confirm_task_id: str
-    event_id: str = Field(min_length=1, max_length=512)
+    event_id: str = Field(min_length=1, max_length=_MAX_EVENT_ID_LENGTH)
     question_id: str | None = None
     question_prompt: str | None = None
     revision: StrictInt | None = None
@@ -106,7 +107,11 @@ async def _available(
     except (_ReadDenied, CapabilityRefreshError, ServiceNotFoundError, StudioFederationError):
         raise HTTPException(409, _STALE) from None
     event_id = event.get("event_id")
-    if not isinstance(event_id, str) or not event_id or event.get("task_id") != task_id:
+    if (
+        not isinstance(event_id, str)
+        or not 1 <= len(event_id) <= _MAX_EVENT_ID_LENGTH
+        or event.get("task_id") != task_id
+    ):
         return {}
     status = event.get("status")
     if status not in ("running", "queued", "waiting_for_approval", "waiting_for_input"):
