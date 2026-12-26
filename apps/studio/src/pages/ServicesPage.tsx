@@ -436,7 +436,15 @@ export function ServicesPage() {
                 style={inputStyle}
               />
             </label>
-            {textField("tags", "Tags", "core, edge, latency-sensitive")}
+            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+              Tags
+              <input
+                value={draft.tags}
+                onChange={(event) => setDraft((current) => ({ ...current, tags: event.target.value }))}
+                placeholder="core, edge, latency-sensitive"
+                style={inputStyle}
+              />
+            </label>
             {textField("auth_mode", "Auth mode", "internal_network")}
 
             <details style={insetSurfaceStyle}>
@@ -462,7 +470,17 @@ export function ServicesPage() {
                 {textField("log_service_label_key", "Service label key", "service")}
                 {textField("log_service_label_value", "Service label value", "checker-service")}
                 {textField("log_app_label_key", "App label key", "app")}
-                {textField("log_service_selector_labels", "Additional selector labels", "namespace=prod")}
+                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+                  Additional selector labels
+                  <input
+                    value={draft.log_service_selector_labels}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, log_service_selector_labels: event.target.value }))
+                    }
+                    placeholder="namespace=prod"
+                    style={inputStyle}
+                  />
+                </label>
                 <div className="studio-form-grid studio-form-grid--triple">
                   {textField("log_pod_label", "Log pod label", "pod")}
                   <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
@@ -534,7 +552,17 @@ export function ServicesPage() {
                 {textField("metrics_namespace", "Namespace", "prod")}
                 {textField("metrics_service_label_key", "Prometheus selector key", "service")}
                 {textField("metrics_service_label_value", "Prometheus selector value", "payments-api")}
-                {textField("metrics_service_selector_labels", "Additional selector labels", "app=payments-worker")}
+                <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+                  Additional selector labels
+                  <input
+                    value={draft.metrics_service_selector_labels}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, metrics_service_selector_labels: event.target.value }))
+                    }
+                    placeholder="app=payments-worker"
+                    style={inputStyle}
+                  />
+                </label>
                 {textField("metrics_runtime_service_label_value", "Relayna runtime service label", "relayna")}
                 <div className="studio-form-grid studio-form-grid--triple">
                   {textField("metrics_namespace_label", "Namespace label", "namespace")}
