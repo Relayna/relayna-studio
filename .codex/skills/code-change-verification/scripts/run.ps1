@@ -32,13 +32,11 @@ function Invoke-Step {
     }
 }
 
-Invoke-Step -Label "make format" -Command { make format }
-Invoke-Step -Label "make lint" -Command { make lint }
-Invoke-Step -Label "make typecheck" -Command { make typecheck }
-Invoke-Step -Label "make test" -Command { make test }
 Invoke-Step -Label "make -C studio/backend format" -Command { make -C studio/backend format }
 Invoke-Step -Label "make -C studio/backend lint" -Command { make -C studio/backend lint }
 Invoke-Step -Label "make -C studio/backend typecheck" -Command { make -C studio/backend typecheck }
 Invoke-Step -Label "make -C studio/backend test" -Command { make -C studio/backend test }
+
+Invoke-Step -Label "uv run --project studio/backend --extra dev pytest tests -q" -Command { uv run --project studio/backend --extra dev pytest tests -q }
 
 Write-Host "code-change-verification: all commands passed."
