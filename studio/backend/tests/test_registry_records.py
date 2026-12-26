@@ -31,7 +31,14 @@ PAYLOAD = make_record().model_dump(mode="json")
 
 
 def test_generated_gateway_names_cannot_take_literal_routes():
-    ids = ["Payments API", "payments-api", "payments-api-682a1c47", "payments-api-682a1c47-2", "!!!", "service-e84c538e"]
+    ids = [
+        "Payments API",
+        "payments-api",
+        "payments-api-682a1c47",
+        "payments-api-682a1c47-2",
+        "!!!",
+        "service-e84c538e",
+    ]
     records = [make_record(service_id=value) for value in ids]
     exports = gateway_service_exports_from_records(records)
     assert [item.studio_service_id for item in exports] == ids

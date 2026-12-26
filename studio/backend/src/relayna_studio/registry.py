@@ -621,6 +621,10 @@ class ServiceRegistryStore(Protocol):
     async def delete(self, service_id: str) -> None: ...
 
 
+def _decode_members(values: set[Any]) -> set[str]:
+    return {value.decode() if isinstance(value, bytes) else str(value) for value in values}
+
+
 class RedisServiceRegistryStore:
     def __init__(self, redis: Any, *, prefix: str = "studio:services", health_prefix: str = "studio:health") -> None:
         self._redis = redis
@@ -638,7 +642,7 @@ class RedisServiceRegistryStore:
         return await self._write_record(record.service_id, record, create=True)
 
     async def list_records(self) -> list[ServiceRecord]:
-        service_ids = sorted(self._decode_members(await self._redis.smembers(self._all_key())))
+        service_ids = sorted(_decode_members(await self._redis.smembers(self._all_key())))
         if not service_ids:
             return []
         payloads = await self._redis.mget([self._record_key(service_id) for service_id in service_ids])
@@ -735,13 +739,6 @@ class RedisServiceRegistryStore:
 
     def _env_url_key(self, environment: str, normalized_base_url: str) -> str:
         return f"{self._prefix}:by-env-url:{environment}:{normalized_base_url}"
-
-    @staticmethod
-    def _decode_members(values: set[Any]) -> set[str]:
-        decoded: set[str] = set()
-        for value in values:
-            decoded.add(value.decode() if isinstance(value, bytes) else str(value))
-        return decoded
 
 
 class ServiceRegistryService:
@@ -901,18 +898,18 @@ def create_service_registry_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    async def list_with_health() -> list[ServiceRecord]:
+        services = await service_registry.list_services()
+        return await health_service.build_service_records(services) if health_service is not None else services
+
     @router.get(prefix, response_model=ServiceListResponse)
     async def list_services() -> ServiceListResponse:
-        services = await service_registry.list_services()
-        if health_service is not None:
-            services = await health_service.build_service_records(services)
+        services = await list_with_health()
         return ServiceListResponse(count=len(services), services=services)
 
     @router.get("/studio/gateway/services", response_model=GatewayServiceExportResponse)
     async def list_gateway_services() -> GatewayServiceExportResponse:
-        services = await service_registry.list_services()
-        if health_service is not None:
-            services = await health_service.build_service_records(services)
+        services = await list_with_health()
         exports = gateway_service_exports_from_records(services)
         return GatewayServiceExportResponse(count=len(exports), services=exports)
 

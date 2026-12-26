@@ -22,7 +22,7 @@ from .logs import (
     StudioLogProviderNotConfiguredError,
     StudioLogQuery,
 )
-from .registry import ServiceNotFoundError, ServiceRecord, ServiceRegistryService
+from .registry import ServiceNotFoundError, ServiceRecord, ServiceRegistryService, _decode_members
 
 if TYPE_CHECKING:
     from .events import StudioControlPlaneEvent, StudioEventStore
@@ -949,13 +949,6 @@ def _paginate_service_documents(
 
 def _task_document_id(service_id: str, task_id: str) -> str:
     return _encode_cursor({"service_id": service_id, "task_id": task_id})
-
-
-def _decode_members(values: set[Any]) -> set[str]:
-    decoded: set[str] = set()
-    for value in values:
-        decoded.add(value.decode() if isinstance(value, bytes) else str(value))
-    return decoded
 
 
 def _normalize_optional_string(value: Any) -> str | None:
