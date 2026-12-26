@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -8,6 +7,7 @@ import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
+from provider_fixtures import install_service, make_provider_app
 from relayna_studio import (
     LokiLogProvider,
     RedisServiceRegistryStore,
@@ -21,8 +21,6 @@ from relayna_studio import (
     StudioTraceQueryService,
     TempoTraceConfig,
     TempoTraceProvider,
-    create_studio_app,
-    get_studio_runtime,
 )
 from relayna_studio.traces import (
     StudioTraceResponse,
@@ -51,74 +49,54 @@ def make_record(*, trace_config: TempoTraceConfig | None = None) -> ServiceRecor
         tags=["core"],
         auth_mode="internal_network",
         status=ServiceStatus.HEALTHY,
-        capabilities=None,
-        last_seen_at=None,
         trace_config=trace_config,
     )
 
 
-def install_service(app, record: ServiceRecord) -> None:
-    runtime = get_studio_runtime(app)
-    asyncio.run(runtime.registry_store.create(record))
+def _tempo_response(
+    *, name: str, attributes: list[dict[str, object]], parent_span_id: str | None = None
+) -> dict[str, object]:
+    span = {
+        "traceId": "EREREREREREREREREREREQ==",
+        "spanId": "IiIiIiIiIiI=",
+        "name": name,
+        "kind": "SPAN_KIND_CONSUMER",
+        "startTimeUnixNano": "1712797200000000000",
+        "endTimeUnixNano": "1712797200500000000",
+        "attributes": attributes,
+    }
+    if parent_span_id is not None:
+        span["parentSpanId"] = parent_span_id
+    return {
+        "batches": [
+            {
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "payments-worker"}}]},
+                "scopeSpans": [{"spans": [span]}],
+            }
+        ]
+    }
 
 
 def tempo_success_response() -> dict[str, object]:
-    return {
-        "batches": [
-            {
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "payments-worker"}}]},
-                "scopeSpans": [
-                    {
-                        "spans": [
-                            {
-                                "traceId": "EREREREREREREREREREREQ==",
-                                "spanId": "IiIiIiIiIiI=",
-                                "parentSpanId": "AAAAAAAAAAE=",
-                                "name": "handler",
-                                "kind": "SPAN_KIND_CONSUMER",
-                                "startTimeUnixNano": "1712797200000000000",
-                                "endTimeUnixNano": "1712797200500000000",
-                                "attributes": [
-                                    {"key": "messaging.system", "value": {"stringValue": "rabbitmq"}},
-                                ],
-                            }
-                        ]
-                    }
-                ],
-            }
-        ]
-    }
+    return _tempo_response(
+        name="handler",
+        parent_span_id="AAAAAAAAAAE=",
+        attributes=[{"key": "messaging.system", "value": {"stringValue": "rabbitmq"}}],
+    )
 
 
 def tempo_task_path_response() -> dict[str, object]:
-    return {
-        "batches": [
-            {
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "payments-worker"}}]},
-                "scopeSpans": [
-                    {
-                        "spans": [
-                            {
-                                "traceId": "EREREREREREREREREREREQ==",
-                                "spanId": "IiIiIiIiIiI=",
-                                "name": "relayna.consumer.task_message",
-                                "kind": "SPAN_KIND_CONSUMER",
-                                "startTimeUnixNano": "1712797200000000000",
-                                "endTimeUnixNano": "1712797200500000000",
-                                "attributes": [
-                                    {"key": "messaging.source.name", "value": {"stringValue": "payments.queue"}},
-                                    {"key": "relayna.task_id", "value": {"stringValue": "task-123"}},
-                                ],
-                            }
-                        ]
-                    }
-                ],
-            }
-        ]
-    }
+    return _tempo_response(
+        name="relayna.consumer.task_message",
+        attributes=[
+            {"key": "messaging.source.name", "value": {"stringValue": "payments.queue"}},
+            {"key": "relayna.task_id", "value": {"stringValue": "task-123"}},
+        ],
+    )
 
 
-def test_tempo_provider_normalizes_spans_and_uses_tenant_header() -> None:
+@pytest.mark.asyncio
+async def test_tempo_provider_normalizes_spans_and_uses_tenant_header() -> None:
     observed: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -126,95 +104,84 @@ def test_tempo_provider_normalizes_spans_and_uses_tenant_header() -> None:
         observed["tenant"] = request.headers.get("X-Scope-OrgID", "")
         return httpx.Response(200, json=tempo_success_response())
 
-    async def scenario() -> None:
-        provider = TempoTraceProvider(
-            http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
-            outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=("tempo.example.test",)),
-        )
-        spans = await provider.query_trace(
-            service=make_record(trace_config=tempo_trace_config()),
-            config=tempo_trace_config(),
-            trace_id="11111111111111111111111111111111",
-        )
-        assert spans[0].trace_id == "11111111111111111111111111111111"
-        assert spans[0].span_id == "2222222222222222"
-        assert spans[0].parent_span_id == "0000000000000001"
-        assert spans[0].duration_ms == 500.0
-        assert spans[0].service == "payments-worker"
-        assert spans[0].backend_url == "https://tempo.example.test/api/traces/11111111111111111111111111111111"
+    provider = TempoTraceProvider(
+        http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
+        outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=("tempo.example.test",)),
+    )
+    spans = await provider.query_trace(
+        service=make_record(trace_config=tempo_trace_config()),
+        config=tempo_trace_config(),
+        trace_id="11111111111111111111111111111111",
+    )
+    assert spans[0].trace_id == "11111111111111111111111111111111"
+    assert spans[0].span_id == "2222222222222222"
+    assert spans[0].parent_span_id == "0000000000000001"
+    assert spans[0].duration_ms == 500.0
+    assert spans[0].service == "payments-worker"
+    assert spans[0].backend_url == "https://tempo.example.test/api/traces/11111111111111111111111111111111"
 
-    asyncio.run(scenario())
     assert observed == {"path": "/api/traces/11111111111111111111111111111111", "tenant": "tenant-a"}
 
 
-def test_tempo_provider_uses_public_base_url_for_browser_links() -> None:
+@pytest.mark.asyncio
+async def test_tempo_provider_uses_public_base_url_for_browser_links() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url).startswith("http://host.docker.internal:3200/")
         return httpx.Response(200, json=tempo_success_response())
 
-    async def scenario() -> None:
-        provider = TempoTraceProvider(
-            http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
-            outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=("host.docker.internal",)),
-        )
-        spans = await provider.query_trace(
-            service=make_record(
-                trace_config=tempo_trace_config(
-                    base_url="http://host.docker.internal:3200",
-                    public_base_url="http://localhost:3200",
-                )
-            ),
-            config=tempo_trace_config(
-                base_url="http://host.docker.internal:3200",
-                public_base_url="http://localhost:3200",
-            ),
-            trace_id="11111111111111111111111111111111",
-        )
-        assert spans[0].backend_url == "http://localhost:3200/api/traces/11111111111111111111111111111111"
-
-    asyncio.run(scenario())
+    provider = TempoTraceProvider(
+        http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
+        outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=("host.docker.internal",)),
+    )
+    config = tempo_trace_config(
+        base_url="http://host.docker.internal:3200",
+        public_base_url="https://traces.example.test",
+    )
+    spans = await provider.query_trace(
+        service=make_record(trace_config=config),
+        config=config,
+        trace_id="11111111111111111111111111111111",
+    )
+    assert spans[0].backend_url == "https://traces.example.test/api/traces/11111111111111111111111111111111"
 
 
-def test_tempo_provider_normalizes_v2_trace_envelope() -> None:
+@pytest.mark.asyncio
+async def test_tempo_provider_normalizes_v2_trace_envelope() -> None:
     observed: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         observed["path"] = request.url.path
         return httpx.Response(200, json={"trace": tempo_success_response()})
 
-    async def scenario() -> None:
-        provider = TempoTraceProvider(
-            http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
-            outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=("tempo.example.test",)),
-        )
-        spans = await provider.query_trace(
-            service=make_record(trace_config=tempo_trace_config()),
-            config=TempoTraceConfig(
-                provider="tempo",
-                base_url="https://tempo.example.test",
-                query_path="/api/v2/traces/{trace_id}",
-            ),
-            trace_id="11111111111111111111111111111111",
-        )
-        assert spans[0].trace_id == "11111111111111111111111111111111"
-        assert spans[0].span_id == "2222222222222222"
-        assert spans[0].name == "handler"
+    provider = TempoTraceProvider(
+        http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
+        outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=("tempo.example.test",)),
+    )
+    spans = await provider.query_trace(
+        service=make_record(trace_config=tempo_trace_config()),
+        config=TempoTraceConfig(
+            provider="tempo",
+            base_url="https://tempo.example.test",
+            query_path="/api/v2/traces/{trace_id}",
+        ),
+        trace_id="11111111111111111111111111111111",
+    )
+    assert spans[0].trace_id == "11111111111111111111111111111111"
+    assert spans[0].span_id == "2222222222222222"
+    assert spans[0].name == "handler"
 
-    asyncio.run(scenario())
     assert observed == {"path": "/api/v2/traces/11111111111111111111111111111111"}
 
 
-def test_trace_query_returns_non_error_empty_state_without_trace_config() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        registry = ServiceRegistryService(store=store)
-        await store.create(make_record(trace_config=None))
-        service = StudioTraceQueryService(registry_service=registry, providers={})
-        response = await service.query_task_traces("payments-api", "task-123")
-        assert response.spans == []
-        assert "No trace provider configured" in response.warnings[-1]
-
-    asyncio.run(scenario())
+@pytest.mark.asyncio
+async def test_trace_query_returns_non_error_empty_state_without_trace_config() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    registry = ServiceRegistryService(store=store)
+    await store.create(make_record(trace_config=None))
+    service = StudioTraceQueryService(registry_service=registry, providers={})
+    response = await service.query_task_traces("payments-api", "task-123")
+    assert response.spans == []
+    assert "No trace provider configured" in response.warnings[-1]
 
 
 def test_trace_discovery_reads_json_log_message_bodies() -> None:
@@ -765,14 +732,7 @@ def test_task_trace_route_queries_tempo_from_task_detail_trace_id(monkeypatch) -
             return httpx.Response(200, json=tempo_success_response())
         return httpx.Response(404, json={"detail": "missing"})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_provider_app(handler)
 
     with TestClient(app) as client:
         install_service(app, make_record(trace_config=tempo_trace_config()))
@@ -844,14 +804,7 @@ def test_task_trace_path_route_reuses_task_detail_for_trace_ids(monkeypatch) -> 
             return httpx.Response(200, json=tempo_task_path_response())
         return httpx.Response(404, json={"detail": "missing"})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_provider_app(handler)
 
     with TestClient(app) as client:
         install_service(app, make_record(trace_config=tempo_trace_config()))
@@ -980,14 +933,7 @@ def test_task_trace_path_route_merges_graph_spans_logs_and_dlq_evidence(monkeypa
             return httpx.Response(200, json=tempo_task_path_response())
         return httpx.Response(404, json={"detail": "missing"})
 
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        federation_client_factory=lambda timeout: TrackingAsyncClient(
-            transport=httpx.MockTransport(handler),
-            timeout=timeout,
-        ),
-    )
+    app = make_provider_app(handler)
 
     with TestClient(app) as client:
         install_service(app, make_record(trace_config=tempo_trace_config()))
