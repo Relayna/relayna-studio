@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from string import Formatter
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -44,7 +44,8 @@ def _iso_to_loki_ns(value: str) -> str:
     if value.isdigit():
         return value
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
-    return str(int(parsed.timestamp() * 1_000_000_000))
+    elapsed = parsed - datetime(1970, 1, 1, tzinfo=UTC)
+    return str((elapsed // timedelta(microseconds=1)) * 1000)
 
 
 def _loki_ns_to_iso(value: str) -> str:
@@ -209,8 +210,15 @@ class LokiLogProvider:
             headers = {"Accept": "application/json"}
         before_cursor: str | None = None
         skip_boundary_count = 0
+        end = int(_iso_to_loki_ns(query.to_time)) if query.to_time is not None else None
         if query.before is not None:
             before_cursor, skip_boundary_count = _parse_page_cursor(query.before)
+            boundary = int(_iso_to_loki_ns(before_cursor))
+            # Loki excludes end. Only re-read a timestamp when it has unseen ties.
+            if end is None or boundary < end:
+                end = boundary + (1 if skip_boundary_count else 0)
+            else:
+                skip_boundary_count = 0
         request_query = self._build_query(service=service, config=config, query=query)
         params = {
             "query": request_query,
@@ -219,10 +227,8 @@ class LokiLogProvider:
         }
         if query.from_time is not None:
             params["start"] = _iso_to_loki_ns(query.from_time)
-        if query.to_time is not None:
-            params["end"] = _iso_to_loki_ns(query.to_time)
-        if before_cursor is not None:
-            params["end"] = _iso_to_loki_ns(before_cursor)
+        if end is not None:
+            params["end"] = str(end)
         if config.tenant_id:
             headers["X-Scope-OrgID"] = config.tenant_id
         url = f"{config.base_url.rstrip('/')}{self._query_path}"
@@ -257,14 +263,13 @@ class LokiLogProvider:
             if boundary_cursor is None:
                 next_cursor = None
             else:
-                has_hidden_boundary_entry = any(
-                    item.fields.get("loki_cursor") == boundary_cursor for item in entries[query.limit :]
-                )
-                boundary_skip_count = (
-                    sum(1 for item in entries[: query.limit] if item.fields.get("loki_cursor") == boundary_cursor)
-                    if has_hidden_boundary_entry
-                    else 0
-                )
+                boundary_skip_count = 0
+                if entries[query.limit].fields.get("loki_cursor") == boundary_cursor:
+                    boundary_skip_count = sum(
+                        item.fields.get("loki_cursor") == boundary_cursor for item in entries[: query.limit]
+                    )
+                    if boundary_cursor == before_cursor:
+                        boundary_skip_count += skip_boundary_count
                 next_cursor = _encode_page_cursor(cursor=boundary_cursor, skip_count=boundary_skip_count)
             entries = entries[: query.limit]
 

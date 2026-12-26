@@ -161,46 +161,6 @@ def loki_success_response() -> dict[str, object]:
     }
 
 
-def loki_same_timestamp_response() -> dict[str, object]:
-    return {
-        "status": "success",
-        "data": {
-            "resultType": "streams",
-            "result": [
-                {
-                    "stream": {
-                        "app": "payments-api",
-                        "namespace": "prod",
-                        "task_id": "task-123",
-                        "correlation_id": "corr-123",
-                        "level": "info",
-                        "component": "api",
-                        "stream": "a",
-                    },
-                    "values": [
-                        ["1712797201000000000", "stream-a first"],
-                    ],
-                },
-                {
-                    "stream": {
-                        "app": "payments-api",
-                        "namespace": "prod",
-                        "task_id": "task-123",
-                        "correlation_id": "corr-123",
-                        "level": "info",
-                        "component": "runtime-worker",
-                        "stream": "b",
-                    },
-                    "values": [
-                        ["1712797201000000000", "stream-b first"],
-                        ["1712797200000000000", "older entry"],
-                    ],
-                },
-            ],
-        },
-    }
-
-
 def test_registry_service_accepts_lists_and_patches_log_config() -> None:
     async def scenario() -> None:
         store = RedisServiceRegistryStore(FakeRedis())
@@ -569,42 +529,65 @@ def test_loki_provider_falls_back_to_unknown_source_when_label_missing_from_stre
     assert response.items[0].source == "unknown"
 
 
-def test_loki_provider_preserves_shared_timestamp_page_boundaries() -> None:
-    responses = [loki_same_timestamp_response(), loki_same_timestamp_response()]
-    observed_queries: list[dict[str, str]] = []
+@pytest.mark.asyncio
+async def test_loki_provider_preserves_shared_timestamp_page_boundaries() -> None:
+    start = 1712797200000001000
+    tied = start + 123
+    end = tied + 10
+    rows = [
+        (end, "a", "too new"),
+        (tied, "a", "first"),
+        (tied, "a", "second"),
+        (tied, "b", "third"),
+        (start, "b", "older"),
+        (start - 1, "a", "too old"),
+    ]
+    requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        observed_queries.append(dict(request.url.params))
-        return httpx.Response(200, json=responses.pop(0))
+        params = request.url.params
+        assert params["direction"] == "backward"
+        lower, upper, limit = (int(params[key]) for key in ("start", "end", "limit"))
+        requests.append((lower, upper, limit))
+        # Loki applies a global limit before grouping the selected rows into streams.
+        selected = [row for row in rows if lower <= row[0] < upper][:limit]
+        streams = {}
+        for timestamp, pod, message in selected:
+            streams.setdefault(pod, []).append([str(timestamp), message])
+        result = [
+            {"stream": {"app": "payments-api", "namespace": "prod", "pod": pod}, "values": values}
+            for pod, values in streams.items()
+        ]
+        return httpx.Response(200, json={"status": "success", "data": {"resultType": "streams", "result": result}})
 
-    provider = LokiLogProvider(http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0))
-    first_page = asyncio.run(
-        provider.query_logs(
-            service=make_record(log_config=make_log_config()),
-            config=make_log_config(),
-            query=StudioLogQuery(limit=1),
+    config = make_log_config()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = LokiLogProvider(http_client=client)
+        cursor = None
+        for message, expected_cursor in [
+            ("first", f"loki:{tied}:1"),
+            ("second", f"loki:{tied}:2"),
+            ("third", str(tied)),
+            ("older", None),
+        ]:
+            page = await provider.query_logs(
+                service=make_record(log_config=config),
+                config=config,
+                query=StudioLogQuery(limit=1, before=cursor, from_time="2024-04-11T01:00:00.000001Z", to_time=str(end)),
+            )
+            assert [item.message for item in page.items] == [message]
+            cursor = page.next_cursor
+            assert cursor == expected_cursor
+
+        # A narrower time window can exclude the previous boundary entirely.
+        page = await provider.query_logs(
+            service=make_record(log_config=config),
+            config=config,
+            query=StudioLogQuery(limit=1, before=f"loki:{tied}:2", from_time=str(start), to_time=str(tied)),
         )
-    )
+        assert [item.message for item in page.items] == ["older"]
 
-    assert first_page.count == 1
-    assert first_page.items[0].message in {"stream-a first", "stream-b first"}
-    assert first_page.next_cursor == "loki:1712797201000000000:1"
-
-    second_page = asyncio.run(
-        provider.query_logs(
-            service=make_record(log_config=make_log_config()),
-            config=make_log_config(),
-            query=StudioLogQuery(limit=1, before=first_page.next_cursor),
-        )
-    )
-
-    assert observed_queries[0]["limit"] == "2"
-    assert observed_queries[1]["limit"] == "3"
-    assert observed_queries[1]["end"] == "1712797201000000000"
-    assert second_page.count == 1
-    assert second_page.items[0].message in {"stream-a first", "stream-b first"}
-    assert second_page.items[0].message != first_page.items[0].message
-    assert second_page.next_cursor == "1712797201000000000"
+    assert requests == [(start, end, 2), (start, tied + 1, 3), (start, tied + 1, 4), (start, tied, 2), (start, tied, 2)]
 
 
 def test_studio_log_query_service_raises_for_missing_provider_mapping() -> None:
@@ -686,8 +669,8 @@ def test_task_log_route_scopes_task_id_and_correlation_id(monkeypatch) -> None:
     assert 'correlation_id="corr-123"' in observed_params["query"]
     assert 'component="runtime-worker"' in observed_params["query"]
     assert 'pod="payments-worker-abc"' in observed_params["query"]
-    assert observed_params["start"].isdigit()
-    assert observed_params["end"].isdigit()
+    assert observed_params["start"] == "1775898000000000000"
+    assert observed_params["end"] == "1775899800000000000"
 
 
 def test_service_log_route_uses_configured_pod_selector(monkeypatch) -> None:
