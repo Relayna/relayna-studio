@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from relayna_studio import RedisServiceRegistryStore, ServiceRegistryService, StudioLogEntry, StudioLogListResponse
 from relayna_studio.events import RedisStudioEventStore
 from relayna_studio.federation import StudioFederationService, create_federation_router
+from relayna_studio.registry import ServiceStatus, UpdateServiceRequest
 from relayna_studio.search import (
     RedisStudioSearchStore,
     StudioSearchService,
@@ -166,3 +167,11 @@ async def test_retained_search_links_resolve_exact_task_without_shadowing_subrou
             assert detail.json()["task_id"] == task_id
             assert detail.json()["latest_status"]["event"]["status"] == "running"
             assert (await ui.get("/studio/tasks/payments-api/group/actions")).json() == ["actions"]
+            blank = await ui.get("/studio/tasks/detail", params={"service_id": "payments-api", "task_id": " "})
+            assert blank.status_code == 422
+            await search.registry_service.update_service(
+                "payments-api", UpdateServiceRequest(status=ServiceStatus.DISABLED)
+            )
+            denied = await ui.get(result.items[0].detail_path)
+            assert denied.status_code == 503
+            assert denied.json()["code"] == "service_disabled"
