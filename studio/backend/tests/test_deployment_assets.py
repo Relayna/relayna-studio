@@ -15,6 +15,19 @@ def test_frontend_nginx_template_preserves_single_origin_routing() -> None:
     assert "try_files $uri $uri/ /index.html;" in template
 
 
+def test_frontend_gzip_is_confined_to_public_static_files() -> None:
+    template = (REPO_ROOT / "apps/studio/nginx/default.conf.template").read_text()
+    static = re.search(r"location / \{(.*?)\n    \}", template, re.DOTALL)
+    assert static is not None
+    policy = static.group(1)
+    assert "gzip on;" in policy
+    assert "gzip_vary on;" in policy
+    assert "gzip_min_length 1024;" in policy
+    assert "gzip_types application/javascript text/css image/svg+xml;" in policy
+    assert "proxy_pass" not in policy
+    assert template.count("gzip on;") == 1
+
+
 def test_frontend_managed_upload_limits_are_scoped_and_allow_multipart_overhead() -> None:
     template = (REPO_ROOT / "apps/studio/nginx/default.conf.template").read_text()
     upload = re.search(
