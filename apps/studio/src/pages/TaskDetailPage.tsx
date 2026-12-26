@@ -6,7 +6,7 @@ import { usePortableUpdates } from "../portable-updates";
 import { TaskActions } from "../task-actions";
 import { InteractionTimeline } from "../interaction-timeline";
 import { serviceProfile } from "../conversation-capability";
-import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, TASK_TERMINAL_STATUSES } from "../task-history";
+import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, normalizeStatusValue, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -45,7 +45,7 @@ import type {
   StudioTraceSpan,
 } from "../types";
 
-export { extractRecordTimestamp, parseTimestamp } from "../task-history";
+export { extractRecordTimestamp, normalizeStatusValue, parseTimestamp } from "../task-history";
 
 const GraphSurface = lazy(() =>
   import("../graph-surface").then((module) => ({ default: module.GraphSurface })),
@@ -234,10 +234,6 @@ export function extractTaskResourceDelta(taskDetail: StudioTaskDetail | null) {
     rssDeltaBytes: Number.isNaN(end.rss) || Number.isNaN(start.rss) ? null : end.rss - start.rss,
     endRssBytes: Number.isNaN(end.rss) ? null : end.rss,
   };
-}
-
-export function normalizeStatusValue(value: unknown) {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
 export function statusFromTimelineEvent(item: StudioControlPlaneEvent) {

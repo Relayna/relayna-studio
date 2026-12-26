@@ -461,6 +461,26 @@ describe("conversation history", () => {
     expect(screen.getByText(/Queued to first output · n\/a/)).toBeVisible();
   });
 
+  it("never reopens a retained request after a terminal event", () => {
+    const { rerender } = render(timeline([{ status: "completed" }, waiting]));
+    expect(screen.getByText("Closed")).toBeVisible();
+    rerender(timeline([{ status: " FAILED " }, approval]));
+    expect(screen.getByText("Closed")).toBeVisible();
+    expect(screen.queryByText("Active")).toBeNull();
+  });
+
+  it("times only publications that still have visible text after reconciliation", () => {
+    const history = [
+      { status: "queued", timestamp: "2026-01-01T00:00:00Z" },
+      { ...published(1, "one"), timestamp: "2026-01-01T00:00:01Z" },
+      published(1, "conflict"),
+    ];
+    const { rerender } = render(timeline(history));
+    expect(screen.getByText("Queued to first output · n/a")).toBeVisible();
+    rerender(timeline([...history, { ...published(2, "two"), timestamp: "2026-01-01T00:00:00.500Z" }]));
+    expect(screen.getByText("Queued to first output · 500 ms")).toBeVisible();
+  });
+
   it("keeps the question open for a reply at the same interaction revision", () => {
     const reply = {
       status: "feedback", message: "I need the meaning of bank.",
