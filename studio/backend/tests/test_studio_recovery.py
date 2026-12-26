@@ -113,11 +113,14 @@ def selection(count=3, **kwargs):
     )
 
 
-async def create(service, count=3, **kwargs):
+async def create(service, count=3, *, created_at=None, **kwargs):
     payload = selection(count, **kwargs)
     preview = await service.preview(payload)
     request = _CreateRequest(**payload.model_dump(), preview_digest=preview["preview_digest"], request_id=uuid4())
-    return await service.create(request, None), request
+    # The first dispatch deadline is written by Python but checked against PostgreSQL's
+    # clock. Start with an already-due plan, even if the Docker VM clock lags the host.
+    with patch("relayna_studio._recovery._now", return_value=created_at or datetime(2020, 1, 1, tzinfo=UTC)):
+        return await service.create(request, None), request
 
 
 async def pump(service, plan_id, advance=True):
@@ -237,6 +240,18 @@ async def test_canary_pauses_then_releases_remaining_and_reports_real_outcomes(d
 
 @real_database
 @pytest.mark.asyncio
+async def test_future_first_deadline_does_not_dispatch_early(database, upstream):
+    service = _RecoveryService(database, upstream.federation)
+    plan, _ = await create(service, 1, created_at=datetime.now(UTC) + timedelta(days=1))
+    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    await service._dispatch(plan)
+    upstream.federation._mutate_failed_task.assert_not_awaited()
+    await pump(service, plan["plan_id"])
+    assert upstream.federation._mutate_failed_task.await_count == 1
+
+
+@real_database
+@pytest.mark.asyncio
 async def test_multiple_instances_claim_once_and_share_rate_deadline(database, upstream):
     first, second = _RecoveryService(database, upstream.federation), _RecoveryService(database, upstream.federation)
     plan, _ = await create(first)
@@ -265,11 +280,11 @@ async def test_pause_wins_preflight_race_and_stale_control_does_not_dispatch(dat
         return result
 
     service._inspect = inspect
-    sending = asyncio.create_task(service._dispatch(plan))
-    await entered.wait()
-    paused = await service.control(plan["plan_id"], _Control(action="pause", version=plan["version"]), None)
-    release.set()
-    await sending
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(service._dispatch(plan))
+        await entered.wait()
+        paused = await service.control(plan["plan_id"], _Control(action="pause", version=plan["version"]), None)
+        release.set()
     upstream.federation._mutate_failed_task.assert_not_awaited()
     with pytest.raises(HTTPException):
         await service.control(plan["plan_id"], _Control(action="resume", version=plan["version"]), None)
@@ -293,11 +308,11 @@ async def test_stop_during_inflight_send_preserves_receipt_without_dispatching_m
         return await original(*args, **kwargs)
 
     upstream.federation._mutate_failed_task.side_effect = sending
-    task = asyncio.create_task(service._dispatch(plan))
-    await entered.wait()
-    await service.control(plan["plan_id"], _Control(action="stop", version=plan["version"]), None)
-    release.set()
-    await task
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(service._dispatch(plan))
+        await entered.wait()
+        await service.control(plan["plan_id"], _Control(action="stop", version=plan["version"]), None)
+        release.set()
     plan = await pump(service, plan["plan_id"])
     assert plan["state"] == "stopped" and plan["items"][0]["dispatch_state"] == "accepted"
     assert upstream.federation._mutate_failed_task.await_count == 1
