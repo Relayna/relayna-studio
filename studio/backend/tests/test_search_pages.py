@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import fakeredis.aioredis
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from relayna_studio import RedisServiceRegistryStore, ServiceRegistryService
 from relayna_studio.events import RedisStudioEventStore
 from relayna_studio.federation import StudioFederationService, create_federation_router
@@ -12,6 +15,7 @@ from relayna_studio.search import (
     StudioSearchService,
     StudioTaskSearchDocument,
     StudioTaskSearchQuery,
+    create_studio_search_router,
 )
 from test_studio_search import _create_service
 
@@ -34,6 +38,33 @@ def _document(task_id: str) -> StudioTaskSearchDocument:
         last_seen_at="2026-04-10T09:00:00Z",
         detail_path=f"/studio/tasks/payments-api/{task_id}",
     )
+
+
+@pytest.mark.parametrize("params", [{"status": "  "}, {"service_id": " ", "stage": " "}, {"from": "bad"}, {"to": "no"}])
+def test_invalid_redis_search_does_not_enumerate_documents(params):
+    search = _search()
+    search.store.list_task_document_ids = AsyncMock(return_value=set())
+    app = FastAPI()
+    app.include_router(create_studio_search_router(search_service=search))
+    with TestClient(app) as client:
+        response = client.get("/studio/tasks/search", params=params)
+    assert response.status_code == 422
+    search.store.list_task_document_ids.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_redis_search_continues_after_deleted_boundary_with_tied_times():
+    search = _search()
+    for task_id in "abcd":
+        await search.store.set_task_document(_document(task_id))
+    query = StudioTaskSearchQuery(service_id="payments-api", limit=2)
+    first = await search.search_tasks(query)
+    assert [item.task_id for item in first.items] == ["d", "c"]
+    assert first.next_cursor
+    await search.store.delete_task_document(first.items[-1].document_id)
+    second = await search.search_tasks(query.model_copy(update={"cursor": first.next_cursor}))
+    assert [item.task_id for item in second.items] == ["b", "a"]
+    assert second.next_cursor is None
 
 
 @pytest.mark.asyncio
