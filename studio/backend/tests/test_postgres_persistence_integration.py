@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -54,6 +56,7 @@ from relayna_studio.database import (
     audit_log,
     events,
     health_history,
+    migration_imports,
     notification_deliveries,
     operator_settings,
     outbox,
@@ -848,6 +851,168 @@ async def test_upstream_failed_task_mutations_record_requested_and_outcome(datab
 
 
 @pytest.mark.asyncio
+async def test_redis_backfill_cli_uses_only_configured_prefixes(database: StudioDatabase, redis: Redis) -> None:
+    prefixes = backfill_module.BackfillPrefixes(
+        registry="old:registry", events="old*:events", health="old?:health", search="old[1]:search"
+    )
+    record = service_record()
+    await redis.sadd(f"{prefixes.registry}:all", record.service_id)
+    await redis.set(f"{prefixes.registry}:by-id:{record.service_id}", record.model_dump_json())
+    await redis.set(f"{prefixes.events}:pull-cursor:payments-api", "cursor-1")
+    await redis.set(f"{prefixes.health}:payments-api", health_document().model_dump_json())
+    task = StudioTaskSearchDocument(
+        service_id=record.service_id,
+        service_name=record.name,
+        environment=record.environment,
+        task_id="task-1",
+        detail_path="/studio/tasks/payments-api/task-1",
+    )
+    await redis.set(f"{prefixes.search}:task:doc:{task.document_id}", task.model_dump_json())
+    await redis.sadd("studio:services:all", "unrelated")
+    for namespace in ("studio", "old1"):
+        await redis.set(f"{namespace}:events:event:broken", "not-json")
+        await redis.set(f"{namespace}:health:broken", "not-json")
+        await redis.set(f"{namespace}:search:task:doc:broken", "not-json")
+
+    async def migrate(*flags: str) -> dict[str, Any]:
+        process = await asyncio.create_subprocess_exec(
+            Path(sys.executable).with_name("relayna-studio-migrate-redis"),
+            "--redis-url",
+            REDIS_URL,
+            "--database-url",
+            DATABASE_URL,
+            *flags,
+            env={
+                "RELAYNA_STUDIO_REGISTRY_PREFIX": f" {prefixes.registry} ",
+                "RELAYNA_STUDIO_EVENT_STORE_PREFIX": prefixes.events,
+                "RELAYNA_STUDIO_HEALTH_STORE_PREFIX": prefixes.health,
+                "RELAYNA_STUDIO_TASK_SEARCH_INDEX_PREFIX": prefixes.search,
+            },
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        assert process.returncode == 0, stderr.decode()
+        return json.loads(stdout)
+
+    expected = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL, prefixes=prefixes)
+    validated = await migrate("--validate-only")
+    assert validated["status"] == "validated"
+    assert validated["source_fingerprint"] == expected.source_fingerprint
+    for family in ("services", "pull_cursors", "health", "task_projections"):
+        assert validated["counts"][family] == 1
+    async with database.sessions() as session:
+        assert await session.scalar(select(migration_imports)) is None
+        assert await session.scalar(select(services)) is None
+    assert await migrate() == {**validated, "status": "imported"}
+    async with database.sessions() as session:
+        assert (await session.scalars(select(services.c.service_id))).all() == [record.service_id]
+    assert await redis.sismember("studio:services:all", "unrelated")
+
+
+@pytest.mark.asyncio
+async def test_redis_backfill_serializes_concurrent_imports(
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    await redis.set("studio:events:pull-cursor:payments-api", "cursor-1")
+    barrier = asyncio.Barrier(2)
+    execute = AsyncSession.execute
+
+    async def synchronize_inserts(session, statement, *args, **kwargs):
+        if getattr(statement, "is_insert", False) and statement.table is migration_imports:
+            await asyncio.wait_for(barrier.wait(), timeout=10)
+        return await execute(session, statement, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(AsyncSession, "execute", synchronize_inserts)
+        results = await asyncio.gather(backfill.run(), backfill.run())
+    assert sorted(item["status"] for item in results) == ["already_imported", "imported"]
+    async with database.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(audit_log)) == 1
+    await redis.set("studio:events:pull-cursor:payments-api", "changed")
+    with pytest.raises(RuntimeError, match="source changed"):
+        await backfill.run()
+
+
+@pytest.mark.asyncio
+async def test_redis_backfill_preserves_notification_expiry_and_skips_disappeared_markers(
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await redis.set("studio:events:pull-cursor:payments-api", "cursor-1")
+    prefix = "studio:failed_task_email:notified:payments-api:"
+    delivered_at = "2026-08-19T12:00:00Z"
+    for failure in ("retained", "expired", "raced"):
+        await redis.set(prefix + failure, delivered_at, ex=300)
+    get = redis.get
+
+    async def expire_during_read(key):
+        if key == prefix + "expired":
+            await redis.delete(key)
+        payload = await get(key)
+        if key == prefix + "raced":
+            await redis.delete(key)
+        return payload
+
+    monkeypatch.setattr(redis, "get", expire_during_read)
+    result = await RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL).run()
+    assert result["counts"]["notification_deliveries"] == 1
+    async with database.sessions() as session:
+        row = (await session.execute(select(notification_deliveries))).one()
+    assert row.failure_id == "retained"
+    assert row.delivered_at == _dt(delivered_at)
+    assert abs((row.dedupe_expires_at - datetime.now(UTC)).total_seconds() - await redis.ttl(prefix + "retained")) < 2
+
+
+@pytest.mark.asyncio
+async def test_redis_backfill_uses_ingestion_order_and_per_key_expiry_with_stale_history(
+    database: StudioDatabase, redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for dedupe, second in (("older", 1), ("newer", 2)):
+        event = {
+            **event_envelope(event_id=dedupe).model_dump(mode="json")["event"],
+            "service_id": "payments-api",
+            "ingest_method": "push",
+            "dedupe_key": dedupe,
+            "ingested_at": f"2026-08-19T12:00:0{second}Z",
+        }
+        await redis.set(f"studio:events:event:{dedupe}", json.dumps(event), ex=300)
+    history = "studio:events:service:payments-api:history"
+    await redis.rpush(history, "newer", "expired")
+    await redis.rpush("studio:events:task:payments-api:task-1:history", "newer")
+    scan_iter = redis.scan_iter
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(redis, "pttl", AsyncMock(return_value=300_000))
+
+    async def scan_newest_first(*, match):
+        nonlocal clock
+        if match == "studio:events:event:*":
+            yield b"studio:events:event:newer"
+            clock += timedelta(minutes=10)
+            yield b"studio:events:event:older"
+        else:
+            async for key in scan_iter(match=match):
+                yield key
+
+    monkeypatch.setattr(redis, "scan_iter", scan_newest_first)
+    monkeypatch.setattr(backfill_module, "_utcnow", lambda: clock)
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    result = await backfill.run()
+    assert result["counts"]["invalid"] == 0
+    assert result["stale_history_references"] == [f"{history}->missing:expired"]
+    async with database.sessions() as session:
+        expiry = await session.scalar(select(events.c.expires_at).where(events.c.dedupe_key == "older"))
+    assert expiry == clock + timedelta(minutes=5)
+    store = PostgresStudioEventStore(database, redis, ttl_seconds=300, history_maxlen=1, task_index_ttl_seconds=300)
+    service_page = await store.list_service_events("payments-api")
+    assert [item.dedupe_key for item in service_page.items] == ["newer"]
+    assert (await store.list_task_events("payments-api", "task-1")).items == service_page.items
+    await redis.set("studio:events:event:newer", "bad-json")
+    with pytest.raises(RuntimeError, match="malformed records.*studio:events:event:newer"):
+        await backfill.run(validate_only=True)
+
+
+@pytest.mark.asyncio
 async def test_redis_backfill_is_idempotent_validated_and_detects_source_changes(
     database: StudioDatabase, redis: Redis
 ) -> None:
@@ -981,15 +1146,19 @@ async def test_redis_backfill_rejects_invalid_and_retains_deleted_service_histor
     await redis.set("studio:failed_task_email:settings", "not-json")
     await redis.set("studio:failed_task_email:pending", "[]")
     backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
-    original_ttl = redis.ttl
+    original_ttl = redis.pttl
 
     async def expired_during_snapshot(_key: str) -> int:
         return -2
 
-    monkeypatch.setattr(redis, "ttl", expired_during_snapshot)
+    monkeypatch.setattr(redis, "pttl", expired_during_snapshot)
     snapshot = await backfill.snapshot()
-    monkeypatch.setattr(redis, "ttl", original_ttl)
+    monkeypatch.setattr(redis, "pttl", original_ttl)
     assert len(snapshot.invalid) >= 7
+    assert "studio:events:event:valid" in snapshot.invalid
+    assert not snapshot.events
+    restored = await backfill.snapshot()
+    assert restored.event_expires_at == {valid_event["dedupe_key"]: None}
     with pytest.raises(RuntimeError, match="malformed records"):
         await backfill.run()
     allowed = await backfill.run(validate_only=True, allow_invalid=True)

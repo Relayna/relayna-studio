@@ -275,7 +275,13 @@ window.
 2. Save a Redis snapshot and a PostgreSQL backup. Record image digests and the
    exact Redis database/prefixes.
 3. Run `alembic upgrade head` against the new PostgreSQL database.
-4. Validate the frozen Redis source without writing PostgreSQL:
+4. If the old deployment used custom prefixes, export the same
+   `RELAYNA_STUDIO_REGISTRY_PREFIX`, `RELAYNA_STUDIO_EVENT_STORE_PREFIX`,
+   `RELAYNA_STUDIO_HEALTH_STORE_PREFIX` and
+   `RELAYNA_STUDIO_TASK_SEARCH_INDEX_PREFIX` for both commands. The importer
+   treats prefixes literally. Members and email notifications still use
+   `studio:auth` and `studio:failed_task_email`. Validate the frozen Redis
+   source without writing PostgreSQL:
 
    ```bash
    relayna-studio-migrate-redis \
@@ -284,11 +290,13 @@ window.
      --validate-only
    ```
 
-5. Resolve every malformed record. `--allow-invalid` is an explicit emergency
+5. Check the counts against the intended namespace. Review any
+   `stale_history_references` in the JSON output. These warnings identify
+   missing events whose history lists can outlive their individual keys.
+   Resolve every malformed record. `--allow-invalid` is an explicit emergency
    override and reports every skipped key; do not use it silently.
 6. Run the same command without `--validate-only`. The importer reads only the
-   configured `studio:*` control-plane families. It never scans or migrates SDK
-   runtime keys.
+   configured control-plane families. Keep them separate from SDK runtime keys.
 7. Record the returned source fingerprint, checksum, counts, invalid-key list,
    and tombstone-service count. Run the importer again and require
    `already_imported` with the same checksum.
@@ -300,7 +308,9 @@ The importer is transactional and idempotent. It preserves event and task
 history for deleted services by creating non-visible service tombstones. If
 the Redis source changes after a completed import, a rerun fails rather than
 silently combining snapshots. Backfilled event rows preserve each Redis event
-key's remaining expiry; keys configured without expiry remain unbounded.
+key's remaining expiry. Event keys without expiry remain unbounded. The
+importer uses ingestion time to order events for capped histories and
+preserves the remaining lifetime of expiring email deduplication markers.
 
 ## Backup, restore, and rollback
 
