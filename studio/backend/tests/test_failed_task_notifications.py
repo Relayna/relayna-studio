@@ -47,6 +47,12 @@ class FakeRedis:
         self.values[key] = value
         return True
 
+    def lock(self, key: str, *, timeout: float, blocking: bool) -> AsyncMock:
+        assert not blocking
+        lock = AsyncMock(timeout=timeout)
+        lock.acquire.side_effect = lambda: key not in self.values
+        return lock
+
     async def delete(self, *keys: str) -> int:
         deleted = 0
         for key in keys:

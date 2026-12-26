@@ -716,6 +716,45 @@ async def test_postgres_search_bulk_loads_and_deletes_task_projections(database:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace_owner", [False, True])
+async def test_notification_redis_lease_renews_or_stops_on_lost_ownership(redis, replace_owner):
+    from redis.exceptions import LockNotOwnedError
+    from test_failed_task_notifications import make_notification_service
+
+    service = make_notification_service()
+    service.redis = redis
+    service.email_client = AsyncMock()
+    key = f"{service.config.redis_prefix}:batch:lock"
+    lease = redis.lock(key, timeout=1, blocking=False)
+    renewed = asyncio.Event()
+    reacquire = lease.reacquire
+
+    async def renew():
+        await reacquire()
+        renewed.set()
+
+    async def scan(**kwargs):
+        assert await lease.owned()
+        if replace_owner:
+            await redis.set(key, "successor", ex=30)
+        await renewed.wait()
+        return {"items": [{"service_id": "svc", "failure_id": "one"}]}
+
+    service.federation_service.list_failed_tasks = scan
+    async with asyncio.timeout(5):
+        with patch.object(redis, "lock", return_value=lease), patch.object(lease, "reacquire", renew):
+            if replace_owner:
+                with pytest.RaisesGroup(LockNotOwnedError):
+                    await service.notify_new_failed_tasks()
+                assert await redis.get(key) == b"successor"
+                service.email_client.send.assert_not_awaited()
+            else:
+                assert await service.notify_new_failed_tasks() == 1
+                assert not await redis.exists(key)
+                service.email_client.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_notification_restart_drops_delivered_batch_before_new_wait_window(database, redis):
     from test_failed_task_notifications import make_notification_service
 

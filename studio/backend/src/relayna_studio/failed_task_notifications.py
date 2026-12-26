@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -10,6 +11,7 @@ from typing import Any, Protocol
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from redis.exceptions import LockNotOwnedError
 
 from ._diagnostic_observations import _record
 from .federation import StudioFederationService
@@ -201,19 +203,33 @@ class FailedTaskEmailNotificationService:
         if not settings.enabled:
             return 0
         # PostgreSQL-backed history is invoked by a database-coordinated worker.
-        # Keep the legacy Redis lock only for the Redis-only compatibility path;
-        # it cannot provide ownership-safe unlocks after a lease expires.
         if self.history_store is not None:
             return await self._notify_new_failed_tasks(settings)
+
         lock_key = f"{self.config.redis_prefix}:batch:lock"
-        lock_ttl = max(1, int(self.config.timeout_seconds + 30))
-        acquired = await self.redis.set(lock_key, _utc_now(), nx=True, ex=lock_ttl)
-        if not acquired:
+        lock = self.redis.lock(lock_key, timeout=self.config.timeout_seconds + 30, blocking=False)
+        if not await lock.acquire():
             return 0
+
+        async def renew() -> None:
+            # A paged scan and serial sends can span many leases. Stop work if
+            # Redis cannot confirm ownership before the current lease expires.
+            interval = lock.timeout / 3
+            while True:
+                await asyncio.sleep(interval)
+                async with asyncio.timeout(interval):
+                    await lock.reacquire()
+
         try:
-            return await self._notify_new_failed_tasks(settings)
+            async with asyncio.TaskGroup() as group:
+                renewal = group.create_task(renew())
+                result = await self._notify_new_failed_tasks(settings)
+                renewal.cancel()
+                return result
         finally:
-            await self.redis.delete(lock_key)
+            # redis-py compares the acquisition token atomically on renewal and release.
+            with suppress(LockNotOwnedError):
+                await lock.release()
 
     async def _notify_new_failed_tasks(self, settings: FailedTaskEmailRuntimeSettings) -> int:
         pending = await self._load_pending_batch()
