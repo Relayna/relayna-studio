@@ -122,9 +122,12 @@ function detail(item = big): IncidentDetail {
 function RouteControls() {
   const navigate = useNavigate();
   return (
-    <button onClick={() => navigate("/incidents?environment=stage")}>
-      Switch environment
-    </button>
+    <>
+      <button onClick={() => navigate(-1)}>Back in history</button>
+      <button onClick={() => navigate("/incidents?environment=stage")}>
+        Switch environment
+      </button>
+    </>
   );
 }
 
@@ -411,6 +414,28 @@ describe("Incident Inbox retained state and navigation", () => {
     );
   });
 
+  it("resets the offset on history navigation and refetches a shrinking last page", async () => {
+    mocks.fetchIncidentInbox.mockImplementation(async (_env, _status, offset) => ({
+      ...inbox, items: offset ? [small] : [big], total_incidents: 101, next_offset: offset ? null : 100,
+    }));
+    page();
+    fireEvent.change(screen.getByLabelText("Incident status filter"), { target: { value: "resolved" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Next cohorts" }));
+    await screen.findByText("Showing 101–101 of 101");
+    fireEvent.click(screen.getByRole("button", { name: "Back in history" }));
+    await screen.findByText("Showing 1–1 of 101");
+    expect(mocks.fetchIncidentInbox).not.toHaveBeenCalledWith("prod", "active", 100);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next cohorts" }));
+    await screen.findByText("Showing 101–101 of 101");
+    mocks.fetchIncidentInbox.mockResolvedValueOnce({ ...inbox, items: [], total_incidents: 100 })
+      .mockResolvedValueOnce(inbox);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh evidence" }));
+    await screen.findByText(/2 incidents/);
+    expect(mocks.fetchIncidentInbox).toHaveBeenLastCalledWith("prod", "active", 0);
+    expect(screen.queryByText(/Showing 101–100|No incidents in this view/)).not.toBeInTheDocument();
+  });
+
   it("shows retained state and linked history without implying that absent evidence is resolved", async () => {
     mocks.fetchIncidentInbox.mockResolvedValue({
       ...inbox,
@@ -457,6 +482,8 @@ describe("Incident Inbox retained state and navigation", () => {
     });
     page("/incidents?incident=big");
     expect(await screen.findByText("Owner assigned")).toBeInTheDocument();
+    expect(screen.getByText("No scan coverage for payments.")).toBeInTheDocument();
+    expect(screen.queryByText("No enabled services in this environment.")).not.toBeInTheDocument();
     expect(
       screen.getByText(/No matching failures were observed/),
     ).toBeInTheDocument();
