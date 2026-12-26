@@ -1009,8 +1009,10 @@ async def test_health_parsing_store_materialization_and_overall_edges() -> None:
         now,
     )
     assert errored.state == health.CapabilityHealthState.ERROR
-    snapshot = events.StudioServiceActivitySnapshot(service_id="svc")
-    assert service._materialize_observation_freshness(snapshot, now).state == health.ObservationFreshnessState.MISSING
+    snapshot = events.StudioServiceActivitySnapshot(service_id="svc", latest_ingested_at=now.isoformat())
+    freshness = service._materialize_observation_freshness(snapshot, now)
+    assert freshness.state == health.ObservationFreshnessState.MISSING
+    assert freshness.latest_ingested_at == now
     assert (
         service._materialize_worker_health(record, health.WorkerHealthSummary(), now).state
         == health.WorkerHealthState.UNKNOWN
@@ -1489,5 +1491,6 @@ async def test_service_event_stream_keepalive_and_invalid_message_edges() -> Non
     )
     store.redis.pubsub = lambda: pubsub
     chunk_generator = stream._stream("channel", service_id="svc")
+    assert b"ready" in await anext(chunk_generator)
     assert b"status.completed" in await anext(chunk_generator)
     await chunk_generator.aclose()
