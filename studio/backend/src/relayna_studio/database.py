@@ -1819,17 +1819,21 @@ class PostgresNotificationHistoryStore:
         self.dedupe_ttl_seconds = dedupe_ttl_seconds
 
     async def is_notified(self, service_id: str, failure_id: str) -> bool:
+        return bool(await self.notified_pairs([(service_id, failure_id)]))
+
+    async def notified_pairs(self, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        if not pairs:
+            return set()
+        delivery = notification_deliveries.c
         async with self.database.sessions() as session:
-            return bool(
-                await session.scalar(
-                    select(notification_deliveries.c.id).where(
-                        notification_deliveries.c.service_id == service_id,
-                        notification_deliveries.c.failure_id == failure_id,
-                        notification_deliveries.c.state == "delivered",
-                        notification_deliveries.c.dedupe_expires_at > _utcnow(),
-                    )
+            rows = await session.execute(
+                select(delivery.service_id, delivery.failure_id).where(
+                    tuple_(delivery.service_id, delivery.failure_id).in_(pairs),
+                    delivery.state == "delivered",
+                    delivery.dedupe_expires_at > _utcnow(),
                 )
             )
+            return {(service_id, failure_id) for service_id, failure_id in rows}
 
     async def mark_notified(self, service_id: str, failure_id: str, payload: dict[str, Any]) -> None:
         now = _utcnow()

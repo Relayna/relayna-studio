@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 
@@ -50,6 +50,69 @@ describe("Registry availability", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Showing the last successful registry refresh");
     expect(screen.getAllByText("1")).toHaveLength(2);
     expect(screen.queryByText("No active service incidents")).not.toBeInTheDocument();
+  });
+
+  it("previews incidents in registry order and expands only the selected environment", async () => {
+    const incidents = Array.from({ length: 51 }, (_, index) => ({
+      service_id: `svc/${index}`,
+      name: `Service ${index}`,
+      environment: "prod",
+      health: { overall_status: ["degraded", "stale", "unreachable"][index % 3] },
+    }));
+    mount("/?environment=prod", () => Response.json({ services: [
+      { ...incidents[0], service_id: "dev", name: "Development", environment: "dev" },
+      { service_id: "healthy", environment: "prod", health: { overall_status: "healthy" } },
+      { service_id: "unknown", environment: "prod" },
+      ...incidents,
+    ] }));
+
+    await screen.findByText("Service 0");
+    expect(screen.getByRole("status")).toHaveTextContent("Showing 50 of 51 incidents");
+    expect(within(screen.getByText("Scoped services").closest("article")!).getByText("53")).toBeInTheDocument();
+    expect(within(screen.getByText("Needs attention").closest("article")!).getByText("51")).toBeInTheDocument();
+    expect(screen.getAllByText("Open service")).toHaveLength(50);
+    expect(screen.queryByText("Service 50")).not.toBeInTheDocument();
+    expect(screen.queryByText("Development")).not.toBeInTheDocument();
+
+    const toggle = screen.getByRole("button", { name: "Show all incidents", expanded: false });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("Showing 51 of 51 incidents");
+    expect(screen.getAllByText("Open service")[50]).toHaveAttribute("href", "/services/svc%2F50?environment=prod");
+    fireEvent.click(screen.getByRole("button", { name: "Show first 50 incidents" }));
+    expect(screen.queryByText("Service 50")).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    fireEvent.change(screen.getByLabelText("Environment"), { target: { value: "" } });
+    expect(screen.getByRole("status")).toHaveTextContent("Showing 50 of 52 incidents");
+    expect(screen.getAllByText("Open service")[0]).toHaveAttribute("href", "/services/dev");
+    expect(screen.queryByText("Service 49")).not.toBeInTheDocument();
+  });
+
+  it("keeps expanded incidents on a failed refresh and updates the list after retry", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const services = Array.from({ length: 51 }, (_, index) => ({
+      service_id: `api-${index}`,
+      name: `API ${index}`,
+      environment: "prod",
+      health: { overall_status: "unreachable" },
+    }));
+    const registry = vi.fn(() => Response.json({ services: services.slice(1) }))
+      .mockImplementationOnce(() => Response.json({ services }))
+      .mockImplementationOnce(unavailable);
+    mount("/", registry);
+    fireEvent.click(await screen.findByRole("button", { name: "Show all incidents" }));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Service health may be stale");
+    expect(screen.getByText("API 50")).toBeInTheDocument();
+    expect(screen.getAllByText("Open service")).toHaveLength(51);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry registry" }));
+    await screen.findAllByText("50");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("API 0")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Open service")).toHaveLength(50);
+    expect(screen.queryByRole("button", { name: /Show .* incidents/ })).not.toBeInTheDocument();
   });
 
   it.each(["/tasks/search?environment=prod&task_id=abc", "/failed-tasks?environment=prod"])(
