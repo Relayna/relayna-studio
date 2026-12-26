@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
-from .events import StudioEventIngestService
+from .events import StudioEventIngestService, _parse_timestamp
 from .federation import _TASK_HISTORY_FEATURES, StudioFederationError, StudioFederationService
 from .logs import StudioLogEntry, StudioLogQuery, StudioLogQueryService
 from .registry import (
@@ -400,7 +400,6 @@ def _build_trace_path_response(
     graph = _mapping_or_empty(detail_payload.get("execution_graph"))
     nodes = _trace_path_nodes_from_graph(graph, task_id=task_id)
     edges = _trace_path_edges_from_graph(graph)
-    nodes_by_id = {node.id: node for node in nodes}
     dlq_messages = _dlq_messages_from_detail(detail_payload)
 
     if not nodes:
@@ -414,24 +413,22 @@ def _build_trace_path_response(
                     source="latest_status",
                     source_id=task_id,
                     label="task detail",
-                    payload=_json_object(detail_payload.get("latest_status")),
+                    payload=_mapping_or_empty(detail_payload.get("latest_status")),
                 )
             ],
         )
         nodes.append(root_node)
-        nodes_by_id[root_node.id] = root_node
         _append_history_status_nodes(
             nodes=nodes,
             edges=edges,
-            nodes_by_id=nodes_by_id,
             task_id=task_id,
             history=_mapping_or_empty(detail_payload.get("history")),
         )
 
-    _attach_dlq_messages(nodes=nodes, edges=edges, nodes_by_id=nodes_by_id, dlq_messages=dlq_messages, task_id=task_id)
+    _attach_dlq_messages(nodes=nodes, edges=edges, dlq_messages=dlq_messages, task_id=task_id)
     _attach_events(nodes=nodes, event_items=event_items, fallback_task_id=task_id)
     _append_component_observations(nodes, edges, detail_payload, task_id=task_id)
-    _attach_spans(nodes=nodes, edges=edges, nodes_by_id=nodes_by_id, spans=trace_response.spans, task_id=task_id)
+    _attach_spans(nodes=nodes, edges=edges, spans=trace_response.spans, task_id=task_id)
 
     # Keep history order for equal instants, including multi-digit status indexes.
     nodes.sort(key=lambda item: _timestamp_sort_key(item.started_at))
@@ -538,7 +535,6 @@ def _append_history_status_nodes(
     *,
     nodes: list[StudioTracePathNode],
     edges: list[StudioTracePathEdge],
-    nodes_by_id: dict[str, StudioTracePathNode],
     task_id: str,
     history: Mapping[str, Any],
 ) -> None:
@@ -568,7 +564,6 @@ def _append_history_status_nodes(
             ],
         )
         nodes.append(node)
-        nodes_by_id[node_id] = node
         edge_id = f"{previous_id}->{node_id}:status"
         edges.append(
             StudioTracePathEdge(
@@ -676,7 +671,6 @@ def _attach_dlq_messages(
     *,
     nodes: list[StudioTracePathNode],
     edges: list[StudioTracePathEdge],
-    nodes_by_id: dict[str, StudioTracePathNode],
     dlq_messages: list[dict[str, Any]],
     task_id: str,
 ) -> None:
@@ -707,7 +701,6 @@ def _attach_dlq_messages(
             evidence=[evidence],
         )
         nodes.append(node)
-        nodes_by_id[node_id] = node
         source = _latest_non_dlq_node(nodes, task_id=task_id, before=timestamp)
         if source is not None:
             edges.append(
@@ -726,7 +719,6 @@ def _attach_spans(
     *,
     nodes: list[StudioTracePathNode],
     edges: list[StudioTracePathEdge],
-    nodes_by_id: dict[str, StudioTracePathNode],
     spans: list[StudioTraceSpan],
     task_id: str,
 ) -> None:
@@ -762,7 +754,6 @@ def _attach_spans(
             )
             nodes.append(target)
             index.add(target)
-            nodes_by_id[node_id] = target
         target.evidence.append(evidence)
         target.trace_id = target.trace_id or span.trace_id
         target.span_id = target.span_id or span.span_id
@@ -1166,10 +1157,6 @@ def _mapping_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _json_object(value: Any) -> dict[str, Any]:
-    return dict(value) if isinstance(value, Mapping) else {}
-
-
 def _int_counts(value: Any) -> dict[str, int]:
     if not isinstance(value, Mapping):
         return {}
@@ -1188,14 +1175,7 @@ def _list_of_mappings(value: Any) -> list[Mapping[str, Any]]:
 
 
 def _dedupe_strings(values: list[str]) -> list[str]:
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        deduped.append(value)
-    return deduped
+    return list(dict.fromkeys(values))
 
 
 def _timestamp_sort_key(value: str | None) -> datetime:
@@ -1221,15 +1201,10 @@ def _duration_ms(started_at: str | None, ended_at: str | None) -> float | None:
 
 
 def _parse_iso_timestamp(value: str | None) -> datetime | None:
-    normalized = _string(value)
-    if normalized is None:
-        return None
-    if normalized.endswith("Z"):
-        normalized = f"{normalized[:-1]}+00:00"
     try:
-        parsed = datetime.fromisoformat(normalized)
-        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-    except (ValueError, OverflowError):
+        return _parse_timestamp(_string(value))
+    except OverflowError:
+        # Applying a UTC offset can cross datetime's year limits.
         return None
 
 

@@ -133,8 +133,7 @@ def test_trace_scalar_collection_timestamp_and_state_helpers() -> None:
     assert traces._first_string(None, "", " value ") == "value"
     assert traces._mapping_or_empty(None) == {}
     assert traces._mapping_or_empty({"a": 1}) == {"a": 1}
-    assert traces._json_object({"a": 1}) == {"a": 1}
-    assert traces._json_object("bad") == {}
+    assert traces._mapping_or_empty("bad") == {}
     assert traces._int_counts({"ok": 2, "bool": True, "bad": "x"}) == {"ok": 2, "bool": 1}
     assert traces._list_of_mappings([{"a": 1}, "bad"]) == [{"a": 1}]
     assert traces._list_of_mappings("bad") == []
@@ -1439,9 +1438,7 @@ def test_trace_span_matching_parent_edge_and_federation_alias_edges() -> None:
     assert index.match(producer, fallback_task_id="task").id == "message"
     edges = [traces.StudioTracePathEdge(id="existing", source="attempt", target="message", kind="span_child")]
     child = producer.model_copy(update={"parent_span_id": "missing"})
-    traces._attach_spans(
-        nodes=nodes, edges=edges, nodes_by_id={node.id: node for node in nodes}, spans=[child], task_id="task"
-    )
+    traces._attach_spans(nodes=nodes, edges=edges, spans=[child], task_id="task")
     assert len(edges) == 1
 
     capabilities = make_capability_document(supported_routes=[])
