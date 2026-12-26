@@ -7,18 +7,19 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
+from ._provider_http import _provider_errors, _query_validation_error
 from .federation import StudioFederationError, StudioFederationService, StudioTaskDetailResponse
 from .registry import (
     OutboundUrlPolicyError,
     PrometheusMetricsConfig,
-    ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     StudioOutboundUrlPolicy,
@@ -54,6 +55,12 @@ class StudioMetricGroup(StrEnum):
 
 
 _DEFAULT_GROUPS = tuple(StudioMetricGroup)
+_CONTAINER_RESOURCES = {
+    StudioMetricGroup.CPU_REQUESTS: ("cpu", "requests"),
+    StudioMetricGroup.CPU_LIMITS: ("cpu", "limits"),
+    StudioMetricGroup.MEMORY_REQUESTS: ("memory", "requests"),
+    StudioMetricGroup.MEMORY_LIMITS: ("memory", "limits"),
+}
 _TASK_APPROXIMATION_WARNING = (
     "Task-window Kubernetes pod/container metrics are approximate for long-running workers that process many tasks."
 )
@@ -225,16 +232,14 @@ class PrometheusMetricsProvider:
         outbound_policy: StudioOutboundUrlPolicy | None = None,
         profile_store: _ProfileStore | None = None,
     ) -> None:
-        normalized_path = query_path.strip() or "/api/v1/query_range"
-        if not normalized_path.startswith("/"):
-            normalized_path = f"/{normalized_path}"
-        normalized_instant_path = instant_query_path.strip() or "/api/v1/query"
-        if not normalized_instant_path.startswith("/"):
-            normalized_instant_path = f"/{normalized_instant_path}"
+        def normalize_path(value: str, default: str) -> str:
+            path = value.strip() or default
+            return path if path.startswith("/") else f"/{path}"
+
         self._profile_store = profile_store
         self._http_client = http_client
-        self._query_path = normalized_path
-        self._instant_query_path = normalized_instant_path
+        self._query_path = normalize_path(query_path, "/api/v1/query_range")
+        self._instant_query_path = normalize_path(instant_query_path, "/api/v1/query")
         self._outbound_policy = outbound_policy or StudioOutboundUrlPolicy()
 
     async def query_metrics(
@@ -460,28 +465,11 @@ class PrometheusMetricsProvider:
                 ),
                 query=query,
             )
-        if group == StudioMetricGroup.CPU_REQUESTS:
+        if group in _CONTAINER_RESOURCES:
+            resource, suffix = _CONTAINER_RESOURCES[group]
             return self._owned_pod_sum(
                 config,
-                f'kube_pod_container_resource_requests{{{container_selector},resource="cpu"}}',
-                query=query,
-            )
-        if group == StudioMetricGroup.CPU_LIMITS:
-            return self._owned_pod_sum(
-                config,
-                f'kube_pod_container_resource_limits{{{container_selector},resource="cpu"}}',
-                query=query,
-            )
-        if group == StudioMetricGroup.MEMORY_REQUESTS:
-            return self._owned_pod_sum(
-                config,
-                f'kube_pod_container_resource_requests{{{container_selector},resource="memory"}}',
-                query=query,
-            )
-        if group == StudioMetricGroup.MEMORY_LIMITS:
-            return self._owned_pod_sum(
-                config,
-                f'kube_pod_container_resource_limits{{{container_selector},resource="memory"}}',
+                f'kube_pod_container_resource_{suffix}{{{container_selector},resource="{resource}"}}',
                 query=query,
             )
         if group == StudioMetricGroup.RESTARTS:
@@ -501,7 +489,7 @@ class PrometheusMetricsProvider:
             )
         if group == StudioMetricGroup.POD_PHASE:
             group_labels = [config.pod_label, "phase"] if self._pod_series_requested(query) else ["phase"]
-            return self._owned_pod_sum_by(config, group_labels, f"kube_pod_status_phase{{{selector}}}", query=query)
+            return self._owned_pod_sum_by(config, group_labels, f"kube_pod_status_phase{{{selector}}}")
         if group == StudioMetricGroup.READINESS:
             return self._owned_pod_sum(
                 config,
@@ -692,15 +680,13 @@ class PrometheusMetricsProvider:
 
     def _owned_pod_sum(self, config: PrometheusMetricsConfig, expression: str, *, query: StudioMetricsQuery) -> str:
         group_labels = [config.pod_label] if self._pod_series_requested(query) else []
-        return self._owned_pod_sum_by(config, group_labels, expression, query=query)
+        return self._owned_pod_sum_by(config, group_labels, expression)
 
     def _owned_pod_sum_by(
         self,
         config: PrometheusMetricsConfig,
         group_labels: list[str],
         expression: str,
-        *,
-        query: StudioMetricsQuery,
     ) -> str:
         ownership = self._pod_ownership_selector(config)
         join = f"{expression} and on({config.namespace_label}, {config.pod_label}, uid) {ownership}"
@@ -797,12 +783,7 @@ class StudioMetricsQueryService:
         self._federation_service = federation_service
         self._availability = _ProviderAvailability("Prometheus")
 
-    async def query_service_metrics(self, service_id: str, query: StudioMetricsQuery) -> StudioMetricsResponse:
-        service = await self._registry_service.get_service(service_id)
-        return await self._query_metrics(service=service, query=query)
-
-    async def query_service_pods(self, service_id: str) -> StudioServicePodListResponse:
-        service = await self._registry_service.get_service(service_id)
+    def _resolve_provider(self, service: ServiceRecord) -> tuple[PrometheusMetricsConfig, StudioMetricsProvider]:
         config = service.metrics_config
         if config is None:
             raise StudioMetricsProviderNotConfiguredError(
@@ -813,6 +794,15 @@ class StudioMetricsQueryService:
             raise StudioMetricsConfigError(
                 f"Unsupported metrics provider '{config.provider}' for service '{service.service_id}'."
             )
+        return config, provider
+
+    async def query_service_metrics(self, service_id: str, query: StudioMetricsQuery) -> StudioMetricsResponse:
+        service = await self._registry_service.get_service(service_id)
+        return await self._query_metrics(service=service, query=query)
+
+    async def query_service_pods(self, service_id: str) -> StudioServicePodListResponse:
+        service = await self._registry_service.get_service(service_id)
+        config, provider = self._resolve_provider(service)
         return await self._availability.run(
             _provider_key(service.service_id, config),
             lambda: provider.query_service_pods(service=service, config=config),
@@ -831,8 +821,7 @@ class StudioMetricsQueryService:
                 _provider_key(service.service_id, service.metrics_config), StudioMetricsProviderError
             )
         scoped_query, warnings = await self._with_task_window(service_id, task_id.strip(), query)
-        if _TASK_APPROXIMATION_WARNING not in warnings:
-            warnings.insert(0, _TASK_APPROXIMATION_WARNING)
+        warnings.insert(0, _TASK_APPROXIMATION_WARNING)
         return await self._query_metrics(
             service=service,
             query=scoped_query,
@@ -850,16 +839,7 @@ class StudioMetricsQueryService:
         approximate: bool = False,
         warnings: list[str] | None = None,
     ) -> StudioMetricsResponse:
-        config = service.metrics_config
-        if config is None:
-            raise StudioMetricsProviderNotConfiguredError(
-                f"Service '{service.service_id}' does not have metrics_config."
-            )
-        provider = self._providers.get(config.provider)
-        if provider is None:
-            raise StudioMetricsConfigError(
-                f"Unsupported metrics provider '{config.provider}' for service '{service.service_id}'."
-            )
+        config, provider = self._resolve_provider(service)
         return await self._availability.run(
             _provider_key(service.service_id, config),
             lambda: provider.query_metrics(
@@ -991,15 +971,21 @@ def create_studio_metrics_router(
     prefix: str = "/studio",
 ) -> APIRouter:
     router = APIRouter()
+    provider_errors = partial(
+        _provider_errors,
+        not_configured=StudioMetricsProviderNotConfiguredError,
+        invalid=StudioMetricsConfigError,
+        unavailable=StudioMetricsProviderError,
+    )
 
     def _build_query(
         *,
-        from_time: str | None,
-        to_time: str | None,
-        step: int | None,
-        group: list[StudioMetricGroup],
-        pod: str | None,
-        split_by_pod: bool,
+        from_time: str | None = Query(default=None, alias="from"),
+        to_time: str | None = Query(default=None, alias="to"),
+        step: int | None = Query(default=None, ge=5, le=3600),
+        group: list[StudioMetricGroup] = Query(default_factory=list),  # noqa: B008
+        pod: str | None = None,
+        split_by_pod: bool = False,
     ) -> StudioMetricsQuery:
         try:
             return StudioMetricsQuery.model_validate(
@@ -1013,86 +999,29 @@ def create_studio_metrics_router(
                 }
             )
         except ValidationError as exc:
-            sanitized_errors: list[dict[str, Any]] = []
-            for item in exc.errors(include_url=False):
-                normalized = dict(item)
-                context = normalized.get("ctx")
-                if isinstance(context, dict) and "error" in context:
-                    normalized["ctx"] = {**context, "error": str(context["error"])}
-                sanitized_errors.append(normalized)
-            raise HTTPException(status_code=422, detail=sanitized_errors) from exc
+            raise _query_validation_error(exc) from exc
 
     @router.get(f"{prefix}/services/{{service_id}}/metrics", response_model=StudioMetricsResponse)
     async def service_metrics(
         service_id: str,
-        from_time: str | None = Query(default=None, alias="from"),
-        to_time: str | None = Query(default=None, alias="to"),
-        step: int | None = Query(default=None, ge=5, le=3600),
-        group: list[StudioMetricGroup] = Query(default_factory=list),  # noqa: B008
-        pod: str | None = None,
-        split_by_pod: bool = False,
+        request_query: StudioMetricsQuery = Depends(_build_query),  # noqa: B008
     ) -> StudioMetricsResponse:
-        request_query = _build_query(
-            from_time=from_time,
-            to_time=to_time,
-            step=step,
-            group=group,
-            pod=pod,
-            split_by_pod=split_by_pod,
-        )
-        try:
+        with provider_errors():
             return await metrics_query_service.query_service_metrics(service_id, request_query)
-        except ServiceNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except StudioMetricsProviderNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except StudioMetricsConfigError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except StudioMetricsProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @router.get(f"{prefix}/services/{{service_id}}/pods", response_model=StudioServicePodListResponse)
     async def service_pods(service_id: str) -> StudioServicePodListResponse:
-        try:
+        with provider_errors():
             return await metrics_query_service.query_service_pods(service_id)
-        except ServiceNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except StudioMetricsProviderNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except StudioMetricsConfigError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except StudioMetricsProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @router.get(f"{prefix}/tasks/{{service_id}}/{{task_id}}/metrics", response_model=StudioMetricsResponse)
     async def task_metrics(
         service_id: str,
         task_id: str,
-        from_time: str | None = Query(default=None, alias="from"),
-        to_time: str | None = Query(default=None, alias="to"),
-        step: int | None = Query(default=None, ge=5, le=3600),
-        group: list[StudioMetricGroup] = Query(default_factory=list),  # noqa: B008
-        pod: str | None = None,
-        split_by_pod: bool = False,
+        request_query: StudioMetricsQuery = Depends(_build_query),  # noqa: B008
     ) -> StudioMetricsResponse:
-        request_query = _build_query(
-            from_time=from_time,
-            to_time=to_time,
-            step=step,
-            group=group,
-            pod=pod,
-            split_by_pod=split_by_pod,
-        )
-        try:
+        with provider_errors():
             return await metrics_query_service.query_task_metrics(service_id, task_id, request_query)
-        except ServiceNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except StudioMetricsProviderNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except StudioMetricsConfigError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except StudioMetricsProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return router
 

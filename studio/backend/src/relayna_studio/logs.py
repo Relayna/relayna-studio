@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from string import Formatter
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -10,10 +11,10 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._provider_availability import _is_query_rejection, _provider_key, _ProviderAvailability
+from ._provider_http import _provider_errors, _query_validation_error
 from .registry import (
     LokiLogConfig,
     OutboundUrlPolicyError,
-    ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     StudioOutboundUrlPolicy,
@@ -463,6 +464,12 @@ def create_studio_logs_router(
     prefix: str = "/studio",
 ) -> APIRouter:
     router = APIRouter()
+    provider_errors = partial(
+        _provider_errors,
+        not_configured=StudioLogProviderNotConfiguredError,
+        invalid=StudioLogConfigError,
+        unavailable=StudioLogProviderError,
+    )
 
     def _build_query(
         *,
@@ -491,14 +498,7 @@ def create_studio_logs_router(
                 limit=limit,
             )
         except ValidationError as exc:
-            sanitized_errors: list[dict[str, Any]] = []
-            for item in exc.errors(include_url=False):
-                normalized = dict(item)
-                context = normalized.get("ctx")
-                if isinstance(context, dict) and "error" in context:
-                    normalized["ctx"] = {**context, "error": str(context["error"])}
-                sanitized_errors.append(normalized)
-            raise HTTPException(status_code=422, detail=sanitized_errors) from exc
+            raise _query_validation_error(exc) from exc
 
     @router.get(f"{prefix}/services/{{service_id}}/logs", response_model=StudioLogListResponse)
     async def service_logs(
@@ -526,16 +526,8 @@ def create_studio_logs_router(
             to_time=to_time,
             limit=limit,
         )
-        try:
+        with provider_errors():
             return await log_query_service.query_service_logs(service_id, request_query)
-        except ServiceNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except StudioLogProviderNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except StudioLogConfigError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except StudioLogProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @router.get(f"{prefix}/tasks/{{service_id}}/{{task_id}}/logs", response_model=StudioLogListResponse)
     async def task_logs(
@@ -563,16 +555,8 @@ def create_studio_logs_router(
             to_time=to_time,
             limit=limit,
         )
-        try:
+        with provider_errors():
             return await log_query_service.query_task_logs(service_id, task_id, request_query)
-        except ServiceNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except StudioLogProviderNotConfiguredError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except StudioLogConfigError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except StudioLogProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return router
 
