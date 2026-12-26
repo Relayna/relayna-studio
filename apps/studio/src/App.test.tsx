@@ -140,7 +140,7 @@ function buildMockService(): MockServiceRecord {
     tags: ["core", "money"],
     auth_mode: "internal_network",
     status: "registered",
-    capabilities: { supported_routes: ["status.latest", "workflow.topology", "broker.dlq.messages", "failed_tasks.investigate", "failed_tasks.uninvestigate", "failed_tasks.retry", "failed_tasks.delete"] },
+    capabilities: { supported_routes: ["status.latest", "workflow.topology", "broker.dlq.messages", "failed_tasks.detail", "failed_tasks.investigate", "failed_tasks.uninvestigate", "failed_tasks.retry", "failed_tasks.delete"] },
     last_seen_at: "2026-04-08T12:00:00Z",
     health: {
       service_id: "payments-api",

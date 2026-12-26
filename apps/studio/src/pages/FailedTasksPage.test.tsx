@@ -16,13 +16,14 @@ const auth = { isAdmin: true, user: { email: "admin@example.test" } };
 vi.mock("../auth-context", () => ({
   useStudioAuth: () => auth,
 }));
+const payments = {
+  service_id: "payments", environment: "prod", status: "healthy", auth_mode: "internal_network",
+  capabilities: { supported_routes: ["failed_tasks.detail", "failed_tasks.investigate", "failed_tasks.retry", "failed_tasks.delete"] },
+};
 vi.mock("../services-context", () => ({
   useStudioServices: () => ({
-    services: [{ service_id: "payments", environment: "prod", status: "healthy" }],
-    servicesById: new Map([["payments", {
-      environment: "prod",
-      capabilities: { supported_routes: ["failed_tasks.investigate", "failed_tasks.retry", "failed_tasks.delete"] },
-    }]]),
+    services: [payments],
+    servicesById: new Map([["payments", payments]]),
   }),
 }));
 
@@ -43,6 +44,7 @@ const apply = () => fireEvent.click(screen.getByRole("button", { name: "Apply Fi
 
 afterEach(() => {
   auth.isAdmin = true;
+  payments.status = "healthy";
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -80,6 +82,20 @@ describe("Failed task identity", () => {
       expect(second).toHaveFocus();
       expect(second).toHaveAttribute("aria-pressed", "false");
     }
+  });
+
+  it("blocks recovery when a service is missing or becomes disabled after selection", async () => {
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A"), { ...failure("B"), service_id: "unknown" }] });
+    mount();
+    fireEvent.click(await screen.findByLabelText("Recover A"));
+    expect(screen.getByRole("button", { name: /Prepare recovery/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear recovery selection" }));
+    expect(screen.getByLabelText("Recover B")).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("Recover A"));
+    payments.status = "disabled";
+    fireEvent.change(screen.getByPlaceholderText("Task id"), { target: { value: "test" } });
+    expect(screen.getByLabelText("Recover A")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Prepare recovery/ })).toBeDisabled();
   });
 
   it("skips email settings for readonly users and distinguishes previews from complete payloads", async () => {

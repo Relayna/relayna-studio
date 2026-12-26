@@ -1,5 +1,6 @@
 import "./failed-tasks.css";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { supportsRecovery } from "../recovery-service";
 import { scopedResults } from "../scoped-results";
 import { useStudioServices } from "../services-context";
 import type { FormEvent } from "react";
@@ -225,6 +226,10 @@ function FailedTaskList({ environment }: { environment: string }) {
     await load(query);
   }
 
+  function canRecover(item: FailedTaskSummary) {
+    return supportsRecovery(services.servicesById.get(item.service_id), environment);
+  }
+
   const recoveryFlags = selected && services.servicesById.get(selected.service_id)?.capabilities?.feature_flags;
   const usesSpooltailRecovery = Array.isArray(recoveryFlags) && recoveryFlags.includes("spooltail.recovery.v1");
 
@@ -396,7 +401,7 @@ function FailedTaskList({ environment }: { environment: string }) {
         {readErrors.length ? <NoticeBanner tone="error"><strong>{unavailable ? "Failed tasks unavailable" : "Partial results"}</strong><ul>{readErrors.map((message) => <li key={message}>{message}</li>)}</ul><button type="button" style={secondaryButtonStyle} disabled={loading || pending} onClick={() => void load(appliedQuery.current)}>Retry service reads</button></NoticeBanner> : null}
         {!loading && !items.length && !unavailable ? <p style={mutedTextStyle}>{nextCursor ? "No matches on this page in the selected scope. Continue to the next page." : "No failed tasks matched the current filters."}</p> : null}
         {isAdmin && checkedFailures.length > 0 ? <button type="button" style={secondaryButtonStyle} disabled={pending} onClick={() => void reviewSelected()}>Mark selected investigated ({checkedFailures.length}/20)</button> : null}
-        {isAdmin && recoveryItems.length > 0 ? <div className="studio-action-row"><button type="button" style={primaryButtonStyle} disabled={pending} onClick={() => navigate(`/recovery${environment ? `?environment=${encodeURIComponent(environment)}` : ""}`, { state: { recovery: { service_id: recoveryItems[0]?.service_id, failure_ids: recoveryItems.map((item) => item.failure_id) } } })}>Prepare recovery ({recoveryItems.length}/200)</button><button type="button" style={secondaryButtonStyle} onClick={() => setRecoveryItems([])}>Clear recovery selection</button><span className="studio-inline-meta">Recovery selection pins one service and environment.</span></div> : null}
+        {isAdmin && recoveryItems.length > 0 ? <div className="studio-action-row"><button type="button" style={primaryButtonStyle} disabled={pending || !recoveryItems.every(canRecover)} onClick={() => navigate(`/recovery${environment ? `?environment=${encodeURIComponent(environment)}` : ""}`, { state: { recovery: { service_id: recoveryItems[0]?.service_id, failure_ids: recoveryItems.map((item) => item.failure_id) } } })}>Prepare recovery ({recoveryItems.length}/200)</button><button type="button" style={secondaryButtonStyle} onClick={() => setRecoveryItems([])}>Clear recovery selection</button><span className="studio-inline-meta">Recovery selection pins one service and environment.</span></div> : null}
       </SectionCard>
 
       <div className={selected || detailLoading ? "failure-workspace failure-workspace--open" : "failure-workspace"}>
@@ -430,7 +435,20 @@ function FailedTaskList({ environment }: { environment: string }) {
                 </button>
               </div>
               {isAdmin ? <div className="studio-action-row">
-                <label className="studio-inline-meta"><input type="checkbox" aria-label={`Recover ${item.failure_id}`} checked={recoveryItems.some((entry) => entry.failure_id === item.failure_id && entry.service_id === item.service_id)} disabled={pending || recoveryItems.length >= 200 && !recoveryItems.some((entry) => entry.failure_id === item.failure_id) || Boolean(recoveryItems.length && recoveryItems[0]?.service_id !== item.service_id)} onChange={(event) => setRecoveryItems((current) => event.target.checked ? [...current, item] : current.filter((entry) => entry.failure_id !== item.failure_id))} /> Include in recovery plan</label>
+                <label className="studio-inline-meta">
+                  <input
+                    type="checkbox"
+                    aria-label={`Recover ${item.failure_id}`}
+                    checked={recoveryItems.some((entry) => sameFailure(entry, item))}
+                    disabled={pending || !canRecover(item) ||
+                      (recoveryItems.length >= 200 && !recoveryItems.some((entry) => sameFailure(entry, item))) ||
+                      Boolean(recoveryItems.length && recoveryItems[0].service_id !== item.service_id)}
+                    onChange={(event) => {
+                      const checked = event.target.checked;
+                      setRecoveryItems((current) => checked ? [...current, item] : current.filter((entry) => !sameFailure(entry, item)));
+                    }}
+                  /> Include in recovery plan
+                </label>
                 <label className="studio-inline-meta">
                   <input
                     type="checkbox"
