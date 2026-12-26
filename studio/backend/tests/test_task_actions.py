@@ -234,6 +234,24 @@ async def test_deny_without_role_grant_audit_or_fresh_evidence(actions):
 
 
 @pytest.mark.asyncio
+async def test_only_offer_actions_for_confirmable_event_ids(actions):
+    a = actions
+    a.event["event_id"] = "x" * 513
+    assert (await a.api.get(a.path)).json() == {}
+    assert (await a.api.post(a.path, json=a.body | {"event_id": a.event["event_id"]})).status_code == 422
+    assert (await a.api.post(a.path, json=a.body)).status_code == 409
+    assert not a.sent
+
+    a.event["event_id"] = "x" * 512
+    preview = (await a.api.get(a.path)).json()
+    assert "cancel" in preview["actions"]
+    assert (
+        await a.api.post(a.path, json=a.body | {"action": "cancel", "event_id": preview["event_id"]})
+    ).status_code == 202
+    assert len(a.sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_controls_require_both_advertised_capability_and_matching_snapshot(actions):
     a = actions
     a.doc["feature_flags"].remove("relayna.cancel.v1")
