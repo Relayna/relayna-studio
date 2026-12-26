@@ -6,7 +6,7 @@ import { usePortableUpdates } from "../portable-updates";
 import { TaskActions } from "../task-actions";
 import { InteractionTimeline } from "../interaction-timeline";
 import { serviceProfile } from "../conversation-capability";
-import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, normalizeStatusValue, TASK_TERMINAL_STATUSES } from "../task-history";
+import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, normalizeStatusValue, parseTimestamp, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -45,6 +45,11 @@ import type {
   StudioTraceSpan,
 } from "../types";
 
+import {
+  describeWindow, formatMetricValue, isInWindow as isInTimeWindow, isoToLocalDateTime,
+  localDateTimeToIso, metricLabel, metricLatestValue, resolveWindow,
+} from "../telemetry";
+export { formatMetricValue, isInTimeWindow, isoToLocalDateTime, localDateTimeToIso, metricLabel, metricLatestValue };
 export { extractRecordTimestamp, normalizeStatusValue, parseTimestamp } from "../task-history";
 
 const GraphSurface = lazy(() =>
@@ -64,7 +69,7 @@ const TASK_FAILURE_STATUSES = new Set([
 ]);
 
 export type TaskLogWindowMode = "auto" | "15m" | "1h" | "24h" | "manual";
-export type TaskLogWindow = { from: string; to: string };
+export type { TimeWindow as TaskLogWindow } from "../telemetry";
 
 const traceStatePalette: Record<string, { background: string; border: string; color: string }> = {
   dead_lettered: { background: "var(--rn-color-error-surface)", border: "var(--rn-color-error)", color: "var(--rn-color-error)" },
@@ -76,39 +81,11 @@ const traceStatePalette: Record<string, { background: string; border: string; co
   unknown: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
 };
 
-export function isoToLocalDateTime(value: string) {
-  if (!value.trim()) {
-    return "";
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-  const offsetMs = date.getTimezoneOffset() * 60 * 1000;
-  return new Date(date.getTime() - offsetMs).toISOString().slice(0, 16);
-}
-
-export function localDateTimeToIso(value: string) {
-  if (!value.trim()) {
-    return "";
-  }
-  const timestamp = new Date(value).getTime();
-  if (Number.isNaN(timestamp)) {
-    return "";
-  }
-  return new Date(timestamp).toISOString();
-}
-
 export function resolveQuickTaskLogWindow(mode: TaskLogWindowMode) {
   if (mode === "auto" || mode === "manual") {
     return null;
   }
-  const now = Date.now();
-  const durationMs = mode === "15m" ? 15 * 60 * 1000 : mode === "1h" ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
-  return {
-    from: new Date(now - durationMs).toISOString(),
-    to: new Date(now).toISOString(),
-  };
+  return resolveWindow(mode, "", "");
 }
 
 export function describeTaskLogWindow(mode: TaskLogWindowMode, from: string, to: string, warning?: string | null) {
@@ -123,93 +100,12 @@ export function describeTaskLogWindow(mode: TaskLogWindowMode, from: string, to:
   if (mode === "manual") {
     return "Custom range is active. Use local date and time fields; empty bounds stay unbounded.";
   }
-  const label = mode === "15m" ? "15 minutes" : mode === "1h" ? "1 hour" : "24 hours";
-  return `Quick window: last ${label} (${from ? new Date(from).toLocaleString() : "unbounded"} to ${
-    to ? new Date(to).toLocaleString() : "unbounded"
-  }).`;
+  return describeWindow(mode, from, to);
 }
 
 export function describeTaskMetricWindow(mode: TaskLogWindowMode, from: string, to: string, warning?: string | null) {
   const description = describeTaskLogWindow(mode, from, to, warning);
   return description.startsWith("Auto window:") ? description.replace("Auto window:", "Metrics auto window:") : description;
-}
-
-export function isInTimeWindow(value: string, window: TaskLogWindow) {
-  if (!value.trim()) {
-    return true;
-  }
-  const timestamp = new Date(value).getTime();
-  if (Number.isNaN(timestamp)) {
-    return true;
-  }
-  if (window.from) {
-    const fromTimestamp = new Date(window.from).getTime();
-    if (!Number.isNaN(fromTimestamp) && timestamp < fromTimestamp) {
-      return false;
-    }
-  }
-  if (window.to) {
-    const toTimestamp = new Date(window.to).getTime();
-    if (!Number.isNaN(toTimestamp) && timestamp > toTimestamp) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function metricLabel(value: string) {
-  return value
-    .split("_")
-    .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
-export function formatMetricValue(value: number | null | undefined, unit: string) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return "n/a";
-  }
-  if (unit === "bytes") {
-    if (Math.abs(value) >= 1024 * 1024 * 1024) {
-      return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-    }
-    if (Math.abs(value) >= 1024 * 1024) {
-      return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
-    }
-    return `${value.toFixed(0)} B`;
-  }
-  if (unit === "bytes_per_second") {
-    return `${(value / 1024).toFixed(2)} KiB/s`;
-  }
-  if (unit === "cores") {
-    return `${value.toFixed(3)} cores`;
-  }
-  if (unit === "per_second") {
-    return `${value.toFixed(3)}/s`;
-  }
-  if (unit === "seconds") {
-    return `${value.toFixed(3)}s`;
-  }
-  if (unit === "unix_seconds") {
-    return value > 0 ? formatTimestamp(new Date(value * 1000).toISOString()) : "n/a";
-  }
-  return Number.isInteger(value) ? String(value) : value.toFixed(2);
-}
-
-export function metricLatestValue(metrics: StudioMetricsResponse | null, metric: string) {
-  const matchingSeries = metrics?.series.filter((item) => item.metric === metric && item.points.length) || [];
-  let unit = "";
-  let total = 0;
-  let hasValue = false;
-  for (const series of matchingSeries) {
-    const point = series.points[series.points.length - 1];
-    if (point.value === null || point.value === undefined || Number.isNaN(point.value)) {
-      continue;
-    }
-    unit ||= series.unit;
-    total += point.value;
-    hasValue = true;
-  }
-  return formatMetricValue(hasValue ? total : null, unit);
 }
 
 export function extractTaskResourceDelta(taskDetail: StudioTaskDetail | null) {
@@ -308,11 +204,7 @@ export function traceNodePalette(state: string | null | undefined) {
 }
 
 export function timestampMs(value: string | null | undefined) {
-  if (!value) {
-    return null;
-  }
-  const parsed = new Date(value).getTime();
-  return Number.isNaN(parsed) ? null : parsed;
+  return parseTimestamp(value)?.getTime() ?? null;
 }
 
 export function traceNodeOffset(node: StudioTracePathNode, path: StudioTracePathResponse) {
@@ -595,6 +487,56 @@ function TracePathExplorer({
   );
 }
 
+function TaskWindowFields({ kind, mode, from, to, onChange }: {
+  kind: "log" | "metrics";
+  mode: TaskLogWindowMode;
+  from: string;
+  to: string;
+  onChange: (mode: TaskLogWindowMode, from: string, to: string) => void;
+}) {
+  return (
+    <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
+      <label className="studio-filter-field">
+        <span>{kind === "log" ? "Log" : "Metrics"} Window</span>
+        <select
+          aria-label={`Task ${kind} window mode`}
+          value={mode}
+          onChange={(event) => onChange(event.target.value as TaskLogWindowMode, from, to)}
+          style={inputStyle}
+        >
+          <option value="auto">Auto task window</option>
+          <option value="15m">Last 15 minutes</option>
+          <option value="1h">Last hour</option>
+          <option value="24h">Last 24 hours</option>
+          <option value="manual">Custom range</option>
+        </select>
+      </label>
+      <label className="studio-filter-field">
+        <span>From (local time)</span>
+        <input
+          aria-label={`Task ${kind} from`}
+          type="datetime-local"
+          value={from}
+          onChange={(event) => onChange("manual", event.target.value, to)}
+          disabled={mode !== "manual"}
+          style={inputStyle}
+        />
+      </label>
+      <label className="studio-filter-field">
+        <span>To (local time)</span>
+        <input
+          aria-label={`Task ${kind} to`}
+          type="datetime-local"
+          value={to}
+          onChange={(event) => onChange("manual", from, event.target.value)}
+          disabled={mode !== "manual"}
+          style={inputStyle}
+        />
+      </label>
+    </div>
+  );
+}
+
 export function TaskDetailPage() {
   const workspaceView = useWorkspaceView();
   const { serviceId = "", taskId = "" } = useParams();
@@ -708,48 +650,19 @@ export function TaskDetailPage() {
     mode: TaskLogWindowMode,
     manualFrom: string,
     manualTo: string,
-    { refreshAutoNow = false }: { refreshAutoNow?: boolean } = {},
+    { refreshAutoNow = false, autoNow = taskLogAutoNow }: { refreshAutoNow?: boolean; autoNow?: string } = {},
   ) {
-    const quickWindow = resolveQuickTaskLogWindow(mode);
-    if (mode === "manual") {
-      return {
-        from: localDateTimeToIso(manualFrom),
-        to: localDateTimeToIso(manualTo),
-      };
-    }
-    if (quickWindow) {
-      return {
-        from: quickWindow.from,
-        to: quickWindow.to,
-      };
-    }
-    const autoNow = refreshAutoNow ? new Date().toISOString() : taskLogAutoNow;
+    if (mode !== "auto") return resolveWindow(mode, manualFrom, manualTo);
     if (refreshAutoNow) {
+      autoNow = new Date().toISOString();
       setTaskLogAutoNow(autoNow);
     }
     const window = taskDetail ? deriveTaskLogWindow(taskDetail, taskTimeline, autoNow) : null;
-    return {
-      from: window?.from || "",
-      to: window?.to || "",
-    };
+    return { from: window?.from || "", to: window?.to || "" };
   }
 
   function getTaskMetricWindowForMode(mode: TaskLogWindowMode, manualFrom: string, manualTo: string) {
-    const quickWindow = resolveQuickTaskLogWindow(mode);
-    if (mode === "manual") {
-      return {
-        from: localDateTimeToIso(manualFrom),
-        to: localDateTimeToIso(manualTo),
-      };
-    }
-    if (quickWindow) {
-      return quickWindow;
-    }
-    const window = taskDetail ? deriveTaskLogWindow(taskDetail, taskTimeline, new Date().toISOString()) : null;
-    return {
-      from: window?.from || "",
-      to: window?.to || "",
-    };
+    return getTaskLogWindowForMode(mode, manualFrom, manualTo, { autoNow: new Date().toISOString() });
   }
 
   useEffect(() => {
@@ -1313,12 +1226,10 @@ export function TaskDetailPage() {
 
                 <details onToggle={(event) => { if (event.currentTarget.open && !taskLogs && taskDetail.service.log_config) { void loadTaskLogs(taskDetail.service_id, taskDetail.task_id, taskDetail.task_ref.correlation_id || null, getTaskLogWindow()); } }}><summary>Task Logs</summary><p style={mutedTextStyle}><Link to="?view=monitor&layout=logs">Open full logs workspace</Link></p>{taskDetail.service.log_config ? <SectionCard title="Task Logs" action={
                   <button
-                    disabled={!taskDetail.service.log_config}
                     type="button"
                     onClick={() =>
-                      void loadTaskLogs(taskDetail.service_id, taskDetail.task_id, taskDetail.task_ref.correlation_id || null, {
-                        ...getTaskLogWindow({ refreshAutoNow: true }),
-                      })
+                      void loadTaskLogs(taskDetail.service_id, taskDetail.task_id, taskDetail.task_ref.correlation_id || null,
+                        getTaskLogWindow({ refreshAutoNow: true }))
                     }
                     style={secondaryButtonStyle}
                   >
@@ -1378,94 +1289,18 @@ export function TaskDetailPage() {
                       ))}
                     </datalist>
                   ) : null}
-                  <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
-                    <label className="studio-filter-field">
-                      <span>Log Window</span>
-                      <select
-                        aria-label="Task log window mode"
-                        value={taskLogWindowMode}
-                        onChange={(event) => {
-                          const nextMode = event.target.value as TaskLogWindowMode;
-                          let nextManualFrom = taskLogManualFrom;
-                          let nextManualTo = taskLogManualTo;
-                          if (nextMode === "manual") {
-                            nextManualFrom = isoToLocalDateTime(activeTaskLogFrom);
-                            nextManualTo = isoToLocalDateTime(activeTaskLogTo);
-                            setTaskLogManualFrom(nextManualFrom);
-                            setTaskLogManualTo(nextManualTo);
-                          }
-                          setTaskLogWindowMode(nextMode);
-                          if (taskDetail.service.log_config) {
-                            void loadTaskLogs(
-                              taskDetail.service_id,
-                              taskDetail.task_id,
-                              taskDetail.task_ref.correlation_id || null,
-                              getTaskLogWindowForMode(nextMode, nextManualFrom, nextManualTo),
-                            );
-                          }
-                        }}
-                        style={inputStyle}
-                      >
-                        <option value="auto">Auto task window</option>
-                        <option value="15m">Last 15 minutes</option>
-                        <option value="1h">Last hour</option>
-                        <option value="24h">Last 24 hours</option>
-                        <option value="manual">Custom range</option>
-                      </select>
-                    </label>
-                    <label className="studio-filter-field">
-                      <span>From (local time)</span>
-                      <input
-                        aria-label="Task log from"
-                        type="datetime-local"
-                        value={
-                          taskLogWindowMode === "manual"
-                            ? taskLogManualFrom
-                            : isoToLocalDateTime(activeTaskLogFrom)
-                        }
-                        onChange={(event) => {
-                          const nextFrom = event.target.value;
-                          setTaskLogManualFrom(nextFrom);
-                          if (taskDetail.service.log_config) {
-                            void loadTaskLogs(
-                              taskDetail.service_id,
-                              taskDetail.task_id,
-                              taskDetail.task_ref.correlation_id || null,
-                              getTaskLogWindowForMode("manual", nextFrom, taskLogManualTo),
-                            );
-                          }
-                        }}
-                        disabled={taskLogWindowMode !== "manual"}
-                        style={inputStyle}
-                      />
-                    </label>
-                    <label className="studio-filter-field">
-                      <span>To (local time)</span>
-                      <input
-                        aria-label="Task log to"
-                        type="datetime-local"
-                        value={
-                          taskLogWindowMode === "manual"
-                            ? taskLogManualTo
-                            : isoToLocalDateTime(activeTaskLogTo)
-                        }
-                        onChange={(event) => {
-                          const nextTo = event.target.value;
-                          setTaskLogManualTo(nextTo);
-                          if (taskDetail.service.log_config) {
-                            void loadTaskLogs(
-                              taskDetail.service_id,
-                              taskDetail.task_id,
-                              taskDetail.task_ref.correlation_id || null,
-                              getTaskLogWindowForMode("manual", taskLogManualFrom, nextTo),
-                            );
-                          }
-                        }}
-                        disabled={taskLogWindowMode !== "manual"}
-                        style={inputStyle}
-                      />
-                    </label>
-                  </div>
+                  <TaskWindowFields
+                    kind="log"
+                    mode={taskLogWindowMode}
+                    from={taskLogWindowMode === "manual" ? taskLogManualFrom : isoToLocalDateTime(activeTaskLogFrom)}
+                    to={taskLogWindowMode === "manual" ? taskLogManualTo : isoToLocalDateTime(activeTaskLogTo)}
+                    onChange={(mode, from, to) => {
+                      setTaskLogWindowMode(mode);
+                      setTaskLogManualFrom(from);
+                      setTaskLogManualTo(to);
+                      void loadTaskLogs(serviceId, taskId, taskDetail.task_ref.correlation_id, getTaskLogWindowForMode(mode, from, to));
+                    }}
+                  />
                   <p style={mutedTextStyle}>
                     {describeTaskLogWindow(
                       taskLogWindowMode,
@@ -1519,7 +1354,6 @@ export function TaskDetailPage() {
 
                 <details onToggle={(event) => { if (event.currentTarget.open && !taskMetrics && taskDetail.service.metrics_config) { void loadTaskMetrics(taskDetail.service_id, taskDetail.task_id, getTaskMetricWindowForMode(taskMetricWindowMode, taskMetricManualFrom, taskMetricManualTo)); } }}><summary>Task Kubernetes Metrics</summary>{taskDetail.service.metrics_config ? <SectionCard title="Task Kubernetes Metrics" action={
                   <button
-                    disabled={!taskDetail.service.metrics_config}
                     type="button"
                     onClick={() =>
                       void loadTaskMetrics(
@@ -1537,91 +1371,18 @@ export function TaskDetailPage() {
                   <NoticeBanner>
                     Task metrics are pod/container metrics over the task lifecycle window. They are approximate for long-running workers that process multiple tasks.
                   </NoticeBanner>
-                  <div className="studio-log-filter-grid studio-log-window-grid" style={{ marginTop: 12 }}>
-                    <label className="studio-filter-field">
-                      <span>Metrics Window</span>
-                      <select
-                        aria-label="Task metrics window mode"
-                        value={taskMetricWindowMode}
-                        onChange={(event) => {
-                          const nextMode = event.target.value as TaskLogWindowMode;
-                          let nextManualFrom = taskMetricManualFrom;
-                          let nextManualTo = taskMetricManualTo;
-                          if (nextMode === "manual") {
-                            nextManualFrom = isoToLocalDateTime(activeTaskMetricFrom);
-                            nextManualTo = isoToLocalDateTime(activeTaskMetricTo);
-                            setTaskMetricManualFrom(nextManualFrom);
-                            setTaskMetricManualTo(nextManualTo);
-                          }
-                          setTaskMetricWindowMode(nextMode);
-                          if (taskDetail.service.metrics_config) {
-                            void loadTaskMetrics(
-                              taskDetail.service_id,
-                              taskDetail.task_id,
-                              getTaskMetricWindowForMode(nextMode, nextManualFrom, nextManualTo),
-                            );
-                          }
-                        }}
-                        style={inputStyle}
-                      >
-                        <option value="auto">Auto task window</option>
-                        <option value="15m">Last 15 minutes</option>
-                        <option value="1h">Last hour</option>
-                        <option value="24h">Last 24 hours</option>
-                        <option value="manual">Custom range</option>
-                      </select>
-                    </label>
-                    <label className="studio-filter-field">
-                      <span>From (local time)</span>
-                      <input
-                        aria-label="Task metrics from"
-                        type="datetime-local"
-                        value={
-                          taskMetricWindowMode === "manual"
-                            ? taskMetricManualFrom
-                            : isoToLocalDateTime(activeTaskMetricFrom)
-                        }
-                        onChange={(event) => {
-                          const nextFrom = event.target.value;
-                          setTaskMetricManualFrom(nextFrom);
-                          if (taskDetail.service.metrics_config) {
-                            void loadTaskMetrics(
-                              taskDetail.service_id,
-                              taskDetail.task_id,
-                              getTaskMetricWindowForMode("manual", nextFrom, taskMetricManualTo),
-                            );
-                          }
-                        }}
-                        disabled={taskMetricWindowMode !== "manual"}
-                        style={inputStyle}
-                      />
-                    </label>
-                    <label className="studio-filter-field">
-                      <span>To (local time)</span>
-                      <input
-                        aria-label="Task metrics to"
-                        type="datetime-local"
-                        value={
-                          taskMetricWindowMode === "manual"
-                            ? taskMetricManualTo
-                            : isoToLocalDateTime(activeTaskMetricTo)
-                        }
-                        onChange={(event) => {
-                          const nextTo = event.target.value;
-                          setTaskMetricManualTo(nextTo);
-                          if (taskDetail.service.metrics_config) {
-                            void loadTaskMetrics(
-                              taskDetail.service_id,
-                              taskDetail.task_id,
-                              getTaskMetricWindowForMode("manual", taskMetricManualFrom, nextTo),
-                            );
-                          }
-                        }}
-                        disabled={taskMetricWindowMode !== "manual"}
-                        style={inputStyle}
-                      />
-                    </label>
-                  </div>
+                  <TaskWindowFields
+                    kind="metrics"
+                    mode={taskMetricWindowMode}
+                    from={taskMetricWindowMode === "manual" ? taskMetricManualFrom : isoToLocalDateTime(activeTaskMetricFrom)}
+                    to={taskMetricWindowMode === "manual" ? taskMetricManualTo : isoToLocalDateTime(activeTaskMetricTo)}
+                    onChange={(mode, from, to) => {
+                      setTaskMetricWindowMode(mode);
+                      setTaskMetricManualFrom(from);
+                      setTaskMetricManualTo(to);
+                      void loadTaskMetrics(serviceId, taskId, getTaskMetricWindowForMode(mode, from, to));
+                    }}
+                  />
                   <p style={mutedTextStyle}>
                     {describeTaskMetricWindow(taskMetricWindowMode, activeTaskMetricFrom, activeTaskMetricTo, derivedTaskLogWindow?.warning)}
                   </p>
