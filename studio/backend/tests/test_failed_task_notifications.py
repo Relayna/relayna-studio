@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, call, patch
 
@@ -176,7 +177,7 @@ async def test_failed_task_notification_indexes_pending_once_and_keeps_first_see
     other_service = {**pending, "service_id": "orders-api"}
     history = AsyncMock()
     history.load_pending.return_value = {"started_at": "", "items": [pending]}
-    history.is_notified.side_effect = [False, False, True, False, False]
+    history.is_notified.side_effect = [False, False, True, False]
     service = make_notification_service(batch_wait_seconds=300)
     service.history_store = history
     service.federation_service = cast(
@@ -200,15 +201,14 @@ async def test_failed_task_notification_indexes_pending_once_and_keeps_first_see
         assert await service.notify_new_failed_tasks() == 0
 
     assert history.is_notified.await_args_list == [
-        call("payments-api", "failure-2"),
         call("payments-api", "failure-1"),
+        call("payments-api", "failure-2"),
         call("orders-api", "sent"),
         call("orders-api", "failure-1"),
-        call("payments-api", "failure-2"),
     ]
     history.save_pending.assert_awaited_once()
     assert history.save_pending.await_args.args[0]["items"] == [pending, second, other_service]
-    assert key.call_count <= 5  # One pending item and four undelivered candidates.
+    assert key.call_count <= 6  # One pending item and five candidates across both pages.
 
 
 @pytest.mark.asyncio
@@ -263,6 +263,39 @@ async def test_failed_task_notification_retries_when_email_send_fails() -> None:
     assert await service.notify_new_failed_tasks() == 1
     assert "studio:failed_task_email:pending" not in redis.values
     assert await service.notify_new_failed_tasks() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [0, 60])
+async def test_restart_retries_only_unmarked_items_even_if_missing_from_scan(wait: int) -> None:
+    client = RecordingEmailClient()
+    service = make_notification_service(email_client=client, batch_wait_seconds=wait)
+    sent = failed_task_item()
+    retry = {**sent, "failure_id": "retry"}
+    await service._save_pending_batch({"started_at": "2000-01-01T00:00:00Z", "items": [sent, retry]})
+    await service._mark_notified("payments-api", "failure-1")
+
+    assert await service.notify_new_failed_tasks() == 1
+    assert len(client.sent) == 1
+    assert "Failure ID: retry" in str(client.sent[0]["body"])
+    assert "Failure ID: failure-1" not in str(client.sent[0]["body"])
+    assert await service._is_notified("payments-api", "retry")
+    assert (await service._load_pending_batch())["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_repaired_batch_start_survives_poll_until_deadline() -> None:
+    service = make_notification_service(batch_wait_seconds=60)
+    await service._save_pending_batch({"started_at": "bad", "items": [failed_task_item()]})
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with patch.object(failed_task_notifications, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = start
+        assert await service.notify_new_failed_tasks() == 0
+        assert (await service._load_pending_batch())["started_at"] == start.isoformat()
+        clock.now.return_value = start + timedelta(seconds=59)
+        assert await service.notify_new_failed_tasks() == 0
+        clock.now.return_value = start + timedelta(seconds=60)
+        assert await service.notify_new_failed_tasks() == 1
 
 
 @pytest.mark.asyncio

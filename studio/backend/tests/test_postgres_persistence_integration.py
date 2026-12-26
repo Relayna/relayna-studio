@@ -716,6 +716,25 @@ async def test_postgres_search_bulk_loads_and_deletes_task_projections(database:
 
 
 @pytest.mark.asyncio
+async def test_notification_restart_drops_delivered_batch_before_new_wait_window(database, redis):
+    from test_failed_task_notifications import make_notification_service
+
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    delivered = {"service_id": "svc", "failure_id": "sent"}
+    await history.save_pending({"started_at": "2000-01-01T00:00:00Z", "items": [delivered]})
+    await history.mark_notified("svc", "sent", delivered)
+    service = make_notification_service(batch_wait_seconds=300)
+    service.history_store = history
+    service.redis = redis
+    service.email_client = AsyncMock()
+    assert await service.notify_new_failed_tasks() == 0
+    service.email_client.send.assert_not_awaited()
+    pending = await history.load_pending()
+    assert [item["failure_id"] for item in pending["items"]] == ["failure-1"]
+    assert datetime.fromisoformat(pending["started_at"]) > datetime.now(UTC) - timedelta(seconds=300)
+
+
+@pytest.mark.asyncio
 async def test_search_health_members_settings_notifications_and_coordination(
     database: StudioDatabase, redis: Redis
 ) -> None:

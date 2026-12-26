@@ -217,6 +217,17 @@ class FailedTaskEmailNotificationService:
 
     async def _notify_new_failed_tasks(self, settings: FailedTaskEmailRuntimeSettings) -> int:
         pending = await self._load_pending_batch()
+        # A crash can leave the batch in place after individual delivery markers commit.
+        if pending["items"]:
+            retries = []
+            for item in pending["items"]:
+                service_id = _string_field(item, "service_id")
+                failure_id = _string_field(item, "failure_id")
+                if service_id and failure_id and not await self._is_notified(service_id, failure_id):
+                    retries.append(item)
+            pending["items"] = retries
+            if not retries:
+                pending["started_at"] = _utc_now()
         await self._queue_new_items(pending)
         if not pending["items"]:
             await self._clear_pending_batch()
@@ -225,6 +236,7 @@ class FailedTaskEmailNotificationService:
             return await self._send_immediate_notifications(pending["items"])
         started_at = _parse_datetime(str(pending["started_at"]))
         if datetime.now(UTC) < started_at + timedelta(seconds=settings.batch_wait_seconds):
+            pending["started_at"] = started_at.isoformat()
             await self._save_pending_batch(pending)
             return 0
         return await self._send_batch_notification(pending["items"])
@@ -232,18 +244,16 @@ class FailedTaskEmailNotificationService:
     async def _queue_new_items(self, pending: dict[str, Any]) -> None:
         pending_keys: set[str] | None = None
         for item in await self._list_unreviewed_failed_task_items():
-            if not isinstance(item, dict):
-                continue
             service_id = _string_field(item, "service_id")
             failure_id = _string_field(item, "failure_id")
             if not service_id or not failure_id:
-                continue
-            if await self._is_notified(service_id, failure_id):
                 continue
             if pending_keys is None:
                 pending_keys = {_item_key(existing) for existing in pending["items"]}
             key = _item_key(item)
             if key in pending_keys:
+                continue
+            if await self._is_notified(service_id, failure_id):
                 continue
             if not pending.get("started_at"):
                 pending["started_at"] = _utc_now()
@@ -318,7 +328,7 @@ class FailedTaskEmailNotificationService:
                 limit=self.config.scan_limit,
             )
             items.extend(item for item in payload.get("items", []) if isinstance(item, dict))
-            next_cursor = _string_payload_field(payload, "next_cursor")
+            next_cursor = _string_field(payload, "next_cursor")
             if next_cursor is None or next_cursor in seen_cursors:
                 return items
             seen_cursors.add(next_cursor)
@@ -380,10 +390,7 @@ class FailedTaskEmailNotificationWorker:
     notification_service: FailedTaskEmailNotificationService
     interval_seconds: float = 30.0
     coordinator: Any | None = None
-    _stopped: asyncio.Event = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        self._stopped = asyncio.Event()
+    _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -480,20 +487,11 @@ def _settings_response(
         configured=configured,
         enabled=settings.enabled if configured else False,
         batch_wait_seconds=settings.batch_wait_seconds,
-        max_batch_wait_seconds=MAX_BATCH_WAIT_SECONDS,
         receivers=list(receivers) if configured else [],
     )
 
 
-def _string_field(item: dict[str, Any], key: str) -> str | None:
-    value = item.get(key)
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _string_payload_field(payload: dict[str, Any], key: str) -> str | None:
+def _string_field(payload: dict[str, Any], key: str) -> str | None:
     value = payload.get(key)
     if value is None:
         return None

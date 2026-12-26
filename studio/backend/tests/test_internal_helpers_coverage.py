@@ -361,7 +361,6 @@ def test_event_search_log_and_notification_scalar_helpers() -> None:
 
     assert failed_task_notifications._string_field({"value": " text "}, "value") == "text"
     assert failed_task_notifications._string_field({"value": 3}, "value") == "3"
-    assert failed_task_notifications._string_payload_field({"value": "text"}, "value") == "text"
     assert failed_task_notifications._item_key({"service_id": "svc", "failure_id": "fail"}) == "svc:fail"
     assert failed_task_notifications._normalize_batch_wait_seconds(None) == 0
     assert failed_task_notifications._normalize_batch_wait_seconds("bad") == 0
