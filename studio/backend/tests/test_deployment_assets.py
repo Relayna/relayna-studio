@@ -38,12 +38,23 @@ def test_backend_image_and_compose_ship_migrations_and_hybrid_dependencies() -> 
     compose = (REPO_ROOT / "studio/compose.yaml").read_text()
     assert "uv sync --locked --no-dev --no-editable" in dockerfile
     assert "ALEMBIC_CONFIG=/app/studio-backend/alembic.ini" in dockerfile
-    assert "COPY --from=build /app/studio/backend/src /app/studio-backend/src" in dockerfile
+    assert "COPY --from=build --chown=relayna:relayna /app/studio/backend/src /app/studio-backend/src" in dockerfile
     assert "postgres:16-alpine" in compose
     assert "redis:7-alpine" in compose
     assert "  migrate:" not in compose
     assert "      postgres:\n        condition: service_healthy" in compose
     assert "http://127.0.0.1:8000/readyz" in compose
+
+
+def test_backend_image_reuses_dependencies_and_os_setup_after_source_edits() -> None:
+    dockerfile = (REPO_ROOT / "studio/backend/Dockerfile").read_text()
+    build, runtime = dockerfile.split(" AS runtime\n", 1)
+    sync = "RUN uv sync --locked --no-dev --no-editable"
+    assert build.index("studio/backend/uv.lock") < build.index(sync + " --no-install-project")
+    assert (
+        build.index(sync + " --no-install-project") < build.index("COPY studio/backend/src") < build.index(sync + "\n")
+    )
+    assert runtime.index("apt-get upgrade") < runtime.index("COPY --from=build") < runtime.index("USER relayna")
 
 
 def test_backend_uses_the_locked_standalone_sdk() -> None:

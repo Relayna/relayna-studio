@@ -273,6 +273,10 @@ The Docker build runs `uv sync --locked --no-dev --no-editable` under
 [SDK repository](https://github.com/Relayna/relayna-sdk). The Studio wheel
 declares the compatible SDK version floor.
 
+Source-only rebuilds reuse the locked dependencies and the operating system
+setup. To refresh the base image and OS packages on a builder with a local
+cache, add `--pull --no-cache` to the Docker build command.
+
 ## Runtime Configuration
 
 The backend reads configuration from `StudioBackendSettings.from_env()`.

@@ -13,6 +13,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY studio/backend/pyproject.toml studio/backend/uv.lock studio/backend/alembic.ini studio/backend/README.md ./
+RUN uv sync --locked --no-dev --no-editable --no-install-project
+
 COPY studio/backend/src ./src
 RUN uv sync --locked --no-dev --no-editable
 
@@ -28,10 +30,6 @@ ENV RELAYNA_STUDIO_PORT=8000
 ENV PATH=/opt/relayna-studio/bin:$PATH
 ENV ALEMBIC_CONFIG=/app/studio-backend/alembic.ini
 
-COPY --from=build /opt/relayna-studio /opt/relayna-studio
-COPY --from=build /app/studio/backend/alembic.ini /app/studio-backend/alembic.ini
-COPY --from=build /app/studio/backend/src /app/studio-backend/src
-
 RUN apt-get update \
     && apt-get upgrade --yes \
     && rm -rf /var/lib/apt/lists/* \
@@ -41,7 +39,11 @@ RUN apt-get update \
     && rm -rf /usr/local/lib/python3.13/ensurepip \
     && groupadd --system relayna \
     && useradd --system --gid relayna --create-home --home-dir /home/relayna relayna \
-    && chown -R relayna:relayna /app /home/relayna
+    && chown relayna:relayna /app
+
+COPY --from=build /opt/relayna-studio /opt/relayna-studio
+COPY --from=build --chown=relayna:relayna /app/studio/backend/alembic.ini /app/studio-backend/alembic.ini
+COPY --from=build --chown=relayna:relayna /app/studio/backend/src /app/studio-backend/src
 
 USER relayna
 
