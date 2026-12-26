@@ -677,6 +677,8 @@ async def test_search_health_members_settings_notifications_and_coordination(
         config,
     )
     assert signed_in_again.email == "admin2@example.test"
+    assert signed_in_again.created_at == admin.created_at
+    assert signed_in_again.role is StudioRole.ADMIN and signed_in_again.status is StudioMemberStatus.ACTIVE
     assert await auth.get_member(admin.user_id) == signed_in_again
     assert await auth.get_member("missing") is None
     assert [item.user_id for item in await auth.list_members()] == [admin.user_id, pending.user_id]
@@ -719,6 +721,13 @@ async def test_search_health_members_settings_notifications_and_coordination(
             StudioUserUpdate(role=StudioRole.READONLY),
             actor_user_id=pending.user_id,
         )
+
+    await auth.update_member(
+        pending.user_id, StudioUserUpdate(status=StudioMemberStatus.BLOCKED), actor_user_id=admin.user_id
+    )
+    blocked = await auth.upsert_login({"oid": "user-1", "tid": "tenant", "email": "changed@example.test"}, config)
+    assert blocked.status is StudioMemberStatus.BLOCKED and blocked.created_at == pending.created_at
+    assert await auth.get_member(pending.user_id) == blocked
 
     transaction = _LoginTransaction(state="state", nonce="nonce", code_verifier="verifier", return_to="/")
     await auth.save_login("login", transaction, 60)

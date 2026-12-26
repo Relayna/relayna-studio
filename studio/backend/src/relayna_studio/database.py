@@ -65,7 +65,6 @@ from .auth import (
     StudioRole,
     StudioUserUpdate,
     _iso,
-    _now,
     _RedisSessions,
 )
 from .config import DEFAULT_DATABASE_POOL_MAX_OVERFLOW, DEFAULT_DATABASE_POOL_SIZE
@@ -1637,7 +1636,7 @@ class PostgresStudioHealthStore:
         return document
 
 
-def _member_from_row(row: RowMapping) -> StudioMember:
+def _member_from_row(row: RowMapping | dict[str, Any]) -> StudioMember:
     return StudioMember(
         user_id=row["user_id"],
         tenant_id=row["tenant_id"],
@@ -1677,7 +1676,7 @@ class HybridStudioAuthStore(_RedisSessions):
         tenant_id = str(claims["tid"]).strip().lower()
         user_id = f"{tenant_id}:{object_id}"
         email = str(claims["email"]).strip().lower()
-        now = _now()
+        now = _utcnow()
         async with self.database.transaction() as session:
             existing_row = (
                 (await session.execute(select(members).where(members.c.user_id == user_id).with_for_update()))
@@ -1685,10 +1684,9 @@ class HybridStudioAuthStore(_RedisSessions):
                 .one_or_none()
             )
             if existing_row:
-                current = _member_from_row(existing_row)
-                role = current.role.value
-                status = current.status.value
-                created_at = _dt(current.created_at) or now
+                role = existing_row["role"]
+                status = existing_row["status"]
+                created_at = existing_row["created_at"]
             else:
                 bootstrap = email in config.admin_emails and object_id in config.admin_object_ids
                 role = StudioRole.ADMIN.value if bootstrap else StudioRole.READONLY.value
@@ -1720,18 +1718,7 @@ class HybridStudioAuthStore(_RedisSessions):
                     target_id=user_id,
                     details={"role": role, "status": status},
                 )
-        return StudioMember(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            object_id=object_id,
-            email=email,
-            display_name=values["display_name"],
-            role=StudioRole(role),
-            status=StudioMemberStatus(status),
-            created_at=_iso(created_at),
-            updated_at=_iso(now),
-            last_sign_in_at=_iso(now),
-        )
+        return _member_from_row(values)
 
     async def get_member(self, user_id: str) -> StudioMember | None:
         async with self.database.sessions() as session:
