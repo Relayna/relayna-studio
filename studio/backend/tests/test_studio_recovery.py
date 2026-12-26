@@ -123,15 +123,17 @@ async def create(service, count=3, *, created_at=None, **kwargs):
         return await service.create(request, None), request
 
 
-async def pump(service, plan_id, advance=True):
+async def start_batch(service, count):
+    plan, _ = await create(service, count)
+    return await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+
+
+async def pump(service, plan_id):
     async with service.store.database.transaction() as session:
-        if advance:
-            doc = await session.scalar(select(_recovery_plans.c.document).where(_recovery_plans.c.plan_id == plan_id))
-            doc = copy.deepcopy(doc)
-            doc["next_dispatch_at"] = "2020-01-01T00:00:00Z"
-            await session.execute(
-                update(_recovery_plans).where(_recovery_plans.c.plan_id == plan_id).values(document=doc)
-            )
+        doc = await session.scalar(select(_recovery_plans.c.document).where(_recovery_plans.c.plan_id == plan_id))
+        doc = copy.deepcopy(doc)
+        doc["next_dispatch_at"] = "2020-01-01T00:00:00Z"
+        await session.execute(update(_recovery_plans).where(_recovery_plans.c.plan_id == plan_id).values(document=doc))
         await session.execute(
             update(_recovery_plans)
             .where(_recovery_plans.c.plan_id == plan_id)
@@ -325,8 +327,7 @@ async def test_revoked_actor_preflight_cannot_pause_a_resumed_plan(database, ups
 @pytest.mark.asyncio
 async def test_pause_wins_preflight_race_and_stale_control_does_not_dispatch(database, upstream):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 3)
     entered, release = asyncio.Event(), asyncio.Event()
     original = service._inspect
 
@@ -354,8 +355,7 @@ async def test_pause_wins_preflight_race_and_stale_control_does_not_dispatch(dat
 @pytest.mark.asyncio
 async def test_stop_during_inflight_send_preserves_receipt_without_dispatching_more(database, upstream):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 3)
     entered, release = asyncio.Event(), asyncio.Event()
     original = upstream.federation._mutate_failed_task.side_effect
 
@@ -380,8 +380,7 @@ async def test_stop_during_inflight_send_preserves_receipt_without_dispatching_m
 @pytest.mark.parametrize("receipt", [True, False])
 async def test_timeout_reconciles_exact_receipt_or_keeps_unknown_without_resend(database, upstream, receipt):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service, 1)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 1)
     original = upstream.federation._mutate_failed_task.side_effect
 
     async def timeout(*args, **kwargs):
@@ -406,8 +405,7 @@ async def test_timeout_reconciles_exact_receipt_or_keeps_unknown_without_resend(
 @pytest.mark.asyncio
 async def test_process_crash_after_acceptance_reconciles_committed_intent(database, upstream):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service, 1)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 1)
     original = upstream.federation._mutate_failed_task.side_effect
 
     async def crash(*args, **kwargs):
@@ -467,8 +465,7 @@ async def test_dispatch_revalidates_and_blocks_changed_permission_or_eligibility
 @pytest.mark.asyncio
 async def test_missing_replacement_id_and_unavailable_evidence_remain_unknown(database, upstream):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service, 1)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 1)
     await service._dispatch(plan)
     await service._item_change(plan["plan_id"], "f0", {"replacement_task_id": None}, "test.receipt")
     plan = await pump(service, plan["plan_id"])
@@ -570,8 +567,7 @@ async def test_http_contract_authorization_and_pinned_proxy_end_to_end(database,
 @pytest.mark.asyncio
 async def test_transient_preflight_can_resume_without_reclassifying_an_unsent_item(database, upstream):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service, 1)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 1)
     detail = upstream.federation._fetch_failed_task_detail.side_effect
     upstream.federation._fetch_failed_task_detail.side_effect = StudioFederationError(
         status_code=504, detail="Read timed out", code="upstream_timeout", retryable=True
@@ -603,8 +599,7 @@ async def test_simultaneous_creation_uses_one_durable_request_identity(database,
 @pytest.mark.asyncio
 async def test_invalid_acceptance_and_wrong_task_evidence_do_not_claim_recovery(database, upstream):
     service = _RecoveryService(database, upstream.federation)
-    plan, _ = await create(service, 1)
-    plan = await service.control(plan["plan_id"], _Control(action="batch", version=0), None)
+    plan = await start_batch(service, 1)
     upstream.federation._mutate_failed_task.side_effect = None
     upstream.federation._mutate_failed_task.return_value = {"failure_id": "f0", "retry_status": "retried"}
     await service._dispatch(plan)

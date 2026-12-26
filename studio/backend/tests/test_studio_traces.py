@@ -31,7 +31,8 @@ from relayna_studio.traces import (
     _collect_detail_trace_ids,
     _collect_trace_ids,
 )
-from test_studio_logs import FakeRedis, TrackingAsyncClient, make_log_config
+from test_studio_events import FakeRedis
+from test_studio_logs import TrackingAsyncClient, make_log_config
 
 
 def tempo_trace_config(
@@ -732,6 +733,7 @@ def test_trace_path_builder_attaches_dead_letter_event_to_created_dlq_node() -> 
 
 def test_task_trace_route_queries_tempo_from_task_detail_trace_id(monkeypatch) -> None:
     monkeypatch.setattr(studio_app, "Redis", FakeRedis)
+    dlq_requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/status/task-123":
@@ -751,7 +753,8 @@ def test_task_trace_route_queries_tempo_from_task_detail_trace_id(monkeypatch) -
                     ],
                 },
             )
-        if request.url.path == "/broker/dlq/messages":
+        if request.url.path == "/dlq/messages":
+            dlq_requests.append(request)
             return httpx.Response(200, json={"items": []})
         if request.url.path == "/executions/task-123/graph":
             return httpx.Response(
@@ -777,6 +780,7 @@ def test_task_trace_route_queries_tempo_from_task_detail_trace_id(monkeypatch) -
 
     assert response.status_code == 200
     payload = response.json()
+    assert len(dlq_requests) == 1
     assert payload["trace_ids"] == ["11111111111111111111111111111111"]
     assert payload["spans"][0]["span_id"] == "2222222222222222"
 
@@ -855,6 +859,7 @@ def test_task_trace_path_route_reuses_task_detail_for_trace_ids(monkeypatch) -> 
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["warnings"] == []
     assert payload["summary"]["trace_ids"] == ["11111111111111111111111111111111"]
     assert payload["summary"]["span_count"] == 1
     assert path_counts["/status/task-123"] == 1
@@ -990,6 +995,7 @@ def test_task_trace_path_route_merges_graph_spans_logs_and_dlq_evidence(monkeypa
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["warnings"] == []
     assert payload["summary"]["status"] == "failed"
     assert payload["summary"]["trace_ids"] == ["11111111111111111111111111111111"]
     assert payload["summary"]["dlq_count"] == 1

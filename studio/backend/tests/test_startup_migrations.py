@@ -43,12 +43,9 @@ async def test_lifespan_migrates_before_initialization_and_cleans_up_on_failure(
     runtime = runtimes[0]
     calls: list[str] = []
 
-    async def record(name):
-        calls.append(name)
-
     async def migrate(engine):
         assert engine is database.engine
-        await record("migrate")
+        calls.append("migrate")
         if migration_fails:
             raise RuntimeError("migration failed")
 
@@ -160,20 +157,16 @@ async def test_failed_upgrade_rolls_back_and_releases_lock_for_retry(migration_e
             await _migrations._upgrade_database(migration_engine)
     async with migration_engine.connect() as connection:
         assert await connection.run_sync(lambda conn: inspect(conn).get_table_names()) == []
+        schema = await connection.scalar(text("SELECT current_schema()"))
     # A leaked session advisory lock would block a different connection.
     retry_engine = create_async_engine(
         migration_engine.url,
-        connect_args={"server_settings": {"search_path": await _schema_name(migration_engine)}},
+        connect_args={"server_settings": {"search_path": schema}},
     )
     try:
         await asyncio.wait_for(_migrations._upgrade_database(retry_engine), timeout=10)
     finally:
         await retry_engine.dispose()
-
-
-async def _schema_name(engine):
-    async with engine.connect() as connection:
-        return await connection.scalar(text("SELECT current_schema()"))
 
 
 @pytest.mark.asyncio

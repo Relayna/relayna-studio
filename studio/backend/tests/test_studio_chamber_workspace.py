@@ -6,7 +6,7 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
 import fakeredis.aioredis
@@ -15,10 +15,10 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from relayna_studio._chamber_api import _StartConfirmation, _workspace_router
+from relayna_studio._chamber_api import _workspace_router
 from relayna_studio._chamber_connection import _origin, _redact, _validation_detail
 from relayna_studio.auth import StudioMemberStatus, StudioRole
-from relayna_studio.load_testing import _Chamber
+from relayna_studio.load_testing import _Chamber, _create_load_testing_router
 from relayna_studio.registry import StudioOutboundUrlPolicy
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -233,19 +233,9 @@ def workspace(monkeypatch):
         request.state.studio_member = member
         return await call_next(request)
 
-    app.include_router(_workspace_router(bridge), prefix=BASE.replace("/svc/", "/{service_id}/"))
-    # Add legacy actions using the same bridge, rather than creating another adapter.
-    from fastapi import APIRouter
-
-    actions = APIRouter()
-
-    @actions.post(BASE + "/{reference}/start", response_model=None)
-    async def start(reference: str, payload: _StartConfirmation):
-        return await bridge.start(
-            "svc", reference, confirmed_target=payload.confirmed_target, confirmed_faults=payload.confirmed_faults
-        )
-
-    app.include_router(actions)
+    with patch("relayna_studio.load_testing._Chamber", return_value=bridge):
+        router = _create_load_testing_router(bridge.registry, redis, bridge.client, bridge.url_policy, database)
+    app.include_router(router)
     return TestClient(app), bridge, database, member, calls, state, config, service
 
 
@@ -357,13 +347,14 @@ def test_advanced_review_preserves_full_config_requires_confirmations_and_pins_c
     assert response.status_code == 422, response.text
     assert client.post(start, json={"confirmed_target": True}).status_code == 422
     started = client.post(start, json={"confirmed_target": True, "confirmed_faults": True})
-    assert started.status_code == 200, started.text
+    assert started.status_code == 202, started.text
     assert calls[-1].url.host == "chamber.internal"
     assert calls[-1].headers["Authorization"] == "Bearer deployment-secret"
     assert json.loads(calls[-1].content)["origin"] == submitted["origin"]
     assert calls[-1].headers["Idempotency-Key"] == "studio-" + plan["id"]
     count = len(calls)
-    assert client.post(start, json={}).status_code == 200
+    assert client.post(start, json={}).status_code == 202
+    assert client.post(start).status_code == 202
     assert len(calls) == count
     assert client.get(API + "/runs/execution-1?reference=" + plan["id"]).status_code == 200
     assert calls[-1].url.host == "chamber.internal"
@@ -711,6 +702,20 @@ def test_diagnostics_mask_raw_percent_encoded_and_json_escaped_credential_echoes
     assert "quoted" not in error.text
 
 
+def _assert_redacted_plan(workspace):
+    client, bridge, _, member, calls, state, config, _ = workspace
+    planned = client.post(API + "/plans", json={"config": config})
+    assert planned.status_code == 201, planned.text
+    assert json.loads(calls[-1].content)["config"] == config
+    assert "synthetic" not in json.dumps(bridge.public({"review_config": config}))
+    member.role = StudioRole.READONLY
+    state["response"] = httpx.Response(200, json={"config": config})
+    read = client.get(API + "/runs/run-1")
+    assert read.status_code == 200 and "synthetic" not in read.text
+    member.role = StudioRole.ADMIN
+    return planned
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -723,19 +728,11 @@ def test_diagnostics_mask_raw_percent_encoded_and_json_escaped_credential_echoes
     ],
 )
 def test_url_credentials_are_masked_across_scheme_case_and_whitespace(workspace, url):
-    client, bridge, _, member, calls, state, config, _ = workspace
+    client, _, _, _, _, state, config, _ = workspace
     config["runtime"]["prometheusUrl"] = url
-    planned = client.post(API + "/plans", json={"config": config})
-    assert planned.status_code == 201, planned.text
+    planned = _assert_redacted_plan(workspace)
     assert "synthetic-url-credential" not in planned.text
     assert "synthetic%2Durl%2Dcredential" not in planned.text
-    assert json.loads(calls[-1].content)["config"] == config
-    assert "synthetic" not in json.dumps(bridge.public({"review_config": config}))
-    member.role = StudioRole.READONLY
-    state["response"] = httpx.Response(200, json={"config": config})
-    read = client.get(API + "/runs/run-1")
-    assert read.status_code == 200 and "synthetic" not in read.text
-    member.role = StudioRole.ADMIN
     state["response"] = httpx.Response(422, json={"detail": "invalid URL " + url})
     error = client.post(API + "/actions/validate", json={"url": url})
     assert error.status_code == 409 and "synthetic" not in error.text
@@ -791,19 +788,11 @@ def test_upload_total_deadline_cancels_progress_and_releases_upstream(workspace,
     ],
 )
 def test_nested_form_credentials_are_masked_without_changing_upstream(workspace, nested):
-    client, bridge, _, member, calls, state, config, _ = workspace
+    client, _, _, _, _, state, config, _ = workspace
     body = urlencode({"endpoint": nested, "client_id": "public"})
     config["traffic"]["journeys"][0].update(requestEncoding="raw", body=body)
-    planned = client.post(API + "/plans", json={"config": config})
-    assert planned.status_code == 201, planned.text
+    planned = _assert_redacted_plan(workspace)
     assert "synthetic" not in planned.text
-    assert json.loads(calls[-1].content)["config"] == config
-    assert "synthetic" not in json.dumps(bridge.public({"review_config": config}))
-    member.role = StudioRole.READONLY
-    state["response"] = httpx.Response(200, json={"config": config})
-    read = client.get(API + "/runs/run-1")
-    assert read.status_code == 200 and "synthetic" not in read.text
-    member.role = StudioRole.ADMIN
     state["response"] = httpx.Response(422, json={"detail": "invalid synthetic-nested-credential; body=" + body})
     error = client.post(API + "/actions/validate", json={"body": body})
     assert error.status_code == 409 and "synthetic" not in error.text
@@ -820,19 +809,11 @@ def test_nested_form_credentials_are_masked_without_changing_upstream(workspace,
     ids=["deep-form", "deep-json", "expanded-form"],
 )
 def test_deep_form_projection_is_bounded_and_diagnostics_fail_closed(workspace, body):
-    client, bridge, _, member, calls, state, config, _ = workspace
+    client, _, _, _, _, state, config, _ = workspace
     config["traffic"]["journeys"][0].update(requestEncoding="raw", body=body)
-    planned = client.post(API + "/plans", json={"config": config})
-    assert planned.status_code == 201, planned.text
+    planned = _assert_redacted_plan(workspace)
     assert "synthetic" not in planned.text
     assert len(planned.text) < 20_000
-    assert json.loads(calls[-1].content)["config"] == config
-    assert "synthetic" not in json.dumps(bridge.public({"review_config": config}))
-    member.role = StudioRole.READONLY
-    state["response"] = httpx.Response(200, json={"config": config})
-    read = client.get(API + "/runs/run-1")
-    assert read.status_code == 200 and "synthetic" not in read.text
-    member.role = StudioRole.ADMIN
     state["response"] = httpx.Response(422, json={"detail": "invalid synthetic-depth-credential"})
     error = client.post(API + "/actions/validate", json={"body": body})
     assert error.status_code == 409 and "synthetic" not in error.text

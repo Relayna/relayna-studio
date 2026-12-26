@@ -8,8 +8,6 @@ from relayna_studio import (
     build_run_view,
     build_stage_view,
     build_topology_view,
-    create_service_registry_router,
-    create_studio_app,
 )
 
 from relayna.dlq.models import DLQMessageSummary, DLQQueueSummary, DLQRecordState
@@ -19,15 +17,7 @@ from relayna.topology import build_linear_workflow_topology, topology_kind
 from relayna.workflow import WorkflowRunState
 
 
-def test_backend_package_exports_runtime_surfaces() -> None:
-    assert create_service_registry_router is not None
-    assert create_studio_app is not None
-
-
 def test_backend_package_exports_presenter_helpers() -> None:
-    assert ExecutionGraph is not None
-    assert build_execution_view is not None
-
     run_state = WorkflowRunState(task_id="task-123")
     run_state.update_stage("planner", status="retrying", message_id="msg-1")
     run_payload = build_run_view(run_state)

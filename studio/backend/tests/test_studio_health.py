@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -801,20 +802,15 @@ async def test_health_build_batches_stored_health_and_activity_reads() -> None:
     await disabled_health.refresh_all_services()
     assert await disabled_health.health_store.get_health("disabled-api") is not None
 
-    class FailingHealthStore:
-        async def get_health(self, service_id: str) -> None:
-            del service_id
-            raise RuntimeError("redis unavailable")
-
-        async def set_health(self, service_id: str, document: object) -> object:
-            del service_id
-            return document
+    failing_store = AsyncMock(spec=RedisStudioHealthStore)
+    failing_store.get_health.side_effect = RuntimeError("redis unavailable")
 
     failing_health = StudioHealthRefreshService(
         registry_service=registry,
-        health_store=FailingHealthStore(),  # type: ignore[arg-type]
+        health_store=failing_store,
         activity_reader=RedisStudioEventStore(redis),
         http_client=health.http_client,
     )
-    await failing_health._refresh_service_safely(make_record(service_id="failing-api"))
+    await failing_health._refresh_service_safely(services[0])
+    failing_store.get_health.assert_awaited_once_with(services[0].service_id)
     await health.http_client.aclose()

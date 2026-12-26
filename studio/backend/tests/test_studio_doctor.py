@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -131,10 +132,23 @@ def test_event_freshness_and_ingestion_delay_do_not_fabricate_timezone_or_livene
     assert checks(client.get("/studio/services/payments/doctor"))["indexed_events"]["state"] == "ok"
 
 
-def test_live_empty_samples_and_provider_failure_preserve_source_scope_and_policy(client, monkeypatch):
-    client, rt = client
+@pytest.fixture
+def healthy_refresh(client, monkeypatch):
+    _, rt = client
+    refresh = AsyncMock(
+        return_value=SimpleNamespace(
+            capability_status=SimpleNamespace(last_successful_at=datetime.now(UTC)),
+            http_status=SimpleNamespace(state="reachable"),
+            last_checked_at=datetime.now(UTC),
+        )
+    )
+    monkeypatch.setattr(type(rt.health_service), "refresh_health", refresh)
+    return refresh
+
+
+def _install_loki(client, rt, routes):
     service = record(
-        capabilities=capability(["events.feed"]),
+        capabilities=capability(routes),
         status="healthy",
         last_seen_at=datetime.now(UTC),
         log_config={
@@ -144,27 +158,32 @@ def test_live_empty_samples_and_provider_failure_preserve_source_scope_and_polic
         },
     )
     client.portal.call(rt.registry_store.update, "payments", service)
-    monkeypatch.setattr(
-        type(rt.health_service),
-        "refresh_health",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                capability_status=SimpleNamespace(last_successful_at=datetime.now(UTC)),
-                http_status=SimpleNamespace(state="reachable"),
-                last_checked_at=datetime.now(UTC),
-            )
-        ),
-    )
+    return service
+
+
+@contextmanager
+def _feed_client(client, rt, handler):
+    original = rt.http_client
+    replacement = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    rt.http_client = replacement
+    try:
+        yield
+    finally:
+        rt.http_client = original
+        client.portal.call(replacement.aclose)
+
+
+def test_live_empty_samples_and_provider_failure_preserve_source_scope_and_policy(client, healthy_refresh):
+    client, rt = client
+    service = _install_loki(client, rt, ["events.feed"])
     requested = []
 
     async def upstream(request):
         requested.append(request)
         return httpx.Response(200, json={"count": 0, "items": []})
 
-    original = rt.http_client
-    rt.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     rt.log_query_service.query_task_logs = AsyncMock(side_effect=RuntimeError("secret URL should not leak"))
-    try:
+    with _feed_client(client, rt, upstream):
         evidence = checks(client.post("/studio/services/payments/doctor/check?task_id=task-a"))
         assert evidence["feed_sample"]["state"] == "empty"
         assert evidence["indexed_events"]["state"] == "empty"
@@ -182,35 +201,25 @@ def test_live_empty_samples_and_provider_failure_preserve_source_scope_and_polic
         evidence = checks(client.post("/studio/services/payments/doctor/check"))
         assert evidence["feed_sample"]["state"] == "unavailable"
         assert len(requested) == 1
-    finally:
-        client.portal.call(rt.http_client.aclose)
-        rt.http_client = original
 
 
-def test_unsupported_disabled_and_oversized_feed_samples(client, monkeypatch):
+def test_unsupported_disabled_and_oversized_feed_samples(client, healthy_refresh):
     client, rt = client
     service = record(capabilities=capability(), status="disabled")
     client.portal.call(rt.registry_store.update, "payments", service)
-    monkeypatch.setattr(
-        type(rt.health_service), "refresh_health", AsyncMock(side_effect=AssertionError("Disabled service"))
-    )
     evidence = checks(client.post("/studio/services/payments/doctor/check"))
     assert evidence["event_pull"]["state"] == "unsupported"
     assert evidence["capabilities"]["state"] == "disabled"
     assert "feed_sample" not in evidence
+    healthy_refresh.assert_not_awaited()
     service = service.model_copy(update={"status": ServiceStatus.HEALTHY, "capabilities": capability(["events.feed"])})
     client.portal.call(rt.registry_store.update, "payments", service)
-    original = rt.http_client
-    rt.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"x" * 65537))
-    )
-    try:
+    with _feed_client(client, rt, lambda request: httpx.Response(200, content=b"x" * 65537)):
         evidence = checks(client.post("/studio/services/payments/doctor/check"))
+        healthy_refresh.assert_awaited_once_with("payments")
+        assert evidence["capabilities"]["state"] == "ok"
         assert evidence["feed_sample"]["state"] == "unavailable"
         assert "ValueError" in evidence["feed_sample"]["detail"]
-    finally:
-        client.portal.call(rt.http_client.aclose)
-        rt.http_client = original
 
 
 @pytest.mark.asyncio
@@ -316,30 +325,9 @@ def test_configured_email_disabled_and_delivery_failure_are_separate(client):
     assert "provider accepted" in evidence["detail"]
 
 
-def test_live_loki_service_sample_empty_and_matching_task_evidence(client, monkeypatch):
+def test_live_loki_service_sample_empty_and_matching_task_evidence(client, healthy_refresh):
     client, rt = client
-    service = record(
-        capabilities=capability(),
-        status="healthy",
-        last_seen_at=datetime.now(UTC),
-        log_config={
-            "provider": "loki",
-            "base_url": "https://loki.example.test",
-            "service_selector_labels": {"app": "payments"},
-        },
-    )
-    client.portal.call(rt.registry_store.update, "payments", service)
-    monkeypatch.setattr(
-        type(rt.health_service),
-        "refresh_health",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                capability_status=SimpleNamespace(last_successful_at=datetime.now(UTC)),
-                http_status=SimpleNamespace(state="reachable"),
-                last_checked_at=datetime.now(UTC),
-            )
-        ),
-    )
+    service = _install_loki(client, rt, [])
     rt.log_query_service.query_service_logs = AsyncMock(return_value=SimpleNamespace(items=[]))
     evidence = checks(client.post("/studio/services/payments/doctor/check"))
     assert evidence["feed_sample"]["state"] == "unsupported"
@@ -368,22 +356,15 @@ def test_live_loki_service_sample_empty_and_matching_task_evidence(client, monke
         rt.event_ingest_service.ingest_events,
         [StudioEventEnvelope(service_id="payments", ingest_method="push", event=event)],
     )
-    original = rt.http_client
-    rt.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json={"count": 1, "items": [event.model_dump(mode="json")]})
-        )
-    )
-    try:
+    with _feed_client(
+        client, rt, lambda request: httpx.Response(200, json={"count": 1, "items": [event.model_dump(mode="json")]})
+    ):
         response = client.post("/studio/services/payments/doctor/check?task_id=known-task")
         evidence = checks(response)
         assert response.json()["environment"] == "production"
         assert evidence["feed_sample"]["state"] == "ok"
         assert evidence["indexed_events"]["state"] == "ok"
         assert evidence["log_sample"]["state"] == "ok"
-    finally:
-        client.portal.call(rt.http_client.aclose)
-        rt.http_client = original
 
 
 def test_registry_timeouts_and_invalid_capability_documents(client, monkeypatch):

@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from redis.asyncio import Redis
 from relayna_studio.app import create_studio_app
 from relayna_studio.auth import (
+    LOGIN_COOKIE,
     SESSION_COOKIE,
     StudioAuthService,
     StudioAuthStore,
@@ -81,10 +82,9 @@ def _config(tmp_path: Path, **changes: object) -> StudioEntraConfig:
     return StudioEntraConfig(**values)  # type: ignore[arg-type]
 
 
-def _issuer_transport(signing_key: rsa.RSAPrivateKey):
-    authorization_queries: list[dict[str, list[str]]] = []
+def _public_jwk(signing_key: rsa.RSAPrivateKey) -> dict[str, str]:
     public_numbers = signing_key.public_key().public_numbers()
-    jwk = {
+    return {
         "kty": "RSA",
         "kid": "issuer-key",
         "use": "sig",
@@ -92,6 +92,11 @@ def _issuer_transport(signing_key: rsa.RSAPrivateKey):
         "n": _b64(public_numbers.n),
         "e": _b64(public_numbers.e),
     }
+
+
+def _issuer_transport(signing_key: rsa.RSAPrivateKey):
+    authorization_queries: list[dict[str, list[str]]] = []
+    jwk = _public_jwk(signing_key)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/.well-known/openid-configuration":
@@ -124,24 +129,13 @@ def _issuer_transport(signing_key: rsa.RSAPrivateKey):
             assert assertion_claims["exp"] - assertion_claims["iat"] == 300
             object_id = "admin-oid" if code == "admin" else "pending-oid"
             email = "admin@example.test" if code == "admin" else "reader@example.test"
-            now = int(datetime.now(UTC).timestamp())
-            token = jwt.encode(
-                {
-                    "iss": "http://127.0.0.1:19091/tenant-1/v2.0",
-                    "aud": "studio-client",
-                    "iat": now,
-                    "nbf": now,
-                    "exp": now + 300,
-                    "tid": "tenant-1",
-                    "sub": object_id,
-                    "oid": object_id,
-                    "email": email,
-                    "name": "Studio Admin" if code == "admin" else "Read Only User",
-                    "nonce": query["nonce"][0],
-                },
+            token = _id_token(
                 signing_key,
-                algorithm="RS256",
-                headers={"kid": "issuer-key"},
+                sub=object_id,
+                oid=object_id,
+                email=email,
+                name="Studio Admin" if code == "admin" else "Read Only User",
+                nonce=query["nonce"][0],
             )
             return httpx.Response(200, json={"id_token": token})
         raise AssertionError(f"Unexpected issuer request: {request.method} {request.url}")
@@ -187,6 +181,14 @@ def _login(client: TestClient, code: str, queries: list[dict[str, list[str]]]) -
     )
     assert callback.status_code == 302
     assert callback.headers["location"] == "/services"
+    replay = client.get(
+        "/studio/auth/callback",
+        params={"code": code, "state": query["state"][0]},
+        headers={"Cookie": f"{LOGIN_COOKIE}={start.cookies[LOGIN_COOKIE]}"},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 400
+    assert replay.json()["detail"] == "The login transaction is invalid or expired."
     session = client.get("/studio/auth/session")
     assert session.status_code == 200
     return session.json()
@@ -247,8 +249,7 @@ def test_full_login_rbac_and_local_logout(monkeypatch: pytest.MonkeyPatch, tmp_p
         raw_session = admin_client.cookies.get(SESSION_COOKIE)
         assert raw_session is not None
         assert admin_client.portal is not None
-        session_keys_raw = admin_client.portal.call(fake_redis.keys, "studio:auth:session:*")
-        session_keys = [item.decode() if isinstance(item, bytes) else item for item in session_keys_raw]
+        session_keys = admin_client.portal.call(fake_redis.keys, "studio:auth:session:*")
         assert session_keys == [f"studio:auth:session:{hashlib.sha256(raw_session.encode()).hexdigest()}"]
         assert raw_session not in session_keys[0]
         assert 0 < admin_client.portal.call(fake_redis.ttl, session_keys[0]) <= 28_800
@@ -335,19 +336,13 @@ def test_full_login_rbac_and_local_logout(monkeypatch: pytest.MonkeyPatch, tmp_p
         assert reader_client.post("/studio/auth/logout", headers={"X-CSRF-Token": reader_csrf}).status_code == 204
         assert reader_client.get("/studio/auth/session").status_code == 401
 
-        replay = admin_client.get(
-            "/studio/auth/callback",
-            params={"code": "admin", "state": authorization_queries[0]["state"][0]},
-            follow_redirects=False,
-        )
-        assert replay.status_code == 400
-
         missing_cookie = TestClient(app).get(
             "/studio/auth/callback",
             params={"code": "admin", "state": "missing"},
             follow_redirects=False,
         )
         assert missing_cookie.status_code == 400
+        assert missing_cookie.json()["detail"] == "The login transaction cookie is missing."
 
         with TestClient(app) as error_client:
             error_start = error_client.get("/studio/auth/login", follow_redirects=False)
@@ -465,15 +460,7 @@ async def test_concurrent_block_survives_member_write(
 @pytest.mark.asyncio
 async def test_id_token_validation_and_jwks_refresh(tmp_path: Path) -> None:
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_numbers = signing_key.public_key().public_numbers()
-    jwk = {
-        "kty": "RSA",
-        "kid": "issuer-key",
-        "use": "sig",
-        "alg": "RS256",
-        "n": _b64(public_numbers.n),
-        "e": _b64(public_numbers.e),
-    }
+    jwk = _public_jwk(signing_key)
     jwks_calls = 0
 
     async def handler(request: httpx.Request) -> httpx.Response:

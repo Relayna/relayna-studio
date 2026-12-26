@@ -457,15 +457,13 @@ def test_distinct_amqp_sources_with_same_queue_name_cannot_hide_waiting_work(sou
     async def idle(name):
         return QueueInspection(queue_name=name, message_count=0, consumer_count=4)
 
-    async def scenario():
-        return await RuntimePressureService(
-            collectors=[
-                QueuePressureCollector(queue_names=["orders"], inspect_queue=blocked, source_id=source_ids[0]),
-                QueuePressureCollector(queue_names=["orders"], inspect_queue=idle, source_id=source_ids[1]),
-            ]
-        ).snapshot()
-
-    rows = _queues(asyncio.run(scenario()), datetime.now(UTC), 90)
+    service = RuntimePressureService(
+        collectors=[
+            QueuePressureCollector(queue_names=["orders"], inspect_queue=blocked, source_id=source_ids[0]),
+            QueuePressureCollector(queue_names=["orders"], inspect_queue=idle, source_id=source_ids[1]),
+        ]
+    )
+    rows = _queues(asyncio.run(service.snapshot()), datetime.now(UTC), 90)
     assert len(rows) == 2
     assert len({row["source"] for row in rows}) == 2
     assert sorted((row["ready"], row["consumers"]) for row in rows) == [(0, 4), (500, 0)]
