@@ -533,19 +533,27 @@ async def test_profile_write_conflicts_credentials_and_binding_delete_race(profi
         store.save(payload(revision=1, name="Second"), profile_id),
         return_exceptions=True,
     )
-    assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in results) == 1
+    winner, conflict = results if isinstance(results[0], dict) else reversed(results)
+    assert isinstance(conflict, HTTPException) and conflict.status_code == 409
+    assert isinstance(winner, dict) and winner["id"] == profile_id and winner["revision"] == 2
+    assert (await store.current(profile_id))["name"] == winner["name"]
     registry = PostgresServiceRegistryStore(profile_database)
     bind, remove = await asyncio.gather(
         registry.create(record(log_config=config(profile_id=profile_id))),
         store.remove(profile_id, 2),
         return_exceptions=True,
     )
-    assert isinstance(bind, HTTPException) != isinstance(remove, HTTPException)
-    if not isinstance(bind, HTTPException):
-        assert (await store.current(profile_id))["id"] == profile_id
+    if isinstance(bind, ServiceRecord):
+        assert isinstance(remove, HTTPException) and remove.status_code == 409
+        assert bind.log_config.profile_id == profile_id
+        assert (await store.list_profiles())[0]["used_by"] == [bind.service_id]
     else:
-        with pytest.raises(HTTPException):
+        assert isinstance(bind, HTTPException) and bind.status_code == 422
+        assert remove is None
+        assert await registry.get("orders") is None
+        with pytest.raises(HTTPException) as missing:
             await store.current(profile_id)
+        assert missing.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -727,13 +735,33 @@ async def test_rotating_profile_credentials_recovers_from_auth_backoff_immediate
         assert "synthetic-" not in json.dumps(list(query_service._availability._states))
 
 
+def _prometheus_query(profiles, upstream, operation):
+    service = record(metrics_config=config("prometheus"))
+    query_service = StudioMetricsQueryService(
+        registry_service=SimpleNamespace(get_service=AsyncMock(return_value=service)),
+        providers={
+            "prometheus": PrometheusMetricsProvider(
+                http_client=upstream, outbound_policy=POLICY, profile_store=profiles
+            )
+        },
+    )
+
+    async def query():
+        if operation == "pods":
+            return await query_service.query_service_pods("orders")
+        return await query_service.query_service_metrics(
+            "orders", StudioMetricsQuery(groups=[StudioMetricGroup.CPU_USAGE])
+        )
+
+    return query
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [400, 413, 414, 422, 401, 429, 503])
 @pytest.mark.parametrize("operation", ["pods", "range"])
 async def test_bound_prometheus_keeps_query_rejections_out_of_outage_backoff(status, operation):
     profiles = _ProfileStore(None, POLICY)
     profiles.current = AsyncMock(return_value=document(provider="prometheus"))
-    service = record(metrics_config=config("prometheus"))
     requests = []
 
     def transport(request):
@@ -749,22 +777,7 @@ async def test_bound_prometheus_keeps_query_rejections_out_of_outage_backoff(sta
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as upstream:
-        query_service = StudioMetricsQueryService(
-            registry_service=SimpleNamespace(get_service=AsyncMock(return_value=service)),
-            providers={
-                "prometheus": PrometheusMetricsProvider(
-                    http_client=upstream, outbound_policy=POLICY, profile_store=profiles
-                )
-            },
-        )
-
-        async def query():
-            if operation == "pods":
-                return await query_service.query_service_pods("orders")
-            return await query_service.query_service_metrics(
-                "orders", StudioMetricsQuery(groups=[StudioMetricGroup.CPU_USAGE])
-            )
-
+        query = _prometheus_query(profiles, upstream, operation)
         rejected = status in {400, 413, 414, 422}
         with pytest.raises(StudioMetricsConfigError if rejected else StudioMetricsProviderError) as exc:
             await query()
@@ -800,23 +813,7 @@ async def test_profile_lookup_failure_uses_provider_outage_gate(provider):
 
             error_type = StudioLogProviderError
         else:
-            service = record(metrics_config=config("prometheus"))
-            query_service = StudioMetricsQueryService(
-                registry_service=SimpleNamespace(get_service=AsyncMock(return_value=service)),
-                providers={
-                    "prometheus": PrometheusMetricsProvider(
-                        http_client=upstream, outbound_policy=POLICY, profile_store=profiles
-                    )
-                },
-            )
-
-            async def query():
-                if provider == "prometheus-pods":
-                    return await query_service.query_service_pods("orders")
-                return await query_service.query_service_metrics(
-                    "orders", StudioMetricsQuery(groups=[StudioMetricGroup.CPU_USAGE])
-                )
-
+            query = _prometheus_query(profiles, upstream, provider.removeprefix("prometheus-"))
             error_type = StudioMetricsProviderError
         for _ in range(2):
             with pytest.raises(error_type) as exc:
