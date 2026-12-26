@@ -20,24 +20,22 @@ function collectAdvisories(vulnerabilities, packageName, visiting = new Set()) {
     throw new Error(`Dependency audit contains a cycle through ${packageName}.`);
   }
   const vulnerability = vulnerabilities[packageName];
-  if (!vulnerability) {
-    return new Set();
+  if (!Array.isArray(vulnerability?.via) || vulnerability.via.length === 0) {
+    // Preserve unresolved branches alongside known advisories through every ancestor.
+    return new Set([null]);
   }
 
   const nextVisiting = new Set(visiting);
   nextVisiting.add(packageName);
   const advisories = new Set();
-  for (const via of vulnerability.via ?? []) {
+  for (const via of vulnerability.via) {
     if (typeof via === "string") {
       for (const advisory of collectAdvisories(vulnerabilities, via, nextVisiting)) {
         advisories.add(advisory);
       }
       continue;
     }
-    const advisory = advisoryFromVia(via);
-    if (advisory) {
-      advisories.add(advisory);
-    }
+    advisories.add(advisoryFromVia(via) || null);
   }
   return advisories;
 }
@@ -63,7 +61,7 @@ function activeExceptionMap(configuration, now) {
     }
 
     const expiresAt = Date.parse(`${exception.expires_on}T23:59:59.999Z`);
-    if (Number.isNaN(expiresAt)) {
+    if (Number.isNaN(expiresAt) || new Date(expiresAt).toISOString().slice(0, 10) !== exception.expires_on) {
       throw new Error(`Invalid expiration date for ${exception.advisory}: ${exception.expires_on}`);
     }
     exceptions.set(exception.advisory, {
@@ -91,10 +89,12 @@ export function evaluateAudit(audit, configuration, now = new Date()) {
     if (!BLOCKING_SEVERITIES.has(vulnerability.severity)) {
       continue;
     }
-    const advisories = [...collectAdvisories(vulnerabilities, packageName)].sort();
+    const collected = collectAdvisories(vulnerabilities, packageName);
+    const incomplete = collected.delete(null);
+    const advisories = [...collected].sort();
     const matchingExceptions = advisories.map((advisory) => exceptions.get(advisory));
     const isAllowed =
-      advisories.length > 0 &&
+      !incomplete &&
       matchingExceptions.every(
         (exception) => exception && !exception.expired && exception.packages.includes(packageName),
       );

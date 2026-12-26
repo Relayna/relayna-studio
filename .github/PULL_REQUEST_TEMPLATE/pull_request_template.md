@@ -39,11 +39,8 @@ environment variables, or other user-facing behavior.
 
 <!-- List the commands run and any manual verification. -->
 
-- [ ] `make format`
-- [ ] `make lint`
-- [ ] `make typecheck`
-- [ ] `make test`
-- [ ] `make -C studio/backend format`
+- [ ] `uv run --project studio/backend --extra dev pytest tests -q`
+- [ ] `make -C studio/backend format-check`
 - [ ] `make -C studio/backend lint`
 - [ ] `make -C studio/backend typecheck`
 - [ ] `make -C studio/backend test`
