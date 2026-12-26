@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
 from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
+from relayna_studio.federation import JoinMode, StudioFederationService
 from relayna_studio.registry import CapabilityRefreshError, HttpCapabilityFetcher
 
 from relayna.api import AliasConfigSummary, CapabilityDocument, CapabilityServiceMetadata
@@ -1091,6 +1093,58 @@ def test_task_history_pages_include_scoped_gateway_and_cell_evidence(monkeypatch
         gap = client.get(history, params={"task_id": "gap"}).json()
         assert gap["code"] == "history_cursor_gap" and gap["retryable"] is True
         assert client.get(history, params={"task_id": "slow", "max_seconds": 0.01}).json()["code"] == "upstream_timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_peers", [False, True])
+async def test_federated_joins_only_probe_other_services(with_peers: bool) -> None:
+    ids = ["source", "z", "a", "denied", "offline"] if with_peers else ["source"]
+    records = [make_record(service_id=sid, base_url=f"https://{sid}.example.test") for sid in ids]
+    registry = AsyncMock()
+    registry.get_service.return_value = records[0]
+    registry.list_services.return_value = records
+    children = ["first", "shared", "last"]
+    source_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sid = request.url.host.split(".")[0]
+        path = request.url.path
+        if sid == "source":
+            source_paths.append(path)
+            if path == "/history":
+                return httpx.Response(200, json={"events": []})
+            if path == "/dlq/messages":
+                return httpx.Response(200, json={"items": []})
+            if path == "/executions/root/graph":
+                return httpx.Response(200, json={"related_task_ids": children})
+        if sid == "denied":
+            return httpx.Response(403)
+        if sid == "offline":
+            raise httpx.ReadError("connection dropped")
+        task_id = path.removeprefix("/status/")
+        if sid == "source" or task_id == "shared" or (sid, task_id) in {("z", "first"), ("a", "last")}:
+            return httpx.Response(200, json={"task_id": task_id, "event": {"status": "running"}})
+        return httpx.Response(404, json={"detail": "No status found for task_id."})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        service = StudioFederationService(registry, client)
+        detail = await service.get_task_detail("source", "root", join=JoinMode.ALL)
+        search = await service.search_tasks("root", join=JoinMode.ALL)
+
+    assert [ref.task_id for ref in detail.task_ref.child_refs] == children
+    assert [ref.matched_value for ref in detail.joined_refs] == (["first", "last"] if with_peers else [])
+    assert [item.matched_value for item in search.joined_items] == (["last", "first"] if with_peers else [])
+    assert detail.join_warnings == search.join_warnings
+    assert [(w.code, w.matched_value) for w in detail.join_warnings] == (
+        [("ambiguous_join_candidate", "shared")] if with_peers else []
+    )
+    assert detail.errors == []
+    assert [(e.service_id, e.code) for e in search.errors] == (
+        [("denied", "upstream_auth_failure"), ("offline", "upstream_transport_error")] if with_peers else []
+    )
+    assert sorted(source_paths) == sorted(
+        ["/status/root", "/history", "/dlq/messages", "/executions/root/graph"] * 2 + ["/status/root"]
+    )
 
 
 def test_task_detail_join_all_adds_cross_service_identity_refs(monkeypatch) -> None:
