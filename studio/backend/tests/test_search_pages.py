@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from relayna_studio import RedisServiceRegistryStore, ServiceRegistryService
+from relayna_studio import RedisServiceRegistryStore, ServiceRegistryService, StudioLogEntry, StudioLogListResponse
 from relayna_studio.events import RedisStudioEventStore
 from relayna_studio.federation import StudioFederationService, create_federation_router
 from relayna_studio.search import (
@@ -17,7 +17,7 @@ from relayna_studio.search import (
     StudioTaskSearchQuery,
     create_studio_search_router,
 )
-from test_studio_search import _create_service
+from test_studio_search import _create_service, _make_log_config
 
 
 def _search() -> StudioSearchService:
@@ -65,6 +65,73 @@ async def test_redis_search_continues_after_deleted_boundary_with_tied_times():
     second = await search.search_tasks(query.model_copy(update={"cursor": first.next_cursor}))
     assert [item.task_id for item in second.items] == ["b", "a"]
     assert second.next_cursor is None
+
+
+@pytest.mark.asyncio
+async def test_correlation_fallback_follows_loki_cursors_past_duplicate_and_conflicting_rows():
+    search = _search()
+    await _create_service(search.registry_service, "payments-api", log_config=_make_log_config())
+    logs = AsyncMock()
+    search.log_query_service = logs
+    seen = []
+
+    async def read(service_id, query):
+        assert query.from_time == "2026-04-10T08:00:00Z"
+        seen.append(query.before)
+        task_id, correlation, cursor = {
+            None: ("first", "corr", "30"),
+            "30": ("first", "corr", "20"),
+            "20": ("other", "wrong", "10"),
+            "10": ("second#2", "corr", None),
+        }[query.before]
+        item = StudioLogEntry(
+            service_id=service_id,
+            task_id=task_id,
+            correlation_id=correlation,
+            timestamp=f"2026-04-10T09:00:{query.before or '40'}Z",
+            source="worker",
+            message="running",
+        )
+        return StudioLogListResponse(count=1, items=[item], next_cursor=cursor)
+
+    logs.query_service_logs.side_effect = read
+    query = StudioTaskSearchQuery(correlation_id="corr", limit=1, from_timestamp="2026-04-10T08:00:00")
+    first = await search.search_tasks(query)
+    assert [item.task_id for item in first.items] == ["first"]
+    assert first.next_cursor
+    second = await search.search_tasks(query.model_copy(update={"cursor": first.next_cursor}))
+    assert [item.task_id for item in second.items] == ["second#2"]
+    assert second.items[0].detail_path.endswith("second%232")
+    assert second.next_cursor is None
+    assert seen == [None, "30", "20", "10"] * 2
+
+
+@pytest.mark.asyncio
+async def test_loki_fallback_orders_ties_across_pages_and_stops_on_repeated_cursor():
+    search = _search()
+    await _create_service(search.registry_service, "payments-api", log_config=_make_log_config())
+    logs = AsyncMock()
+    search.log_query_service = logs
+    logs.query_service_logs.side_effect = [
+        StudioLogListResponse(
+            count=1,
+            items=[
+                StudioLogEntry(
+                    service_id="payments-api",
+                    task_id=task_id,
+                    correlation_id="corr",
+                    timestamp="2026-04-10T09:00:00Z",
+                    source="worker",
+                    message="running",
+                )
+            ],
+            next_cursor="10",
+        )
+        for task_id in ("a", "z")
+    ]
+    result = await search.search_tasks(StudioTaskSearchQuery(correlation_id="corr", limit=1))
+    assert [item.task_id for item in result.items] == ["z"]
+    assert result.next_cursor and logs.query_service_logs.await_count == 2
 
 
 @pytest.mark.asyncio

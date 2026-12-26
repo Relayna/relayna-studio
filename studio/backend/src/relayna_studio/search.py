@@ -6,7 +6,7 @@ import binascii
 import json
 import logging
 import re
-from collections.abc import Awaitable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import batched
@@ -19,6 +19,7 @@ from .events import _parse_timestamp
 from .identity import _task_detail_path
 from .logs import (
     StudioLogConfigError,
+    StudioLogEntry,
     StudioLogListResponse,
     StudioLogProviderError,
     StudioLogProviderNotConfiguredError,
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from .events import StudioControlPlaneEvent, StudioEventStore
 
 _TASK_METADATA_BATCH_SIZE = 500
+_LOKI_FALLBACK_SCAN_SECONDS = 10
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -624,14 +626,14 @@ class StudioSearchService(StudioSearchIndexer):
 
         requested_task_id = _normalize_optional_string(query.task_id)
         requested_correlation_id = _normalize_optional_string(query.correlation_id)
+        boundary = _task_cursor_key(query.cursor) if query.cursor else None
         documents_by_id: dict[str, StudioTaskSearchDocument] = {}
         for service in services:
             if service.log_config is None:
                 continue
-            logs = await self._query_loki_fallback_logs(service, query)
-            if logs is None:
-                continue
-            for entry in logs.items:
+            eligible = 0
+            cutoff = None
+            async for entry in self._loki_fallback_entries(service, query):
                 message_fields = _json_log_fields(entry.message)
                 entry_correlation_id = _normalize_optional_string(entry.correlation_id)
                 message_correlation_id = _message_field(message_fields, "correlation_id")
@@ -661,7 +663,7 @@ class StudioSearchService(StudioSearchIndexer):
                     or (existing.correlation_id if existing is not None else None)
                 )
                 if existing is None:
-                    documents_by_id[document_id] = StudioTaskSearchDocument(
+                    document = StudioTaskSearchDocument(
                         service_id=service.service_id,
                         service_name=service.name,
                         environment=service.environment,
@@ -674,6 +676,15 @@ class StudioSearchService(StudioSearchIndexer):
                         detail_path=_task_detail_path(service.service_id, task_id),
                         source="loki_fallback",
                     )
+                    documents_by_id[document_id] = document
+                    key = _task_sort_key(document)
+                    if boundary is None or key < boundary:
+                        eligible += 1
+                        if eligible == query.limit:
+                            cutoff = key[0]
+                        elif cutoff is not None and key[0] < cutoff:
+                            # Loki orders by time. Finish all ties and keep one older task for lookahead.
+                            break
                     continue
                 documents_by_id[document_id] = existing.model_copy(
                     update={
@@ -688,8 +699,31 @@ class StudioSearchService(StudioSearchIndexer):
         items.sort(key=_task_sort_key, reverse=True)
         return items
 
-    async def _query_loki_fallback_logs(
+    async def _loki_fallback_entries(
         self, service: ServiceRecord, query: StudioTaskSearchQuery
+    ) -> AsyncIterator[StudioLogEntry]:
+        before = None
+        seen: set[str] = set()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _LOKI_FALLBACK_SCAN_SECONDS
+        while loop.time() < deadline:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    logs = await self._query_loki_fallback_logs(service, query, before=before)
+            except TimeoutError:
+                return
+            if logs is None:
+                return
+            for entry in logs.items:
+                yield entry
+            before = logs.next_cursor
+            # An exact task search can only produce one document per service.
+            if not before or before in seen or _normalize_optional_string(query.task_id) is not None:
+                return
+            seen.add(before)
+
+    async def _query_loki_fallback_logs(
+        self, service: ServiceRecord, query: StudioTaskSearchQuery, *, before: str | None = None
     ) -> StudioLogListResponse | None:
         if self.log_query_service is None:
             return None
@@ -709,7 +743,8 @@ class StudioSearchService(StudioSearchIndexer):
                 query=text_query,
                 from_time=_isoformat(_parse_datetime(query.from_timestamp)),
                 to_time=_isoformat(_parse_datetime(query.to_timestamp)),
-                limit=min(max(1, query.limit), 200),
+                before=before,
+                limit=200 if task_id is None else min(max(1, query.limit), 200),
             )
             return await self.log_query_service.query_service_logs(service.service_id, log_query)
         except (
