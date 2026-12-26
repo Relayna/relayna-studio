@@ -44,9 +44,7 @@ class _ProfileStore:
             )
             return list(rows.scalars())
 
-    async def save(
-        self, service_id: str, environment: str, profile: dict[str, Any], *, expected_base_url: str
-    ) -> None:
+    async def save(self, service_id: str, environment: str, profile: dict[str, Any], *, expected_base_url: str) -> None:
         async with self.required().transaction() as session:
             # A deletion or target change can commit while the schema is being resolved.
             # Recheck the reviewed target under the same lock as registry writes.
@@ -119,6 +117,15 @@ def _admin(request: Request) -> None:
         raise HTTPException(403, "Studio administrator access is required.")
 
 
+def _service_relative_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and path.startswith("/")
+        and not path.startswith("//")
+        and not any(c in path for c in ("?", "#", "\\"))
+    )
+
+
 def _config(original: dict[str, Any], index: int) -> dict[str, Any]:
     """Copy supported execution fields; discard source inputs, credentials and faults."""
     runtime = original["runtime"]
@@ -140,20 +147,10 @@ def _config(original: dict[str, Any], index: int) -> dict[str, Any]:
     if journey.get("adapter") == "relayna":
         lifecycle = journey.get("relayna", {})
         events = lifecycle.get("eventsPath", "")
-        if (
-            not isinstance(events, str)
-            or not events.startswith("/")
-            or events.startswith("//")
-            or any(c in events for c in ("?", "#", "\\"))
-        ):
+        if not _service_relative_path(events):
             raise ValueError("Task events must use a service-relative path.")
     path = journey["path"]
-    if (
-        not isinstance(path, str)
-        or not path.startswith("/")
-        or path.startswith("//")
-        or any(c in path for c in ("?", "#", "\\"))
-    ):
+    if not _service_relative_path(path):
         raise ValueError("The operation must use a service-relative path without query or fragment.")
     from ._openapi import _is_sdk_operation
 
@@ -328,9 +325,7 @@ def _import_router(bridge: _Chamber) -> APIRouter:
             "workloads": [w["name"] for w in config["deployment"]["workloads"]],
             "files": bridge.files(journey),
             "input_schema": schema["input_schema"],
-            "max_vus": 4,
-            "max_iterations": 20,
-            "max_duration_seconds": 300,
+            **{key: profile[key] for key in ("max_vus", "max_iterations", "max_duration_seconds")},
         }
 
     @router.post("/preview")

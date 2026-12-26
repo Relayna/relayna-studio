@@ -123,6 +123,8 @@ def test_import_preview_save_retry_delete_without_execution(imported):
     assert "config" not in preview and "repo" not in preview
     assert preview["input_schema"]["properties"]["text"]["type"] == "string"
     assert preview["environment"] == "staging"
+    assert "chamber_origin" not in preview
+    assert (preview["max_vus"], preview["max_iterations"], preview["max_duration_seconds"]) == (4, 20, 300)
     payload = save_payload(preview)
     saved = client.post(BASE, json=payload)
     assert saved.status_code == 201, saved.text
@@ -274,6 +276,5 @@ def test_import_uses_configured_openapi_path(imported):
 def test_connection_edit_invalidates_import_preview_and_foreign_endpoint_profiles(imported):
     client, bridge, *_ = imported
     preview = client.post(BASE + "/preview", json={"run_id": "run-1"}).json()
-    bridge.url = "http://other.internal"
-    bridge.connections.deployment_url = bridge.url
+    bridge.connections.deployment_url = "http://other.internal"
     assert client.post(BASE, json=save_payload(preview)).status_code == 409

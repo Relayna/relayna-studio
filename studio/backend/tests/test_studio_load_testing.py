@@ -122,6 +122,7 @@ def test_plan_start_retry_status_cancel_and_history(harness):
     assert len([request for request in calls if request.url.path == "/api/v1/runs"]) == 2
     status = client.get(f"{BASE}/{identity}").json()
     assert status["tasks"][0]["task_id"] == "task-1"
+    assert status["task_count"] == 1 and status["tasks_truncated"] is False
     assert len(status["output"]) == 65536
     assert "private" not in json.dumps(status) and "never-forward" not in json.dumps(status)
     assert status["result"]["readiness_score"] is None
