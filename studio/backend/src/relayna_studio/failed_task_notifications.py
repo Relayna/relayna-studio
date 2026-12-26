@@ -344,7 +344,7 @@ class FailedTaskEmailNotificationService:
                 limit=self.config.scan_limit,
             )
             items.extend(item for item in payload.get("items", []) if isinstance(item, dict))
-            next_cursor = _string_field(payload, "next_cursor")
+            next_cursor = _string_payload_field(payload, "next_cursor")
             if next_cursor is None or next_cursor in seen_cursors:
                 return items
             seen_cursors.add(next_cursor)
@@ -517,6 +517,9 @@ def _string_field(payload: dict[str, Any], key: str) -> str | None:
 
 def _item_key(item: dict[str, Any]) -> str:
     return f"{_string_field(item, 'service_id') or ''}:{_string_field(item, 'failure_id') or ''}"
+
+
+_string_payload_field = _string_field
 
 
 def _normalize_batch_wait_seconds(value: Any) -> int:

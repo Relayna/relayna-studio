@@ -14,17 +14,17 @@ from pydantic import BaseModel, Field, ValidationError
 
 from relayna.api import HEALTH_WORKERS_ROUTE_ID, CapabilityDocument, WorkerHeartbeatListResponse, WorkerHeartbeatSummary
 
+from . import registry
 from .events import RedisStudioEventStore, StudioServiceActivitySnapshot, _parse_timestamp
 from .registry import (
     CapabilityRefreshError,
+    OutboundUrlPolicyError,
     ServiceNotFoundError,
     ServiceRecord,
     ServiceRegistryService,
     ServiceStatus,
     StudioOutboundUrlPolicy,
-    _validate_service_url,
 )
-from .registry import OutboundUrlPolicyError as OutboundUrlPolicyError
 
 if TYPE_CHECKING:
     from .search import StudioSearchIndexer
@@ -343,7 +343,7 @@ class StudioHealthRefreshService:
         return WorkerHeartbeatListResponse.model_validate(response.json())
 
     def _validate_service_base_url(self, service: ServiceRecord) -> None:
-        _validate_service_url(service, self.outbound_policy or StudioOutboundUrlPolicy())
+        registry._validate_service_url(service, self.outbound_policy or StudioOutboundUrlPolicy())
 
     def _materialize_document(
         self,
@@ -557,6 +557,7 @@ __all__ = [
     "HttpStatusSummary",
     "ObservationFreshnessState",
     "ObservationFreshnessSummary",
+    "OutboundUrlPolicyError",
     "RedisStudioHealthStore",
     "StudioHealthRefreshService",
     "StudioHealthRefreshWorker",
