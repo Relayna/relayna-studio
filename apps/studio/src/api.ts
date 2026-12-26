@@ -752,8 +752,8 @@ export function createRecoveryPlan(selection: import("./types").RecoverySelectio
 }
 
 export function fetchRecoveryPlans(environment: string, offset = 0) {
-  return requestJson<{ items: import("./types").RecoveryPlan[]; count: number }>(
-    `/studio/recovery/plans?${new URLSearchParams({ ...(environment ? { environment } : {}), offset: String(offset) })}`,
+  return requestJson<{ items: import("./types").RecoveryPlanSummary[]; count: number }>(
+    `/studio/recovery/plans?${new URLSearchParams({ ...(environment ? { environment } : {}), offset: String(offset), summary: "true" })}`,
   );
 }
 

@@ -126,6 +126,36 @@ describe("Recovery Center", () => {
     } finally { hidden.mockRestore(); vi.useRealTimers(); }
   });
 
+  it("keeps a slow summary poll single-flight and recovers from a dropped connection", async () => {
+    vi.useFakeTimers();
+    try {
+      const summary = {
+        plan_id: plan.plan_id, service_name: plan.service_name, environment: plan.environment,
+        state: plan.state, created_at: plan.created_at,
+        report: { selected: 2, observed_success: 1, unknown_acceptance: 1 },
+      };
+      let drop!: (error: Error) => void;
+      vi.mocked(api.fetchRecoveryPlans)
+        .mockRejectedValueOnce(new Error("Offline"))
+        .mockResolvedValueOnce({ items: [summary], count: 1 })
+        .mockReturnValueOnce(new Promise((_, reject) => { drop = reject; }))
+        .mockResolvedValueOnce({ items: [plan], count: 1 });
+      mount("/recovery?environment=staging");
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText(/Offline/)).toBeInTheDocument();
+      expect(screen.queryByText(/No recovery plans yet|0 plans in staging/)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+      expect(api.fetchRecoveryPlans).toHaveBeenCalledTimes(3);
+      await act(async () => { drop(new Error("Connection lost")); });
+      expect(screen.getByText(/Connection lost.*Displayed progress may be stale/)).toBeInTheDocument();
+      expect(screen.getByText(/1\/2 observed successes · 1 acceptance unknown/)).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(screen.queryByText(/Displayed progress may be stale/)).toBeNull();
+      expect(screen.getByText(/0\/2 observed successes/)).toBeInTheDocument();
+      expect(api.fetchRecoveryPlan).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("keeps one slow plan read in flight and reports a failed refresh on return", async () => {
     vi.useFakeTimers();
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);

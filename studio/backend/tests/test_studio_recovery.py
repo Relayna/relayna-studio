@@ -175,6 +175,7 @@ async def test_preview_partial_read_failure_and_unavailable_runtime(upstream):
     app.include_router(_create_recovery_router(None))
     with TestClient(app) as client:
         assert client.get("/studio/recovery/plans").status_code == 503
+        assert client.get("/studio/recovery/plans?summary=true").status_code == 503
         assert client.post("/studio/recovery/preview", json=selection().model_dump()).status_code == 503
 
 
@@ -206,6 +207,35 @@ async def test_create_is_idempotent_reserves_cohort_and_requires_same_preview(da
     assert listing["count"] == 1 and listing["items"][0]["report"]["requested"] == 0
     assert not (await service.store.list("production", 0))["items"]
     assert "request_hash" not in listing["items"][0]
+
+
+@real_database
+@pytest.mark.asyncio
+async def test_plan_summaries_match_full_reports_and_page_scope(database, upstream):
+    service = _RecoveryService(database, upstream.federation)
+    plan, _ = await create(service, count=5, note="Internal note")
+    plan["items"][0].update(dispatch_state="accepted", outcome="succeeded")
+    plan["items"][1].update(dispatch_state="accepted", outcome="pending")
+    plan["items"][2].update(dispatch_state="unknown", outcome="unknown")
+    plan["items"][3].update(dispatch_state="dispatching")
+    plan["items"][4].update(override_payload={"private": True})
+    async with database.transaction() as session:
+        await session.execute(update(_recovery_plans).values(document=plan))
+    full = (await service.store.list("staging", 0))["items"][0]
+    assert full["items"][4]["override_payload"] == {"private": True}
+    summary = await service.store.list("staging", 0, summary=True)
+    row = summary["items"][0]
+    assert row == {
+        "plan_id": plan["plan_id"],
+        "service_name": "Payments",
+        "environment": "staging",
+        "state": "ready",
+        "created_at": plan["created_at"],
+        "report": {"selected": 5, "observed_success": 1, "unknown_acceptance": 2},
+    }
+    assert row["report"].items() <= full["report"].items()
+    assert await service.store.list("staging", 1, summary=True) == {"items": [], "count": 1, "offset": 1}
+    assert await service.store.list("production", 0, summary=True) == {"items": [], "count": 0, "offset": 0}
 
 
 @real_database
@@ -489,6 +519,11 @@ async def test_http_contract_authorization_and_pinned_proxy_end_to_end(database,
             assert detail["items"][0]["replacement_task_id"] == "replacement"
             actor = actor.model_copy(update={"role": "readonly"})
             assert (await client.post("/studio/recovery/preview", json=payload)).status_code == 403
+            listing = (await client.get("/studio/recovery/plans?summary=true&environment=staging")).json()
+            assert listing["count"] == 1 and listing["offset"] == 0
+            assert listing["items"][0]["plan_id"] == plan["plan_id"]
+            assert "items" not in listing["items"][0]
+            assert (await client.get("/studio/recovery/plans")).json()["items"] == [detail]
             assert (await client.get(f"/studio/recovery/plans/{plan['plan_id']}")).status_code == 200
             assert (
                 await client.post(

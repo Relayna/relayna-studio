@@ -111,27 +111,46 @@ def _fingerprint(detail: dict[str, Any]) -> str:
     )
 
 
+def _progress_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "selected": len(items),
+        "observed_success": sum(item.get("outcome") == "succeeded" for item in items),
+        "unknown_acceptance": sum(item["dispatch_state"] in {"unknown", "dispatching"} for item in items),
+    }
+
+
+def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "plan_id": plan["plan_id"],
+        "service_name": plan["service_name"],
+        "environment": plan["environment"],
+        "state": plan["state"],
+        "created_at": plan["created_at"],
+        "report": _progress_counts(plan["items"]),
+    }
+
+
 def _report(plan: dict[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(plan)
     items = result["items"]
     requested = [item for item in items if item.get("requested_at")]
     accepted = [item for item in items if item.get("accepted_at")]
-    succeeded = [item for item in items if item.get("outcome") == "succeeded"]
+    progress = _progress_counts(items)
     failed = [item for item in items if item.get("outcome") == "failed"]
     result["report"] = {
-        "selected": len(items),
+        "selected": progress["selected"],
         "requested": len(requested),
         "accepted": len(accepted),
-        "observed_success": len(succeeded),
+        "observed_success": progress["observed_success"],
         "observed_failure": len(failed),
-        "unknown_acceptance": sum(item["dispatch_state"] in {"unknown", "dispatching"} for item in items),
+        "unknown_acceptance": progress["unknown_acceptance"],
         "unknown_outcome": sum(item.get("outcome") == "unknown" for item in items),
         "awaiting_outcome": sum(item.get("outcome") == "pending" for item in items),
         "not_dispatched": sum(not item.get("requested_at") for item in items),
         "repeated_failures": len(failed),
         "cohort_recovery_seconds": None,
     }
-    if len(succeeded) == len(items) and plan.get("started_at"):
+    if progress["observed_success"] == len(items) and plan.get("started_at"):
         result["report"]["cohort_recovery_seconds"] = max(
             0,
             (
@@ -156,7 +175,7 @@ class _RecoveryStore:
             raise HTTPException(404, "Recovery plan not found.")
         return copy.deepcopy(doc)
 
-    async def list(self, environment: str | None, offset: int) -> dict[str, Any]:
+    async def list(self, environment: str | None, offset: int, *, summary: bool = False) -> dict[str, Any]:
         condition = _recovery_plans.c.document["environment"].as_string() == environment if environment else true()
         async with self.database.transaction() as session:
             count = await session.scalar(select(func.count()).select_from(_recovery_plans).where(condition))
@@ -169,7 +188,8 @@ class _RecoveryStore:
                     .limit(50)
                 )
             ).all()
-        return {"items": [_report(doc) for doc in docs], "count": count, "offset": offset}
+        render = _plan_summary if summary else _report
+        return {"items": [render(doc) for doc in docs], "count": count, "offset": offset}
 
     async def create(self, document: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -723,8 +743,12 @@ def _create_recovery_router(service: _RecoveryService | None) -> APIRouter:
             return exc.to_response()
 
     @router.get("/studio/recovery/plans")
-    async def plans(environment: str | None = None, offset: int = Query(default=0, ge=0, le=100000)):
-        return await require().store.list(environment, offset)
+    async def plans(
+        environment: str | None = None,
+        offset: int = Query(default=0, ge=0, le=100000),
+        summary: bool = False,
+    ):
+        return await require().store.list(environment, offset, summary=summary)
 
     @router.get("/studio/recovery/plans/{plan_id}")
     async def detail(plan_id: UUID):

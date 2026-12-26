@@ -131,6 +131,13 @@ The additive Studio routes are:
 | GET | `/studio/recovery/plans/{plan_id}` | Read progress and report |
 | POST | `/studio/recovery/plans/{plan_id}/control` | `batch`, `pause`, `resume`, or `stop`, with `version` and optional `count` |
 
+The Recovery Center list adds `summary=true` to each poll. Each row contains
+`plan_id`, `service_name`, `environment`, `state`, `created_at`, and a `report`
+with `selected`, `observed_success`, and `unknown_acceptance`. Environment
+filtering, ordering, page size, count, and offset stay the same. Omit the
+parameter to list full plans. Older servers ignore it and return full plans,
+which the list can still display. Opening a plan fetches its full report.
+
 Backends with automatic startup migrations apply the bundled chain before
 starting Recovery workers. For older releases, or to migrate explicitly before
 deployment, run:
