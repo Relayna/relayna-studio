@@ -365,11 +365,15 @@ Validate the revised snapshot again before import.
 
 Back up both systems. PostgreSQL contains durable Studio data; Redis contains
 active browser sessions, login transactions, live-delivery state, and caches.
-A typical PostgreSQL backup is:
+For a PostgreSQL restore drill, set `BACKUP_DATABASE_URL` to the Studio source
+and `RESTORE_DATABASE_URL` to a separate, empty test database. Use
+[libpq connection URIs](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS)
+(`postgresql://` or `postgres://`) for both. Studio's `postgresql+asyncpg://`
+scheme is specific to SQLAlchemy. Use a fresh, private directory for the dump.
 
 ```bash
-pg_dump --format=custom --no-owner --file=relayna-studio.dump "$RELAYNA_STUDIO_DATABASE_URL"
-pg_restore --clean --if-exists --no-owner --dbname="$RESTORE_DATABASE_URL" relayna-studio.dump
+pg_dump --format=custom --file=relayna-studio.dump --dbname="${BACKUP_DATABASE_URL:?}" &&
+  pg_restore --single-transaction --no-owner --dbname="${RESTORE_DATABASE_URL:?}" relayna-studio.dump
 ```
 
 Test restores regularly and verify the Alembic revision, table counts,
