@@ -229,9 +229,7 @@ loki.source.kubernetes "pods" {
 loki.process "relayna" {
   stage.json {
     expressions = {
-      level          = "level",
-      task_id        = "task_id",
-      correlation_id = "correlation_id",
+      level = "level",
     }
   }
 
@@ -445,7 +443,9 @@ OTEL_SERVICE_NAME=orders-api
 ## Studio service registration
 
 Register each Relayna service with `log_config`, `metrics_config`, and
-`trace_config` when all observability phases are enabled:
+`trace_config` when all observability phases are enabled. Leave
+`correlation_id_label` null for the Alloy pipeline above. Set it only when
+your Loki streams carry a correlation ID label.
 
 ```json
 {
@@ -470,7 +470,7 @@ Register each Relayna service with `log_config`, `metrics_config`, and
     "task_match_mode": "contains",
     "task_match_template": "{task_id}",
     "task_id_label": null,
-    "correlation_id_label": "correlation_id",
+    "correlation_id_label": null,
     "level_label": "level"
   },
   "metrics_config": {
@@ -688,10 +688,15 @@ metadata:
     prometheus.io/path: "/metrics"
 ```
 
-Register the service in Studio with all three provider configs:
+Register the service with a Studio administrator account. In Entra mode,
+use a signed-in admin session with its CSRF token. For an operator-mode
+sandbox, set `STUDIO_URL` to the trusted HTTPS origin and load
+`STUDIO_OPERATOR_TOKEN` from your secret manager. The `internal_network`
+setting describes how Studio connects to Orders API.
 
 ```bash
-curl -X POST http://studio-backend.studio.svc.cluster.local:8000/studio/services \
+curl --fail-with-body --proto '=https' "${STUDIO_URL:?}/studio/services" \
+  --header @- <<< "Authorization: Bearer ${STUDIO_OPERATOR_TOKEN:?}" \
   -H 'Content-Type: application/json' \
   -d '{
     "service_id": "orders-api",
@@ -763,16 +768,16 @@ kube-state-metrics with Relayna-compatible scrape, log-label, and OTLP trace
 forwarding defaults for all four phases. Review storage classes, resource
 requests, retention, auth, and network policy before using it in production.
 
-Useful overrides:
+To override the defaults, export these variables before running the script:
 
 ```bash
-NAMESPACE=observability
-STORAGE_CLASS=managed-csi
-LOKI_STORAGE_SIZE=10Gi
-PROMETHEUS_STORAGE_SIZE=20Gi
-TEMPO_STORAGE_SIZE=10Gi
-LOKI_RETENTION=168h
-PROMETHEUS_RETENTION=15d
-TEMPO_RETENTION=168h
-TEMPO_IMAGE=grafana/tempo:latest
+export NAMESPACE=observability
+export STORAGE_CLASS=managed-csi
+export LOKI_STORAGE_SIZE=10Gi
+export PROMETHEUS_STORAGE_SIZE=20Gi
+export TEMPO_STORAGE_SIZE=10Gi
+export LOKI_RETENTION=168h
+export PROMETHEUS_RETENTION=15d
+export TEMPO_RETENTION=168h
+export TEMPO_IMAGE=grafana/tempo:latest
 ```

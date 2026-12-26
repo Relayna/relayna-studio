@@ -378,9 +378,7 @@ data:
     loki.process "relayna" {
       stage.json {
         expressions = {
-          level          = "level",
-          task_id        = "task_id",
-          correlation_id = "correlation_id",
+          level = "level",
         }
       }
 
