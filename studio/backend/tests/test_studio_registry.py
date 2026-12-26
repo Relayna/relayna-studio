@@ -22,6 +22,7 @@ from relayna_studio import (
     create_studio_app,
     normalize_base_url,
 )
+from relayna_studio.registry import CapabilityRefreshError, DuplicateServiceError
 
 from relayna.api import AliasConfigSummary, CapabilityDocument, CapabilityServiceMetadata
 
@@ -144,199 +145,165 @@ def test_normalize_base_url_trims_slashes_and_lowercases_scheme_and_host() -> No
 
 def test_normalize_base_url_rejects_invalid_inputs() -> None:
     for value in ("ftp://example.test", "https://example.test/path?x=1", "https://user@example.test"):
-        try:
+        with pytest.raises(ValueError):
             normalize_base_url(value)
-        except ValueError:
-            continue
-        raise AssertionError(f"Expected ValueError for {value!r}")
 
 
-def test_service_registry_rejects_disallowed_literal_ip_base_urls() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        registry_service = ServiceRegistryService(store=store)
+@pytest.mark.asyncio
+async def test_service_registry_rejects_disallowed_literal_ip_base_urls() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    registry_service = ServiceRegistryService(store=store)
 
-        for base_url in (
-            "http://169.254.169.254/latest/meta-data",
-            "http://127.0.0.1:8000",
-            "http://10.0.0.10:8000",
-        ):
-            with pytest.raises(ValueError, match="allowlist"):
-                await registry_service.create_service(
-                    CreateServiceRequest(
-                        service_id=f"svc-{base_url.split('//', 1)[1].split(':', 1)[0].replace('.', '-')}",
-                        name="Unsafe Service",
-                        base_url=base_url,
-                        environment="prod",
-                        auth_mode="internal_network",
-                    )
+    for base_url in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8000",
+        "http://10.0.0.10:8000",
+    ):
+        with pytest.raises(ValueError, match="allowlist"):
+            await registry_service.create_service(
+                CreateServiceRequest(
+                    service_id=f"svc-{base_url.split('//', 1)[1].split(':', 1)[0].replace('.', '-')}",
+                    name="Unsafe Service",
+                    base_url=base_url,
+                    environment="prod",
+                    auth_mode="internal_network",
                 )
-
-    asyncio.run(scenario())
-
-
-def test_service_registry_allows_private_ip_when_network_is_allowlisted() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        registry_service = ServiceRegistryService(
-            store=store,
-            outbound_policy=StudioOutboundUrlPolicy(allowed_networks=("10.0.0.0/8",)),
-        )
-
-        created = await registry_service.create_service(
-            CreateServiceRequest(
-                service_id="payments-api",
-                name="Payments API",
-                base_url="http://10.0.0.10:8000",
-                environment="prod",
-                auth_mode="internal_network",
             )
-        )
-
-        assert created.base_url == "http://10.0.0.10:8000"
-
-    asyncio.run(scenario())
 
 
-def test_service_registry_allows_cluster_dns_suffix_when_host_is_allowlisted() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        registry_service = ServiceRegistryService(
-            store=store,
-            outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=(".svc.cluster.local",)),
-        )
-
-        created = await registry_service.create_service(
-            CreateServiceRequest(
-                service_id="payments-api",
-                name="Payments API",
-                base_url="http://payments.default.svc.cluster.local:8000",
-                environment="prod",
-                auth_mode="internal_network",
-            )
-        )
-
-        assert created.base_url == "http://payments.default.svc.cluster.local:8000"
-
-    asyncio.run(scenario())
-
-
-def test_registry_store_enforces_duplicate_env_url_and_cleans_indexes_after_delete() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        record = make_record()
-
-        await store.create(record)
-
-        listed = await store.list_records()
-        assert [item.service_id for item in listed] == ["payments-api"]
-
-        try:
-            await store.create(make_record(service_id="payments-copy", base_url="https://payments.example.test/"))
-        except Exception as exc:
-            assert "already registered" in str(exc)
-        else:
-            raise AssertionError("Expected duplicate registration failure")
-
-        await store.delete("payments-api")
-
-        recreated = await store.create(make_record(service_id="payments-copy"))
-        assert recreated.service_id == "payments-copy"
-        assert await store.get("payments-api") is None
-
-    asyncio.run(scenario())
-
-
-def test_service_registry_service_rejects_healthy_status_patch_and_preserves_disabled_state() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        service = ServiceRegistryService(store=store)
-
-        await service.create_service(
-            CreateServiceRequest(
-                service_id="payments-api",
-                name="Payments API",
-                base_url="https://payments.example.test",
-                environment="prod",
-                tags=["core"],
-                auth_mode="internal_network",
-            )
-        )
-
-        disabled = await service.update_service("payments-api", UpdateServiceRequest(status=ServiceStatus.DISABLED))
-        assert disabled.status == ServiceStatus.DISABLED
-
-        renamed = await service.update_service("payments-api", UpdateServiceRequest(name="Payments Control API"))
-        assert renamed.status == ServiceStatus.DISABLED
-        assert renamed.name == "Payments Control API"
-
-        try:
-            await service.update_service("payments-api", UpdateServiceRequest(status=ServiceStatus.HEALTHY))
-        except ValueError as exc:
-            assert "only be set by refresh" in str(exc)
-        else:
-            raise AssertionError("Expected healthy status patch to fail")
-
-    asyncio.run(scenario())
-
-
-def test_service_registry_service_refresh_stores_capabilities_and_sets_healthy_status() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        fetcher = FakeCapabilityFetcher(
-            make_capability_document(supported_routes=["status.latest", "workflow.topology"])
-        )
-        service = ServiceRegistryService(store=store, capability_fetcher=fetcher)
-
-        await service.create_service(
-            CreateServiceRequest(
-                service_id="payments-api",
-                name="Payments API",
-                base_url="https://payments.example.test",
-                environment="prod",
-                tags=["core"],
-                auth_mode="internal_network",
-            )
-        )
-
-        refreshed = await service.refresh_service("payments-api")
-
-        assert fetcher.calls == ["https://payments.example.test"]
-        assert refreshed.status == ServiceStatus.HEALTHY
-        assert refreshed.capabilities == make_capability_document(
-            supported_routes=["status.latest", "workflow.topology"]
-        ).model_dump(mode="json")
-        assert refreshed.last_seen_at is not None
-
-    asyncio.run(scenario())
-
-
-def test_service_registry_service_refresh_preserves_disabled_status() -> None:
-    async def scenario() -> None:
-        store = RedisServiceRegistryStore(FakeRedis())
-        fetcher = FakeCapabilityFetcher(make_capability_document())
-        service = ServiceRegistryService(store=store, capability_fetcher=fetcher)
-
-        await store.create(make_record(status=ServiceStatus.DISABLED))
-
-        refreshed = await service.refresh_service("payments-api")
-
-        assert refreshed.status == ServiceStatus.DISABLED
-        assert refreshed.capabilities == make_capability_document().model_dump(mode="json")
-        assert refreshed.last_seen_at is not None
-
-    asyncio.run(scenario())
-
-
-def test_service_registry_router_supports_crud_duplicate_handling_and_live_refresh() -> None:
+@pytest.mark.asyncio
+async def test_service_registry_allows_private_ip_when_network_is_allowlisted() -> None:
     store = RedisServiceRegistryStore(FakeRedis())
     registry_service = ServiceRegistryService(
         store=store,
-        capability_fetcher=FakeCapabilityFetcher(make_capability_document(supported_routes=["status.latest"])),
+        outbound_policy=StudioOutboundUrlPolicy(allowed_networks=("10.0.0.0/8",)),
     )
+
+    created = await registry_service.create_service(
+        CreateServiceRequest(
+            service_id="payments-api",
+            name="Payments API",
+            base_url="http://10.0.0.10:8000",
+            environment="prod",
+            auth_mode="internal_network",
+        )
+    )
+
+    assert created.base_url == "http://10.0.0.10:8000"
+
+
+@pytest.mark.asyncio
+async def test_service_registry_allows_cluster_dns_suffix_when_host_is_allowlisted() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    registry_service = ServiceRegistryService(
+        store=store,
+        outbound_policy=StudioOutboundUrlPolicy(allowed_hosts=(".svc.cluster.local",)),
+    )
+
+    created = await registry_service.create_service(
+        CreateServiceRequest(
+            service_id="payments-api",
+            name="Payments API",
+            base_url="http://payments.default.svc.cluster.local:8000",
+            environment="prod",
+            auth_mode="internal_network",
+        )
+    )
+
+    assert created.base_url == "http://payments.default.svc.cluster.local:8000"
+
+
+@pytest.mark.asyncio
+async def test_registry_store_enforces_duplicate_env_url_and_cleans_indexes_after_delete() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    record = make_record()
+
+    await store.create(record)
+
+    listed = await store.list_records()
+    assert [item.service_id for item in listed] == ["payments-api"]
+
+    with pytest.raises(DuplicateServiceError, match="already registered"):
+        await store.create(make_record(service_id="payments-copy", base_url="https://payments.example.test/"))
+
+    await store.delete("payments-api")
+
+    recreated = await store.create(make_record(service_id="payments-copy"))
+    assert recreated.service_id == "payments-copy"
+    assert await store.get("payments-api") is None
+
+
+def payments_request() -> CreateServiceRequest:
+    return CreateServiceRequest(
+        service_id="payments-api",
+        name="Payments API",
+        base_url="https://payments.example.test",
+        environment="prod",
+        tags=["core"],
+        auth_mode="internal_network",
+    )
+
+
+@pytest.mark.asyncio
+async def test_service_registry_service_rejects_healthy_status_patch_and_preserves_disabled_state() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    service = ServiceRegistryService(store=store)
+
+    await service.create_service(payments_request())
+
+    disabled = await service.update_service("payments-api", UpdateServiceRequest(status=ServiceStatus.DISABLED))
+    assert disabled.status == ServiceStatus.DISABLED
+
+    renamed = await service.update_service("payments-api", UpdateServiceRequest(name="Payments Control API"))
+    assert renamed.status == ServiceStatus.DISABLED
+    assert renamed.name == "Payments Control API"
+
+    with pytest.raises(ValueError, match="only be set by refresh"):
+        await service.update_service("payments-api", UpdateServiceRequest(status=ServiceStatus.HEALTHY))
+
+
+@pytest.mark.asyncio
+async def test_service_registry_service_refresh_stores_capabilities_and_sets_healthy_status() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    fetcher = FakeCapabilityFetcher(make_capability_document(supported_routes=["status.latest", "workflow.topology"]))
+    service = ServiceRegistryService(store=store, capability_fetcher=fetcher)
+
+    await service.create_service(payments_request())
+
+    refreshed = await service.refresh_service("payments-api")
+
+    assert fetcher.calls == ["https://payments.example.test"]
+    assert refreshed.status == ServiceStatus.HEALTHY
+    assert refreshed.capabilities == make_capability_document(
+        supported_routes=["status.latest", "workflow.topology"]
+    ).model_dump(mode="json")
+    assert refreshed.last_seen_at is not None
+
+
+@pytest.mark.asyncio
+async def test_service_registry_service_refresh_preserves_disabled_status() -> None:
+    store = RedisServiceRegistryStore(FakeRedis())
+    fetcher = FakeCapabilityFetcher(make_capability_document())
+    service = ServiceRegistryService(store=store, capability_fetcher=fetcher)
+
+    await store.create(make_record(status=ServiceStatus.DISABLED))
+
+    refreshed = await service.refresh_service("payments-api")
+
+    assert refreshed.status == ServiceStatus.DISABLED
+    assert refreshed.capabilities == make_capability_document().model_dump(mode="json")
+    assert refreshed.last_seen_at is not None
+
+
+def registry_client(fetcher: FakeCapabilityFetcher | None = None) -> TestClient:
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(FakeRedis()), capability_fetcher=fetcher)
     app = FastAPI()
-    app.include_router(create_service_registry_router(service_registry=registry_service))
-    client = TestClient(app)
+    app.include_router(create_service_registry_router(service_registry=registry))
+    return TestClient(app)
+
+
+def test_service_registry_router_supports_crud_duplicate_handling_and_live_refresh() -> None:
+    client = registry_client(FakeCapabilityFetcher(make_capability_document()))
 
     create_response = client.post(
         "/studio/services",
@@ -353,17 +320,15 @@ def test_service_registry_router_supports_crud_duplicate_handling_and_live_refre
     assert create_response.json()["base_url"] == "https://payments.example.test"
     assert create_response.json()["status"] == "registered"
 
-    duplicate_response = client.post(
-        "/studio/services",
-        json={
-            "service_id": "payments-copy",
-            "name": "Payments Copy",
-            "base_url": "https://payments.example.test",
-            "environment": "prod",
-            "tags": [],
-            "auth_mode": "internal_network",
-        },
-    )
+    copy_payload = {
+        "service_id": "payments-copy",
+        "name": "Payments Copy",
+        "base_url": "https://payments.example.test",
+        "environment": "prod",
+        "tags": [],
+        "auth_mode": "internal_network",
+    }
+    duplicate_response = client.post("/studio/services", json=copy_payload)
     assert duplicate_response.status_code == 409
 
     list_response = client.get("/studio/services")
@@ -383,29 +348,12 @@ def test_service_registry_router_supports_crud_duplicate_handling_and_live_refre
     delete_response = client.delete("/studio/services/payments-api")
     assert delete_response.status_code == 204
 
-    recreate_response = client.post(
-        "/studio/services",
-        json={
-            "service_id": "payments-copy",
-            "name": "Payments Copy",
-            "base_url": "https://payments.example.test",
-            "environment": "prod",
-            "tags": [],
-            "auth_mode": "internal_network",
-        },
-    )
+    recreate_response = client.post("/studio/services", json=copy_payload)
     assert recreate_response.status_code == 201
 
 
 def test_service_registry_router_exports_gateway_safe_service_catalog() -> None:
-    store = RedisServiceRegistryStore(FakeRedis())
-    registry_service = ServiceRegistryService(
-        store=store,
-        capability_fetcher=FakeCapabilityFetcher(make_capability_document(supported_routes=["status.latest"])),
-    )
-    app = FastAPI()
-    app.include_router(create_service_registry_router(service_registry=registry_service))
-    client = TestClient(app)
+    client = registry_client(FakeCapabilityFetcher(make_capability_document()))
 
     create_response = client.post(
         "/studio/services",
@@ -460,19 +408,10 @@ def test_service_registry_router_exports_gateway_safe_service_catalog() -> None:
             "default_route_pattern": "/services/payments-api/*",
         }
     ]
-    exported_service = payload["services"][0]
-    assert "log_config" not in exported_service
-    assert "metrics_config" not in exported_service
-    assert "trace_config" not in exported_service
-    assert "last_seen_at" not in exported_service
 
 
 def test_service_registry_router_exports_unique_gateway_service_names_for_collisions() -> None:
-    store = RedisServiceRegistryStore(FakeRedis())
-    registry_service = ServiceRegistryService(store=store)
-    app = FastAPI()
-    app.include_router(create_service_registry_router(service_registry=registry_service))
-    client = TestClient(app)
+    client = registry_client()
 
     for service_id, base_url in (
         ("Payments API", "https://payments-name.example.test"),
@@ -505,67 +444,59 @@ def test_service_registry_router_exports_unique_gateway_service_names_for_collis
     assert names_by_studio_id["!!!"].startswith("service-")
 
 
-def test_http_capability_fetcher_rejects_untrusted_refresh_target_before_request() -> None:
-    async def scenario() -> None:
-        fake_client = FakeAsyncClient(httpx.Response(status_code=200, json={"relayna_version": "1.3.4"}))
-        fetcher = HttpCapabilityFetcher(client_factory=lambda timeout_seconds: fake_client)
+@pytest.mark.asyncio
+async def test_http_capability_fetcher_rejects_untrusted_refresh_target_before_request() -> None:
+    fake_client = FakeAsyncClient(httpx.Response(status_code=200, json={"relayna_version": "1.3.4"}))
+    fetcher = HttpCapabilityFetcher(client_factory=lambda timeout_seconds: fake_client)
 
-        with pytest.raises(Exception, match="trusted host/network allowlist"):
-            await fetcher.fetch("https://api.production.internal")
+    with pytest.raises(CapabilityRefreshError, match="trusted host/network allowlist"):
+        await fetcher.fetch("https://api.production.internal")
 
-        assert fake_client.requested_urls == []
-
-    asyncio.run(scenario())
+    assert fake_client.requested_urls == []
 
 
-def test_http_capability_fetcher_allows_explicit_trusted_host_patterns() -> None:
-    async def scenario() -> None:
-        fake_client = FakeAsyncClient(httpx.Response(status_code=404))
-        fetcher = HttpCapabilityFetcher(
-            client_factory=lambda timeout_seconds: fake_client,
-            allowed_hosts=("*.cluster.local",),
-        )
+@pytest.mark.asyncio
+async def test_http_capability_fetcher_allows_explicit_trusted_host_patterns() -> None:
+    fake_client = FakeAsyncClient(httpx.Response(status_code=404))
+    fetcher = HttpCapabilityFetcher(
+        client_factory=lambda timeout_seconds: fake_client,
+        allowed_hosts=("*.cluster.local",),
+    )
 
-        await fetcher.fetch("https://studio-api.prod.cluster.local")
+    await fetcher.fetch("https://studio-api.prod.cluster.local")
 
-        assert fake_client.requested_urls == ["https://studio-api.prod.cluster.local/relayna/capabilities"]
-
-    asyncio.run(scenario())
+    assert fake_client.requested_urls == ["https://studio-api.prod.cluster.local/relayna/capabilities"]
 
 
-def test_http_capability_fetcher_allows_default_kubernetes_service_suffixes() -> None:
-    async def scenario() -> None:
-        fake_client = FakeAsyncClient(httpx.Response(status_code=404))
-        fetcher = HttpCapabilityFetcher(client_factory=lambda timeout_seconds: fake_client)
+@pytest.mark.asyncio
+async def test_http_capability_fetcher_allows_default_kubernetes_service_suffixes() -> None:
+    fake_client = FakeAsyncClient(httpx.Response(status_code=404))
+    fetcher = HttpCapabilityFetcher(client_factory=lambda timeout_seconds: fake_client)
 
-        await fetcher.fetch("http://studio-api.default.svc.local:8000")
-        await fetcher.fetch("http://studio-api.default.svc.cluster.local:8000")
+    await fetcher.fetch("http://studio-api.default.svc.local:8000")
+    await fetcher.fetch("http://studio-api.default.svc.cluster.local:8000")
 
-        assert fake_client.requested_urls == [
-            "http://studio-api.default.svc.local:8000/relayna/capabilities",
-            "http://studio-api.default.svc.cluster.local:8000/relayna/capabilities",
-        ]
-
-    asyncio.run(scenario())
+    assert fake_client.requested_urls == [
+        "http://studio-api.default.svc.local:8000/relayna/capabilities",
+        "http://studio-api.default.svc.cluster.local:8000/relayna/capabilities",
+    ]
 
 
 @pytest.mark.parametrize("status_code", [404, 405, 501])
-def test_http_capability_fetcher_treats_legacy_statuses_as_fallback(status_code: int) -> None:
-    async def scenario() -> None:
-        fake_client = FakeAsyncClient(httpx.Response(status_code=status_code))
-        fetcher = HttpCapabilityFetcher(client_factory=lambda timeout_seconds: fake_client)
+@pytest.mark.asyncio
+async def test_http_capability_fetcher_treats_legacy_statuses_as_fallback(status_code: int) -> None:
+    fake_client = FakeAsyncClient(httpx.Response(status_code=status_code))
+    fetcher = HttpCapabilityFetcher(client_factory=lambda timeout_seconds: fake_client)
 
-        document = await fetcher.fetch("https://payments.example.test")
+    document = await fetcher.fetch("https://payments.example.test")
 
-        assert fake_client.requested_urls == ["https://payments.example.test/relayna/capabilities"]
-        assert document.model_dump(mode="json") == make_capability_document(
-            discovery_source="fallback",
-            compatibility="legacy_no_capabilities_endpoint",
-            supported_routes=[],
-            service_title=None,
-        ).model_dump(mode="json") | {"relayna_version": "unknown", "topology_kind": "unknown"}
-
-    asyncio.run(scenario())
+    assert fake_client.requested_urls == ["https://payments.example.test/relayna/capabilities"]
+    assert document.model_dump(mode="json") == make_capability_document(
+        discovery_source="fallback",
+        compatibility="legacy_no_capabilities_endpoint",
+        supported_routes=[],
+        service_title=None,
+    ).model_dump(mode="json") | {"relayna_version": "unknown", "topology_kind": "unknown"}
 
 
 @pytest.mark.parametrize(
@@ -615,11 +546,7 @@ def test_service_registry_refresh_returns_502_and_preserves_existing_data_on_fet
 
 
 def test_service_registry_router_returns_422_for_invalid_payload_types() -> None:
-    store = RedisServiceRegistryStore(FakeRedis())
-    registry_service = ServiceRegistryService(store=store)
-    app = FastAPI()
-    app.include_router(create_service_registry_router(service_registry=registry_service))
-    client = TestClient(app)
+    client = registry_client()
 
     response = client.post(
         "/studio/services",
@@ -637,11 +564,7 @@ def test_service_registry_router_returns_422_for_invalid_payload_types() -> None
 
 
 def test_service_registry_router_patch_accepts_service_id_with_surrounding_spaces() -> None:
-    store = RedisServiceRegistryStore(FakeRedis())
-    registry_service = ServiceRegistryService(store=store)
-    app = FastAPI()
-    app.include_router(create_service_registry_router(service_registry=registry_service))
-    client = TestClient(app)
+    client = registry_client()
 
     create_response = client.post(
         "/studio/services",
