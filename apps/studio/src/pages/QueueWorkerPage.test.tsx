@@ -9,6 +9,7 @@ import {
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchCockpit } from "../api";
+import * as evidence from "../cockpit-evidence";
 import { useStudioServices } from "../services-context";
 import { cockpitFixture, cockpitService } from "../test/cockpit-fixtures";
 import type { CockpitResponse } from "../types";
@@ -59,6 +60,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -301,6 +303,37 @@ describe("queue and worker cockpit", () => {
     expect(
       await screen.findByText("Cockpit unavailable: Service read failed."),
     ).toBeInTheDocument();
+  });
+  it("skips unchanged metrics on a sibling failure but still ages the snapshot", async () => {
+    vi.useFakeTimers();
+    const latest = vi.spyOn(evidence, "latestMetric");
+    const resolveReads = pendingServiceReads();
+    let deny!: (error: Error) => void;
+    fetcher.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        deny = reject;
+      }),
+    );
+    mount();
+    await act(async () => {
+      resolveReads[0]({ ...cockpitFixture(Date.now() - 80_000), service_id: "slow1" });
+    });
+    expect(screen.getByText("orders.tasks")).toBeInTheDocument();
+    expect(latest).toHaveBeenCalled();
+    latest.mockClear();
+
+    await act(async () => {
+      deny(new Error("Forbidden"));
+    });
+    expect(screen.getByText("Cockpit unavailable: Forbidden")).toBeInTheDocument();
+    expect(latest).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(screen.getByText(/Displayed snapshot is stale/)).toBeInTheDocument();
+    expect(screen.getByText("Drain estimate: Unknown")).toBeInTheDocument();
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
   it("bounds service fanout to four pending reads", async () => {
     const resolvers = pendingServiceReads();
