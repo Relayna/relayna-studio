@@ -49,6 +49,80 @@ async function builder() { const onPlan = vi.fn(); show(<AssessmentBuilder base=
 async function planned(onPlan: ReturnType<typeof vi.fn>) { click("Review assessment"); await waitFor(() => expect(onPlan).toHaveBeenCalled()); return JSON.parse(mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"))![1].body); }
 
 describe("assessment regressions", () => {
+  it.each(["Kubernetes context", "Namespace"])("invalidates discovery after editing %s", async (field) => {
+    await builder(); change("Reusable target", "target-1"); click("Discover namespace");
+    await screen.findByText("Use Service discovered");
+    change(field, "other");
+    expect(screen.queryByText("Use Service discovered")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Discovery complete/)).not.toBeInTheDocument();
+    click("Scenario"); change("Assessment goal", "baseline"); click("Propose goal");
+    await screen.findByText("Completed tasks");
+    const request = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/actions/propose"))!;
+    expect(JSON.parse(request[1].body).discovery_complete).toBe(false);
+  });
+  it("keeps a planning namespace base separate from discovery", async () => {
+    const onPlan = await builder();
+    const document = config();
+    document.runtime = { ...document.runtime, kubernetesContext: "aks", namespaceBase: "generated" };
+    click("Advanced"); edit("Complete assessment configuration", document); click("Target");
+    expect(screen.getByText(/Namespace base for planning: generated/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Namespace")).toHaveValue("");
+    change("Namespace", "specific");
+    expect(screen.getByText("Discover namespace")).toBeEnabled();
+    change("Namespace", "");
+    expect(screen.getByLabelText("Namespace")).toHaveValue("");
+    expect(screen.getByText("Discover namespace")).toBeDisabled();
+    expect((await planned(onPlan)).config.runtime.namespaceBase).toBe("generated");
+  });
+  it("shows and blocks cleared numeric values until corrected across sections", async () => {
+    const onPlan = await builder();
+    change("Service port", "");
+    expect(screen.getByText("Review assessment")).toBeDisabled();
+    change("Service port", "9090"); click("Traffic"); change("Traffic adapter", "relayna");
+    for (const [label, value] of [["Expected status", "201"], ["Task concurrency", "2"], ["Total task iterations", "3"], ["Scheduling window seconds", "4"]]) {
+      change(label, "");
+      expect(screen.getByLabelText(label)).toHaveValue(null);
+      expect(screen.getByText("Review assessment")).toBeDisabled();
+      change(label, value);
+    }
+    const plan = await planned(onPlan);
+    expect(plan.config.traffic.journeys[0]).toMatchObject({ expectedStatus: 201, vus: 2, iterations: 3, durationSeconds: 4 });
+    expect(plan.config.runtime.trafficAccess.servicePort).toBe(9090);
+  });
+  it("requires another review when a file replaces validated text", async () => {
+    await builder(); click("Scenario"); change("Import scenario YAML or JSON", "first"); click("Validate scenario");
+    await screen.findByText("Compatibility review");
+    fireEvent.change(screen.getByLabelText("Choose scenario file"), { target: { files: [{ size: 6, text: async () => "second" }] } });
+    await screen.findByDisplayValue("second");
+    expect(screen.queryByText("Load reviewed scenario")).not.toBeInTheDocument();
+  });
+  it("rejects unsafe rendered fields and file lists without replacing valid journeys", async () => {
+    const onPlan = await builder();
+    const document = config();
+    click("Advanced");
+    document.traffic.journeys = [{ name: {} }];
+    edit("Complete assessment configuration", document);
+    expect(screen.getByText(/Journey name, method/)).toBeInTheDocument();
+    document.traffic.journeys = [{ requestEncoding: "multipart", multipart: { files: {} } }];
+    edit("Complete assessment configuration", document);
+    expect(screen.getByText(/Journey multipart.files/)).toBeInTheDocument();
+    document.traffic.journeys = [];
+    document.traffic.load = { model: {} };
+    edit("Complete assessment configuration", document);
+    expect(screen.getByText("Load model must be text.")).toBeInTheDocument();
+    click("Experiments"); change("Experiment family", "dependency_delay");
+    edit("Experiment configuration", { family: {} });
+    expect(screen.getByText("Experiment family must be text.")).toBeInTheDocument();
+    click("Traffic");
+    edit("Journey 1 advanced options", { requestEncoding: "multipart", multipart: { files: [{ filename: {} }] } });
+    expect(screen.getByText(/Journey multipart.files/)).toBeInTheDocument();
+    expect((await planned(onPlan)).config.traffic.journeys).toEqual(config().traffic.journeys);
+  });
+  it("skips occupied journey names after removing a middle journey", async () => {
+    const onPlan = await builder(); click("Traffic"); click("Add journey"); click("Add journey");
+    click("Remove journey 2"); click("Add journey");
+    expect((await planned(onPlan)).config.traffic.journeys.map((item: { name: string }) => item.name)).toEqual(["baseline", "journey-3", "journey-4"]);
+  });
   it.each(["scenario", "advanced"])("preserves the full deployment when editing via %s import", async (source) => {
     const onPlan = await builder();
     const document = config();
@@ -191,6 +265,31 @@ describe("assessment regressions", () => {
 });
 
 describe("connection and reusable target regressions", () => {
+  it.each(["Test draft connection", "Check saved connection"])("retires previous readiness after a rejected %s", async (action) => {
+    show(<ConnectionPanel base={base} isAdmin onChanged={vi.fn()} />);
+    await screen.findByLabelText("Integration token");
+    click("Check saved connection"); await screen.findByText("ready");
+    mocks.requestJson.mockRejectedValueOnce(new Error("Check interrupted"));
+    click(action);
+    await screen.findByText("Check interrupted");
+    expect(screen.queryByText("ready")).not.toBeInTheDocument();
+    expect(screen.getByText("Connection unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Chamber API URL")).toHaveValue(connection.url);
+    click(action); await screen.findByText("ready");
+  });
+  it("shows an empty catalog only after a successful read and hides cloning from readers", async () => {
+    const view = show(<TargetProfiles base={base} isAdmin={false} />);
+    expect(screen.queryByText(/No reusable targets/)).not.toBeInTheDocument();
+    await screen.findByText("Sandbox");
+    expect(screen.queryByText("Clone target settings")).not.toBeInTheDocument();
+    mocks.requestJson.mockResolvedValueOnce({});
+    view.rerender(<TargetProfiles base="/missing" isAdmin={false} />);
+    await screen.findByText("Reusable targets are unavailable.");
+    expect(screen.queryByText(/No reusable targets/)).not.toBeInTheDocument();
+    mocks.requestJson.mockResolvedValueOnce({ chambers: [] });
+    view.rerender(<TargetProfiles base="/empty" isAdmin={false} />);
+    await screen.findByText(/No reusable targets/);
+  });
   it("checks the saved connection without forwarding draft credentials, supports disable/fallback and recovers from errors", async () => {
     const onChanged = vi.fn(); show(<ConnectionPanel base={base} isAdmin onChanged={onChanged} />);
     await screen.findByLabelText("Integration token"); click("Check saved connection"); await screen.findByText("ready");
@@ -244,10 +343,70 @@ describe("connection and reusable target regressions", () => {
   it("reports failed target reads and remains available for a fresh configuration", async () => {
     mocks.requestJson.mockRejectedValue(new Error("Target catalog unavailable")); show(<TargetProfiles base={base} isAdmin />);
     await screen.findByText("Target catalog unavailable"); expect(screen.getByLabelText("Target name")).toBeEnabled();
+    expect(screen.queryByText(/No reusable targets/)).not.toBeInTheDocument();
   });
 });
 
 describe("result and evidence regressions", () => {
+  it.each(["baseline", "candidate"])("ignores a late comparison after changing the %s", async (field) => {
+    const results = (candidate: LoadRun) => <RunResults base={base} run={candidate} isAdmin onPlan={vi.fn()} onRefresh={vi.fn()} />;
+    const view = show(results(run));
+    await screen.findByText("Assessment: pass");
+    let resolve!: (result: object) => void;
+    mocks.requestJson.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    change("Baseline run ID", "first"); click("Compare runs");
+    if (field === "baseline") change("Baseline run ID", "second");
+    else {
+      view.rerender(<MemoryRouter>{results({ ...run, id: "other", chamber: { run_id: "native" } })}</MemoryRouter>);
+      await screen.findByText("Assessment: pass");
+    }
+    await act(async () => resolve({ note: "Old comparison" }));
+    expect(screen.queryByText(/Baseline comparison/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Compare runs" })).toBeEnabled();
+  });
+  it("distinguishes waiting, failed and empty evidence windows", async () => {
+    let reject!: (reason: Error) => void;
+    const original = mocks.requestJson.getMockImplementation()!;
+    mocks.requestJson.mockImplementation((path, init) => path.includes("evidence-explorer?")
+      ? new Promise((_, fail) => { reject = fail; }) : original(path, init));
+    show(<RunResults base={base} run={run} isAdmin onPlan={vi.fn()} onRefresh={vi.fn()} />, "/?result_tab=Evidence");
+    await screen.findByText("Loading correlated evidence…");
+    const empty = /No events reported|No projection truncation reported/;
+    expect(screen.queryByText(empty)).not.toBeInTheDocument();
+    await act(async () => reject(new Error("Unavailable window")));
+    await screen.findByText("Unavailable window");
+    expect(screen.queryByText(empty)).not.toBeInTheDocument();
+    mocks.requestJson.mockResolvedValueOnce({ events: [], pagination: { total_items: 0 }, source_event_count: 0, truncated: false });
+    change("Evidence from (ISO time)", "2026-10-01T00:00:00Z");
+    await screen.findByText(/0 matching events · 0 source events · No projection truncation reported/);
+    expect(screen.getByText(/No events reported/)).toBeInTheDocument();
+  });
+  it("removes stale links and counts after task and history queries fail", async () => {
+    show(<RunResults base={base} serviceId="svc" run={run} isAdmin onPlan={vi.fn()} onRefresh={vi.fn()} />, "/?result_tab=Tasks");
+    await screen.findByText("exact/1");
+    expect(screen.getByText(/51 matching tasks/)).toBeInTheDocument();
+    mocks.requestJson.mockRejectedValueOnce(new Error("Page unavailable"));
+    const tasks = screen.getByLabelText("Run task evidence").parentElement!;
+    fireEvent.click(within(tasks).getByRole("button", { name: "Next page" }));
+    await screen.findByText("Page unavailable");
+    expect(screen.queryByText(/51 matching tasks|exact\/1|Open task/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Browse Chamber history"));
+    await screen.findByText(/workspace index is bounded/);
+    mocks.requestJson.mockRejectedValueOnce(new Error("Search unavailable"));
+    change("Search runs", "other");
+    await screen.findByText("Search unavailable");
+    expect(screen.queryByText(/workspace index is bounded/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /orders.*run-1/ })).not.toBeInTheDocument();
+  });
+  it("clears finding context on Chamber history selection", async () => {
+    show(<RunResults base={base} run={run} isAdmin onPlan={vi.fn()} onRefresh={vi.fn()} />, "/?result_tab=Evidence&finding=old");
+    await screen.findByText("Pod observation");
+    fireEvent.click(screen.getByText("Browse Chamber history"));
+    fireEvent.click(await screen.findByRole("button", { name: /orders.*run-1/ }));
+    await screen.findByText("Assessment: pass"); click("Evidence");
+    await screen.findByText("Pod observation");
+    expect(screen.queryByText(/Finding context/)).not.toBeInTheDocument();
+  });
   it("does not invent verdicts, coverage or agent conclusions when evidence is absent", async () => {
     const original = mocks.requestJson.getMockImplementation()!;
     mocks.requestJson.mockImplementation((path, init) => path.includes("/runs/run-1?") ? Promise.resolve({ run: {}, summary: { truncated_fields: ["/tasks", { field: "load" }, {}] }, findings: [], evidence: [], agents: {} }) : original(path, init));
@@ -272,17 +431,27 @@ describe("result and evidence regressions", () => {
   it("supports timeline, config, agent output and evidence filters with pagination", async () => {
     show(<RunResults base={base} serviceId="svc" run={run} isAdmin onPlan={vi.fn()} onRefresh={vi.fn()} />); await screen.findByText("Assessment: pass");
     click("Timeline"); await screen.findByText("Pod observation"); change("Evidence from (ISO time)", "2026-10-03T00:00:00Z"); change("Evidence to (ISO time)", "2026-10-03T01:00:00Z");
-    const explorer = screen.getByText("Correlated evidence explorer").parentElement!; fireEvent.click(within(explorer).getByRole("button", { name: "Next page" }));
+    const explorer = screen.getByText("Correlated evidence explorer").parentElement!; fireEvent.click(await within(explorer).findByRole("button", { name: "Next page" }));
     await waitFor(() => expect(mocks.requestJson.mock.calls.some(([path]) => path.includes("evidence-explorer?") && path.includes("page=2") && path.includes("end="))).toBe(true));
     click("Configuration"); expect(screen.getByText("Caller provenance")).toBeInTheDocument(); click("Agents"); expect(screen.getByText("reviewer · Output")).toBeInTheDocument();
     click("Findings"); click("Investigate cited evidence"); await screen.findByText("Registered evidence artifacts"); expect(screen.queryByRole("link", { name: "Download unregistered" })).not.toBeInTheDocument();
   });
   it("clears cited finding filters and reports evidence errors", async () => {
     show(<RunResults base={base} serviceId="svc" run={run} isAdmin onPlan={vi.fn()} onRefresh={vi.fn()} />, "/?result_tab=Evidence&finding=cited");
-    await screen.findByText("Pod observation"); click("Clear finding context");
+    await screen.findByText("Pod observation");
+    const explorer = screen.getByText("Correlated evidence explorer").parentElement!;
+    fireEvent.click(within(explorer).getByRole("button", { name: "Next page" }));
+    await screen.findByText("Pod observation");
+    click("Clear finding context");
+    await screen.findByText("Pod observation");
+    expect(screen.queryByText(/Finding context/)).not.toBeInTheDocument();
+    expect(mocks.requestJson.mock.lastCall![0]).toContain("finding=&page=1");
+    click("Overview"); click("Evidence"); await screen.findByText("Pod observation");
+    expect(screen.queryByText(/Finding context/)).not.toBeInTheDocument();
     await waitFor(() => expect(mocks.requestJson.mock.calls.some(([path]) => path.includes("finding=&"))).toBe(true));
     const original = mocks.requestJson.getMockImplementation()!; mocks.requestJson.mockImplementation((path, init) => path.includes("evidence-explorer?") ? Promise.reject(new Error("Evidence unavailable")) : original(path, init));
     change("workload", "worker"); await screen.findByText("Evidence unavailable");
+    expect(screen.queryByText(/Pod observation|matching events/)).not.toBeInTheDocument();
   });
   it("filters history and opens external runs without a Studio reference", async () => {
     show(<RunResults base={base} serviceId="svc" run={null} isAdmin={false} onPlan={vi.fn()} onRefresh={vi.fn()} />);
@@ -290,9 +459,9 @@ describe("result and evidence regressions", () => {
     for (const [label, value] of [["state", "completed"], ["outcome", "pass"], ["environment", "dev"], ["fault", "delay"], ["Coverage", "partial"], ["Created from", "2026-10-01"], ["Created to", "2026-10-03"]]) change(label, value);
     fireEvent.click(screen.getByLabelText("Include archived runs"));
     const history = screen.getByRole("heading", { name: "Chamber history" }).closest("section")!;
-    fireEvent.click(within(history).getByRole("button", { name: "Next page" }));
+    fireEvent.click(await within(history).findByRole("button", { name: "Next page" }));
     await waitFor(() => expect(mocks.requestJson.mock.calls.some(([path]) => path.includes("archived=true") && path.includes("page=2"))).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: /orders.*run-1/ })); await screen.findByText("Assessment: pass");
+    fireEvent.click(await screen.findByRole("button", { name: /orders.*run-1/ })); await screen.findByText("Assessment: pass");
     expect(screen.getByRole("link", { name: "Download JSON" })).not.toHaveAttribute("href", expect.stringContaining("reference=")); expect(screen.getByRole("button", { name: "Archive run" })).toBeDisabled();
   });
   it("keeps task evidence unlinked for workspace history even with a Studio run selected", async () => {

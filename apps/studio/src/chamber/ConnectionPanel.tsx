@@ -35,10 +35,18 @@ export function ConnectionPanel({ base, isAdmin, onChanged }: { base: string; is
         const value = await requestJson<Document>(`${base}/chamber/connection`, { ...post(payload()), method: "PUT" });
         setConnection(value); setMode(value.source); setUrl(value.url || ""); setProbe(null); setToken(""); setNotice("Connection saved. Test it before planning traffic."); onChanged();
       } else {
+        setProbe({ status: "Checking connection…" });
         const value = await requestJson<Document>(`${base}/chamber/connection/test`, action === "test" ? post(payload()) : { method: "POST" });
         setProbe(value); if (action === "test-saved") setConnection(value);
       }
-    } catch (e) { setError(errorMessage(e)); }
+    } catch (e) {
+      if (action !== "save") {
+        const unavailable = { status: "Connection unavailable", message: "The latest check did not return a result." };
+        setProbe(unavailable);
+        if (action === "test-saved") setConnection({ ...connection, ...unavailable, capabilities: undefined });
+      }
+      setError(errorMessage(e));
+    }
     finally { setBusy(false); }
   }
   const status = probe || connection;
