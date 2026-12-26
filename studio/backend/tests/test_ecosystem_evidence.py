@@ -79,18 +79,42 @@ async def test_mixed_replay_keeps_order_and_skips_only_live_duplicates(mocker):
 
 
 @pytest.mark.asyncio
-async def test_potentially_expired_duplicate_still_uses_nx(mocker):
+async def test_potentially_expired_duplicate_still_checks_the_transaction(mocker):
     redis = FakeRedis()
     store = RedisStudioEventStore(redis, ttl_seconds=60)
     await _replay(store, 1, 2)
-    write = mocker.spy(redis, "set")
+    write = mocker.spy(redis, "transaction")
     # Only the second key could have expired while the batch was in flight.
     mocker.patch.object(FakePipeline, "execute", return_value=[60000, 1])
     mocker.patch("relayna_studio.events.monotonic", side_effect=[0, 0.01, 0.01])
     await _replay(store, 1, 2)
     write.assert_awaited_once()
-    assert write.await_args.kwargs == {"nx": True, "ex": 60}
     assert write.spy_return is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_replay_recovers_a_dropped_insert_or_reply(monkeypatch, committed):
+    redis = FakeRedis()
+    store = RedisStudioEventStore(redis)
+    execute = FakePipeline.execute
+
+    async def interrupt_write(pipe):
+        if all(op == "pttl" for op, _ in pipe._ops):
+            return await execute(pipe)
+        if committed:
+            await execute(pipe)
+        raise RedisConnectionError("connection dropped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakePipeline, "execute", interrupt_write)
+        with pytest.raises(RedisConnectionError):
+            await _replay(store, 1, 2)
+    await _replay(store, 1, 2)
+    saved = await store.list_task_events("sdk", "task")
+    assert [item.payload["event_id"] for item in saved.items] == ["2-0", "1-0"]
+    assert len(redis.lists[store.service_history_key("sdk")]) == 2
+    assert len(redis.lists[store.task_history_key("sdk", "task")]) == 2
 
 
 @pytest.mark.asyncio
@@ -110,7 +134,7 @@ async def test_denied_ttl_read_uses_original_writes_and_respects_write_denial(mo
     insert = mocker.spy(store, "insert_event")
     await _replay(store, 1, 2)
     assert insert.await_count == 2
-    mocker.patch.object(redis, "set", side_effect=NoPermissionError("write denied"))
+    mocker.patch.object(redis, "transaction", side_effect=NoPermissionError("write denied"))
     with pytest.raises(NoPermissionError, match="write denied"):
         await _replay(store, 1, 2)
 

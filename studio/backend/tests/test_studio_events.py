@@ -7,6 +7,7 @@ import httpx
 import pytest
 import relayna_studio.app as studio_app
 from fastapi.testclient import TestClient
+from redis_transaction import RedisTransactions
 from relayna_studio import ServiceRecord, ServiceStatus, create_studio_app, get_studio_runtime
 from relayna_studio.events import RedisStudioEventStore, StudioEventEnvelope, StudioEventStream, StudioPullSyncWorker
 
@@ -21,12 +22,12 @@ class FakePubSub:
         self._messages: list[dict[str, object]] = []
         self.closed = False
 
-    async def subscribe(self, channel: str) -> None:
-        self._channels.add(channel)
+    async def subscribe(self, *channels: str) -> None:
+        self._channels.update(channels)
         self._redis.pubsubs.append(self)
 
-    async def unsubscribe(self, channel: str) -> None:
-        self._channels.discard(channel)
+    async def unsubscribe(self, *channels: str) -> None:
+        self._channels.difference_update(channels)
 
     async def close(self) -> None:
         self.closed = True
@@ -101,7 +102,7 @@ class FakePipeline:
         return results
 
 
-class FakeRedis:
+class FakeRedis(RedisTransactions):
     instances: list[FakeRedis] = []
 
     def __init__(self, url: str = "redis://test") -> None:
@@ -699,3 +700,47 @@ async def test_event_history_uses_one_batch_read_for_the_retained_window() -> No
     assert redis.get_calls == 0
     assert len(redis.mget_calls) == 1
     assert len(redis.mget_calls[0]) == 3
+
+
+@pytest.mark.asyncio
+async def test_retained_shared_history_is_filtered_before_paging_and_timestamp_comparison():
+    redis = FakeRedis()
+    store = RedisStudioEventStore(redis, history_maxlen=3)
+    legacy = "studio:events:task:a:b:c"
+    assert store.task_history_key("a", "c") == "studio:events:task:a:c:history"
+    assert store.task_history_key("a:b", "c") != store.task_history_key("a", "b:c")
+    assert store.task_latest_timestamp_key("a:b", "c") != store.task_latest_timestamp_key("a", "b:c")
+
+    def envelope(service_id, task_id, minute):
+        return StudioEventEnvelope(
+            service_id=service_id,
+            ingest_method="push",
+            event=RelaynaServiceEvent(
+                cursor=str(minute),
+                task_id=task_id,
+                event_type="status.changed",
+                source_kind="status",
+                timestamp=f"2026-04-10T01:{minute:02}:00Z",
+                event_id=str(minute),
+            ),
+        )
+
+    # Reconstruct the mixed list and shared high-water mark from v1.18.1.
+    for service_id, task_id, minute in [("a:b", "c", 10), ("a", "b:c", 50), ("a:b", "c", 20)]:
+        assert await store.insert_event(envelope(service_id, task_id, minute))
+        key = store.task_history_key(service_id, task_id)
+        redis.lists.setdefault(f"{legacy}:history", []).insert(0, redis.lists.pop(key)[0])
+        del redis.values[store.task_latest_timestamp_key(service_id, task_id)]
+    redis.values[f"{legacy}:latest-timestamp"] = "2026-04-10T01:50:00Z"
+    assert not await store.insert_event(envelope("a:b", "c", 20))
+    assert await store.insert_event(envelope("a:b", "c", 30))
+    assert await store.insert_event(envelope("a", "b:c", 40))
+    page = await store.list_task_events("a:b", "c", limit=1)
+    assert page.items[0].event_id == "30" and not page.items[0].out_of_order
+    assert page.next_cursor == "a:b:status:30"
+    older = await store.list_task_events("a:b", "c", before=page.next_cursor)
+    assert [item.event_id for item in older.items] == ["20", "10"]
+    other = await store.list_task_events("a", "b:c")
+    assert [(item.event_id, item.out_of_order) for item in other.items] == [("50", False), ("40", True)]
+    assert await store.insert_event(envelope("a:b", "c", 5))
+    assert [item.event_id for item in (await store.list_task_events("a:b", "c")).items] == ["30", "20", "5"]
