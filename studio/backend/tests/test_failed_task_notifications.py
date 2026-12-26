@@ -83,19 +83,21 @@ def failed_task_item() -> dict[str, object]:
 def make_notification_service(
     *,
     redis: FakeRedis | None = None,
+    federation_service: FakeFederationService | None = None,
+    receivers: tuple[str, ...] = ("ops@example.com", "oncall@example.com"),
     email_client: RecordingEmailClient | None = None,
     batch_wait_seconds: int = 0,
     enabled: bool = True,
 ) -> FailedTaskEmailNotificationService:
     resolved_redis = redis or FakeRedis()
     return FailedTaskEmailNotificationService(
-        federation_service=cast(Any, FakeFederationService([failed_task_item()])),
+        federation_service=cast(Any, federation_service or FakeFederationService([failed_task_item()])),
         redis=resolved_redis,
         email_client=cast(Any, email_client or RecordingEmailClient()),
         config=FailedTaskEmailNotificationConfig(
             service_url="https://email.example.test/send",
             api_key="secret-key",
-            receivers=("ops@example.com", "oncall@example.com"),
+            receivers=receivers,
             interval_seconds=0.0,
             timeout_seconds=1.0,
             dedupe_ttl_seconds=3600,
@@ -193,21 +195,11 @@ async def test_failed_task_notification_pages_beyond_notified_first_page() -> No
             "cursor-2": {"items": [item_two], "next_cursor": None},
         },
     )
-    service = FailedTaskEmailNotificationService(
-        federation_service=cast(Any, federation_service),
+    service = make_notification_service(
         redis=redis,
-        email_client=cast(Any, email_client),
-        config=FailedTaskEmailNotificationConfig(
-            service_url="https://email.example.test/send",
-            api_key="secret-key",
-            receivers=("ops@example.com",),
-            interval_seconds=0.0,
-            timeout_seconds=1.0,
-            dedupe_ttl_seconds=3600,
-            title_prefix="[Relayna] Failed task",
-            default_enabled=True,
-        ),
-        settings_store=RedisFailedTaskEmailSettingsStore(redis, default_enabled=True),
+        email_client=email_client,
+        receivers=("ops@example.com",),
+        federation_service=federation_service,
     )
     await service._mark_notified("payments-api", "failure-1")
 
@@ -306,22 +298,12 @@ async def test_failed_task_notification_batches_multiple_failures_in_one_email()
     redis = FakeRedis()
     email_client = RecordingEmailClient()
     item_two = {**failed_task_item(), "failure_id": "failure-2", "task_id": "task-456"}
-    service = FailedTaskEmailNotificationService(
-        federation_service=cast(Any, FakeFederationService([failed_task_item(), item_two])),
+    service = make_notification_service(
         redis=redis,
-        email_client=cast(Any, email_client),
-        config=FailedTaskEmailNotificationConfig(
-            service_url="https://email.example.test/send",
-            api_key="secret-key",
-            receivers=("ops@example.com",),
-            interval_seconds=0.0,
-            timeout_seconds=1.0,
-            dedupe_ttl_seconds=3600,
-            title_prefix="[Relayna] Failed task",
-            default_enabled=True,
-            default_batch_wait_seconds=1,
-        ),
-        settings_store=RedisFailedTaskEmailSettingsStore(redis, default_enabled=True, default_batch_wait_seconds=1),
+        email_client=email_client,
+        receivers=("ops@example.com",),
+        federation_service=FakeFederationService([failed_task_item(), item_two]),
+        batch_wait_seconds=1,
     )
     await redis.set(
         "studio:failed_task_email:pending",
@@ -348,10 +330,11 @@ async def test_failed_task_notification_respects_runtime_disabled_setting() -> N
 @pytest.mark.asyncio
 async def test_failed_task_email_client_posts_expected_payload_and_rejects_non_success() -> None:
     requests: list[httpx.Request] = []
+    status = 202
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(202)
+        return httpx.Response(status)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         email_client = FailedTaskEmailClient(
@@ -362,19 +345,13 @@ async def test_failed_task_email_client_posts_expected_payload_and_rejects_non_s
         )
         await email_client.send(receivers=("ops@example.com",), title="Failure", body="Body")
 
+        for status in (500, 503):
+            with pytest.raises(FailedTaskEmailNotificationError, match=f"HTTP {status}"):
+                await email_client.send(receivers=("ops@example.com",), title="Failure", body="Body")
+
     assert requests[0].url == "https://email.example.test/send"
     assert requests[0].headers["X-API-Key"] == "secret-key"
     assert requests[0].read() == b'{"receivers":["ops@example.com"],"title":"Failure","body":"Body"}'
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500))) as client:
-        email_client = FailedTaskEmailClient(
-            http_client=client,
-            service_url="https://email.example.test/send",
-            api_key="secret-key",
-            timeout_seconds=1.0,
-        )
-        with pytest.raises(FailedTaskEmailNotificationError, match="HTTP 500"):
-            await email_client.send(receivers=("ops@example.com",), title="Failure", body="Body")
 
 
 def test_failed_task_email_content_uses_failed_task_fields() -> None:
@@ -417,40 +394,30 @@ async def test_failed_task_email_worker_logs_and_continues_after_failure(caplog:
     assert "Failed-task email notification iteration failed." in caplog.text
 
 
-def test_studio_runtime_builds_failed_task_email_worker_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(studio_app, "Redis", type("RedisFactory", (), {"from_url": staticmethod(FakeRedis.from_url)}))
-
-    app = create_studio_app(
+def make_email_app(monkeypatch: pytest.MonkeyPatch, **overrides):
+    monkeypatch.setattr(studio_app, "Redis", FakeRedis)
+    return create_studio_app(
         redis_url="redis://studio-test/0",
         pull_sync_interval_seconds=None,
         health_refresh_interval_seconds=None,
         retention_prune_interval_seconds=None,
-        failed_task_email_enabled=True,
         failed_task_email_service_url="https://email.example.test/send",
         failed_task_email_api_key="secret-key",
         failed_task_email_receivers=("ops@example.com",),
         failed_task_email_interval_seconds=60.0,
+        **overrides,
     )
 
+
+def test_studio_runtime_builds_failed_task_email_worker_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = make_email_app(monkeypatch, failed_task_email_enabled=True)
     with TestClient(app):
         runtime = get_studio_runtime(app)
         assert runtime.failed_task_email_worker is not None
 
 
 def test_failed_task_email_settings_routes_read_and_update_runtime_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(studio_app, "Redis", type("RedisFactory", (), {"from_url": staticmethod(FakeRedis.from_url)}))
-
-    app = create_studio_app(
-        redis_url="redis://studio-test/0",
-        pull_sync_interval_seconds=None,
-        health_refresh_interval_seconds=None,
-        retention_prune_interval_seconds=None,
-        failed_task_email_service_url="https://email.example.test/send",
-        failed_task_email_api_key="secret-key",
-        failed_task_email_receivers=("ops@example.com",),
-        failed_task_email_interval_seconds=60.0,
-    )
-
+    app = make_email_app(monkeypatch)
     with TestClient(app) as client:
         get_response = client.get("/studio/failed-task-email-settings")
         assert get_response.status_code == 200
