@@ -55,6 +55,15 @@ it("disables notification controls when email delivery is not configured", async
   expect(screen.getByRole("checkbox", { name: "Enabled" })).toBeDisabled();
 });
 
+it("keeps failures available when email settings cannot load", async () => {
+  api.fetchFailedTaskEmailSettings.mockRejectedValueOnce(new Error("Notification settings unavailable"));
+  api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] });
+  mount();
+  expect(await screen.findByText("Notification settings unavailable")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "View payments failure A" })).toBeEnabled();
+  expect(screen.queryByText("Not configured")).not.toBeInTheDocument();
+});
+
 describe("Failed task identity", () => {
   it("reviews only the checked pair when a disabled row has the same colon-joined ID", async () => {
     const chosen = failure("api:timeout");
