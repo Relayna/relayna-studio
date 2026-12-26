@@ -2,7 +2,7 @@ import { AssessmentBuilder } from "../chamber/AssessmentBuilder";
 import { ConnectionPanel } from "../chamber/ConnectionPanel";
 import { RunResults } from "../chamber/RunResults";
 import { TargetProfiles } from "../chamber/TargetProfiles";
-import { JsonView } from "../chamber/common";
+import { JsonView, post as body } from "../chamber/common";
 import { RunMonitor } from "../chamber/RunMonitor";
 import { LoadProfileManager } from "./LoadProfileManager";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
@@ -12,12 +12,11 @@ import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
 import { Link } from "../scoped-link";
 import { initialInput, RequestField, terminalLoadStates, type LoadProfile, type LoadRun } from "../load-testing";
-import { LogMessage, NoticeBanner, SectionCard, formatTimestamp, inputStyle, primaryButtonStyle, secondaryButtonStyle } from "../ui";
+import { LogMessage, NoticeBanner, SectionCard, formatLogLevel, formatTimestamp, inputStyle, primaryButtonStyle, secondaryButtonStyle } from "../ui";
 import { MetricLineChart, metricLabel, seriesLabel, podMetricLineColor } from "./ServiceDetailPage";
 import type { ServiceRecord, StudioLogListResponse, StudioMetricsResponse } from "../types";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "Unable to load test data.";
-const body = (value: unknown) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
 
 export function LoadTestingPage() {
   const { serviceId = "" } = useParams();
@@ -62,27 +61,34 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
   const selectionRevision = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [runError, setRunError] = useState("");
+  const [profileError, setProfileError] = useState("");
+  const [historyError, setHistoryError] = useState("");
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [revision, setRevision] = useState(0);
 
   useLayoutEffect(() => {
     // Invalidate outstanding actions even if navigation later returns to the same run.
     selectionRevision.current++;
-    setRun(null); setBusy(false); setError(""); setConfirmedTarget(false); setConfirmedFaults(false);
+    setRun(null); setBusy(false); setError(""); setRunError(""); setConfirmedTarget(false); setConfirmedFaults(false);
   }, [selected]);
 
   useEffect(() => {
     let alive = true;
-    void Promise.allSettled([
-      requestJson<{ profiles: LoadProfile[]; message: string; errors?: string[] }>(`${base}/profiles`),
-      requestJson<{ items: LoadRun[] }>(base),
-    ]).then(([options, recent]) => {
+    setHistoryLoaded(false);
+    void requestJson<{ profiles: LoadProfile[]; message: string; errors?: string[] }>(`${base}/profiles`).then(options => {
       if (!alive) return;
-      if (options.status === "fulfilled") {
-        setProfiles(options.value.profiles); setSetup(options.value.message); setImportErrors(options.value.errors || []);
-        if (options.value.profiles[0]) chooseProfile(options.value.profiles[0]);
-      } else { setSetup(""); setError(message(options.reason)); }
-      if (recent.status === "fulfilled") setHistory(recent.value.items);
-      else setError(message(recent.reason));
+      setProfileError(""); setProfiles(options.profiles); setSetup(options.message); setImportErrors(options.errors || []);
+      if (options.profiles[0]) chooseProfile(options.profiles[0]);
+    }, failure => {
+      if (!alive) return;
+      setSetup(""); setProfileError(message(failure));
+    });
+    void requestJson<{ items: LoadRun[] }>(base).then(recent => {
+      if (!alive) return;
+      setHistoryError(""); setHistory(recent.items); setHistoryLoaded(true);
+    }, failure => {
+      if (alive) setHistoryError(message(failure));
     });
     return () => { alive = false; };
   }, [base, profileRevision]);
@@ -99,12 +105,13 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
           cache: "no-store", signal: controller.signal,
         });
         if (!alive) return;
-        setRun(result); setError("");
-        setHistory((old) => [result, ...old.filter((item) => item.id !== result.id)].slice(0, 20));
+        setRun(result); setRunError("");
+        // The history endpoint owns the latest twenty by creation time.
+        setHistory(old => old.map(item => item.id === result.id ? result : item));
         if (visible && (tab === "configure" || tab === "monitor") && result.state !== "planned" && !terminalLoadStates.has(result.state)) timer = setTimeout(poll, 4000);
       } catch (failure) {
         if (!alive) return;
-        setError(message(failure));
+        setRunError(message(failure));
         if (visible && (tab === "configure" || tab === "monitor")) timer = setTimeout(poll, 10000);
       }
     }
@@ -156,6 +163,8 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
       <div className="load-context"><span>{service.environment}</span><strong>{service.name}</strong><small>Powered by Ampule Chamber</small></div>
     </header>
     {error && <NoticeBanner tone="error">{error}</NoticeBanner>}
+    {runError && <NoticeBanner tone="error">{runError}</NoticeBanner>}
+    {profileError && <NoticeBanner tone="error">Could not load approved operations. {profileError}</NoticeBanner>}
     {!isAdmin && <NoticeBanner tone="info">You have read-only access. An administrator can create and start load tests.</NoticeBanner>}
     <nav className="chamber-main-tabs" aria-label="Load testing workspace">{["configure", "monitor", "results", "profiles", "connection"].map((value) => <button key={value} aria-current={tab === value ? "page" : undefined} onClick={() => chooseTab(value)}>{value[0].toUpperCase() + value.slice(1)}</button>)}</nav>
     <div className={`load-layout${tab === "monitor" ? " load-layout--monitor" : ""}`}><div className="load-main">
@@ -209,11 +218,12 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
           </SectionCard>
           {run.environment === service.environment ? <RunTelemetry key={run.id} service={service} run={run} active={visible} /> : <NoticeBanner tone="info">This run targets {run.environment}; the service is now registered in {service.environment}. Runner output and cancellation remain available. Current service telemetry is hidden because it may describe another environment.</NoticeBanner>}
         </>}
-      </> : <p role="status">Loading load test…</p>}
+      </> : runError ? <button style={secondaryButtonStyle} onClick={() => setRevision(old => old + 1)}>Retry loading run</button> : <p role="status">Loading load test…</p>}
       </>}
     </div><aside className="load-history"><SectionCard title="Recent load tests" subtitle="Latest 20 plans and runs · retained for 30 days">
       <button type="button" style={secondaryButtonStyle} onClick={() => selectRun("", "configure")}>New load test</button>
-      {!history.length && <p>Your service's load tests will appear here.</p>}
+      {historyError && <NoticeBanner tone="error">Could not load recent tests. {historyError}</NoticeBanner>}
+      {historyLoaded && !history.length && <p>Your service's load tests will appear here.</p>}
       {history.map((item) => <button className={`load-history-item ${selected === item.id ? "is-selected" : ""}`} aria-current={selected === item.id ? "true" : undefined} key={item.id} onClick={() => selectRun(item.id, tab === "connection" || tab === "profiles" ? "configure" : tab)}><strong>{item.profile_name}</strong><span>{item.state} · {formatTimestamp(item.created_at)}</span></button>)}
     </SectionCard></aside></div>
   </div>;
@@ -240,16 +250,16 @@ function RunTelemetry({ service, run, active }: { service: ServiceRecord; run: L
         service.metrics_config ? fetchServiceMetrics(service.service_id, { ...window, split_by_pod: true, groups: ["cpu_usage", "memory_usage", "restarts", "oom_killed", "readiness"] }) : Promise.resolve(null),
       ]);
       if (!alive) return;
-      if (logResult.status === "fulfilled") { setLogs(logResult.value); setLogsError(""); setLogsUpdated(new Date().toISOString()); } else { setLogsError(message(logResult.reason)); }
-      if (metricResult.status === "fulfilled") { setMetrics(metricResult.value); setMetricsError(""); setMetricsUpdated(new Date().toISOString()); } else { setMetricsError(message(metricResult.reason)); }
-      if (!run.finished_at) timer = setTimeout(refresh, 10000);
+      if (logResult.status === "fulfilled") { setLogs(logResult.value); setLogsError(""); setLogsUpdated(logResult.value ? new Date().toISOString() : ""); } else { setLogsError(message(logResult.reason)); }
+      if (metricResult.status === "fulfilled") { setMetrics(metricResult.value); setMetricsError(""); setMetricsUpdated(metricResult.value ? new Date().toISOString() : ""); } else { setMetricsError(message(metricResult.reason)); }
+      if (!run.finished_at && (service.log_config || service.metrics_config)) timer = setTimeout(refresh, 10000);
     }
     void refresh();
     return () => { alive = false; clearTimeout(timer); };
   }, [service.service_id, service.log_config, service.metrics_config, run.started_at, run.created_at, run.finished_at, filter, revision, active]);
   const groups = Array.from(new Set(metrics?.series.map((item) => item.metric) || []));
   return <>
-    <SectionCard title="Kubernetes pod metrics" subtitle={`Service pods during this run · ${metricsUpdated ? `last successful query ${formatTimestamp(metricsUpdated)}` : "Loading telemetry…"}`}>
+    <SectionCard title="Kubernetes pod metrics" subtitle={service.metrics_config ? `Service pods during this run · ${metricsUpdated ? `last successful query ${formatTimestamp(metricsUpdated)}` : "No successful query yet."}` : undefined}>
       <button style={secondaryButtonStyle} onClick={() => setRevision((old) => old + 1)}>Refresh telemetry</button>
       {!service.metrics_config && <p>No metrics provider configured. <Link to={`/services/${encodeURIComponent(service.service_id)}`}>Configure this service's Prometheus connection</Link> to view pod metrics.</p>}
       {metricsError && <NoticeBanner tone="error">{metricsError}{metrics && " · Showing stale samples from the last successful query."}</NoticeBanner>}
@@ -260,12 +270,17 @@ function RunTelemetry({ service, run, active }: { service: ServiceRecord; run: L
         return <div key={group}><h3>{metricLabel(group)}</h3><MetricLineChart series={series} stepSeconds={metrics!.step_seconds} podLabel={service.metrics_config?.pod_label} label={`${metricLabel(group)} graph`} /><div className="studio-chart-legend" aria-label={`${metricLabel(group)} legend`}>{series.map((item, index) => <span className="studio-chart-legend__item" key={index}><span className="studio-chart-legend__swatch" style={{ backgroundColor: podMetricLineColor(index) }} aria-hidden="true" />{seriesLabel(item, service.metrics_config?.pod_label)}</span>)}</div><details><summary>{metricLabel(group)} sample values</summary><pre tabIndex={0}>{series.map((item) => `${seriesLabel(item, service.metrics_config?.pod_label)}: ${item.points.map((point) => `${formatTimestamp(point.timestamp)} = ${point.value ?? "Missing"} ${item.unit}`).join("; ")}`).join("\n")}</pre></details></div>;
       })}</div>
     </SectionCard>
-    <SectionCard title="Service and task logs" subtitle={`Latest 50 matching log entries in the run window. These may include other traffic to the same service. ${logsUpdated ? `Last successful query ${formatTimestamp(logsUpdated)}` : "No successful query yet."}`}>
+    <SectionCard title="Service and task logs" subtitle={service.log_config ? `Latest 50 matching log entries in the run window. These may include other traffic to the same service. ${logsUpdated ? `Last successful query ${formatTimestamp(logsUpdated)}` : "No successful query yet."}` : undefined}>
       {!service.log_config ? <p>No log provider configured. <Link to={`/services/${encodeURIComponent(service.service_id)}`}>Configure Loki for this service</Link> to view logs.</p> : <>
-        <form className="load-log-filter" onSubmit={(event) => { event.preventDefault(); setFilter(query); }}><label htmlFor="load-log-query">Filter logs<input id="load-log-query" style={inputStyle} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Task ID or message" /></label><button style={secondaryButtonStyle}>Apply filter</button></form>
-        {logsError && <NoticeBanner tone="error">{logsError}{logs && " · Showing stale entries from the last successful query."}</NoticeBanner>}
-        {logs && !logs.items.length && <p>No logs matched this run window and filter.</p>}
-        <div className="load-log-list">{logs?.items.map((item, index) => <article key={`${item.timestamp}-${index}`}><div><time>{formatTimestamp(item.timestamp)}</time><span>{item.level || "INFO"} · {item.source}</span>{item.task_id && <Link to={`/tasks/${encodeURIComponent(service.service_id)}/${encodeURIComponent(item.task_id)}`}>{item.task_id}</Link>}</div><LogMessage message={item.message} /></article>)}</div>
+        <form className="load-log-filter" onSubmit={(event) => {
+          event.preventDefault();
+          if (query !== filter) {
+            setFilter(query); setLogs(null); setLogsUpdated(""); setLogsError("");
+          }
+        }}><label htmlFor="load-log-query">Filter logs<input id="load-log-query" style={inputStyle} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Task ID or message" /></label><button style={secondaryButtonStyle}>Apply filter</button></form>
+        {logsError && <NoticeBanner tone="error">{logsError}{!!logs?.items.length && " · Showing stale entries from the last successful query."}</NoticeBanner>}
+        {logs && !logsError && !logs.items.length && <p>No logs matched this run window and filter.</p>}
+        <div className="load-log-list">{logs?.items.map((item, index) => <article key={`${item.timestamp}-${index}`}><div><time>{formatTimestamp(item.timestamp)}</time><span>{formatLogLevel(item.level)} · {item.source}</span>{item.task_id && <Link to={`/tasks/${encodeURIComponent(service.service_id)}/${encodeURIComponent(item.task_id)}`}>{item.task_id}</Link>}</div><LogMessage message={item.message} /></article>)}</div>
       </>}
     </SectionCard>
   </>;

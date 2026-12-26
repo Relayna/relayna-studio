@@ -100,3 +100,70 @@ describe("Chamber profile manager", () => {
     request.mockRejectedValue("opaque"); fireEvent.click(screen.getByRole("button", { name: "Search" })); await screen.findByText("Profile request failed.");
   });
 });
+
+it("reserves empty messages for successful reads and loads sources independently", async () => {
+  const original = request.getMockImplementation()!;
+  request.mockImplementation(async (url, options) => {
+    if (url.endsWith("/profile-import")) throw new Error("Saved profiles offline");
+    if (url.endsWith("/inspect")) throw new Error("Inspection failed");
+    return original(url, options);
+  });
+  render(<LoadProfileManager base={base} onSaved={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Manage profiles" }));
+  expect(screen.queryByText(/No imported profiles|No matching Chamber/)).not.toBeInTheDocument();
+  await screen.findByText(/Saved profiles offline/);
+  expect(screen.queryByText(/No imported profiles/)).not.toBeInTheDocument();
+  await screen.findByRole("option", { name: /run-1/ });
+  await waitFor(() => expect(screen.getByLabelText("Source plan or run")).toBeEnabled());
+  fireEvent.change(screen.getByLabelText("Source plan or run"), { target: { value: "run-1" } });
+  await screen.findByText("Inspection failed");
+  expect(screen.queryByText(/no request operations/)).not.toBeInTheDocument();
+  request.mockRejectedValueOnce(new Error("Search unavailable"));
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  await screen.findByText("Search unavailable");
+  expect(screen.queryByText(/No matching Chamber/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: /run-1/ })).not.toBeInTheDocument();
+});
+
+it("requires a fresh review after each limit edit and reports a committed save despite refresh failure", async () => {
+  const saved = vi.fn();
+  render(<LoadProfileManager base={base} onSaved={saved} />);
+  await choose();
+  const confirm = await screen.findByRole("checkbox", { name: /I have checked/ });
+  const submit = screen.getByRole("button", { name: "Save imported profile" });
+  for (const name of ["Maximum concurrent users", "Maximum task iterations", "Maximum scheduling window (seconds)"]) {
+    fireEvent.click(confirm);
+    expect(submit).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(name), { target: { value: "3" } });
+    expect(confirm).not.toBeChecked();
+    expect(submit).toBeDisabled();
+  }
+  fireEvent.click(confirm);
+  request.mockResolvedValueOnce({ id: "saved" }).mockRejectedValueOnce(new Error("List unavailable"));
+  fireEvent.click(submit);
+  await screen.findByText(/List unavailable/);
+  expect(saved).toHaveBeenCalledOnce();
+  expect(screen.getByText(/Profile imported/)).toBeInTheDocument();
+  expect(submit).not.toBeInTheDocument();
+  expect(screen.queryByText(/No imported profiles/)).not.toBeInTheDocument();
+});
+
+it("avoids an assumed task cap and clears a committed removal before a failed refresh", async () => {
+  request.mockResolvedValueOnce({ profiles: [{ id: "saved", name: "HTTP upload", max_vus: 5, max_iterations: 20, max_duration_seconds: 60 }] });
+  const saved = vi.fn();
+  render(<LoadProfileManager base={base} onSaved={saved} />);
+  fireEvent.click(screen.getByRole("button", { name: "Manage profiles" }));
+  const remove = await screen.findByRole("button", { name: "Remove" });
+  await waitFor(() => expect(remove).toBeEnabled());
+  expect(screen.getByText(/Up to 5 users/)).not.toHaveTextContent("20 tasks");
+  fireEvent.click(remove);
+  request.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("List unavailable"));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
+  await screen.findByText(/List unavailable/);
+  expect(screen.getByText("Imported profile removed.")).toBeInTheDocument();
+  expect(saved).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("button", { name: /Confirm removal|Remove/ })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry imported profiles" }));
+  await screen.findByText(/No imported profiles/);
+  expect(saved).toHaveBeenCalledOnce();
+});

@@ -30,34 +30,52 @@ export type LoadRun = {
   tasks?: { task_id: string; terminal_status: string; success: boolean; total_duration_ms: number }[];
 };
 export const terminalLoadStates = new Set(["completed", "failed", "cancelled"]);
-function isDecimalMultiple(value: number, multiple: number): boolean {
-  if (!Number.isFinite(value) || !Number.isFinite(multiple) || multiple <= 0) return false;
+
+// Align both decimals before division so initialization and validation agree
+// with the server's exact multipleOf check, including scientific notation.
+function decimalUnits(value: number, multiple: number) {
   function decimal(number: number) {
     const [coefficient, exponent = "0"] = number.toString().split("e");
     const fraction = coefficient.split(".")[1]?.length ?? 0;
     return { coefficient: BigInt(coefficient.replace(".", "")), exponent: Number(exponent) - fraction };
   }
   const left = decimal(value), right = decimal(multiple);
-  const difference = left.exponent - right.exponent;
-  return difference >= 0
-    ? (left.coefficient * 10n ** BigInt(difference)) % right.coefficient === 0n
-    : left.coefficient % (right.coefficient * 10n ** BigInt(-difference)) === 0n;
+  const exponent = Math.min(0, left.exponent, right.exponent);
+  return {
+    amount: left.coefficient * 10n ** BigInt(left.exponent - exponent),
+    step: right.coefficient * 10n ** BigInt(right.exponent - exponent),
+    exponent,
+  };
+}
+
+function isDecimalMultiple(value: number, multiple: number): boolean {
+  if (!Number.isFinite(value) || !Number.isFinite(multiple) || multiple <= 0) return false;
+  const { amount, step } = decimalUnits(value, multiple);
+  return amount % step === 0n;
+}
+
+function gcd(a: bigint, b: bigint): bigint {
+  return b === 0n ? a : gcd(b, a % b);
 }
 
 function initialNumber(schema: InputSchema): number {
   const lower = Math.max(schema.minimum ?? -Infinity, schema.exclusiveMinimum ?? -Infinity);
   const upper = Math.min(schema.maximum ?? Infinity, schema.exclusiveMaximum ?? Infinity);
   const step = schema.multipleOf ?? (schema.type === "integer" ? 1 : undefined);
-  let value = Math.min(upper, Math.max(lower, 0));
+  const value = Math.min(upper, Math.max(lower, 0));
+  const exclusive = value === schema.exclusiveMinimum || value === schema.exclusiveMaximum;
   if (step) {
-    value = Math.ceil(value / step) * step;
-    if (value === schema.exclusiveMinimum) value += step;
-    if (value > upper || value === schema.exclusiveMaximum) {
-      value = Math.floor(upper / step) * step;
-      if (value === schema.exclusiveMaximum) value -= step;
-    }
-  } else if (value === schema.exclusiveMinimum || value === schema.exclusiveMaximum) {
-    value = Number.isFinite(lower) && Number.isFinite(upper) ? lower / 2 + upper / 2
+    // Round away from zero at the nearest bound. For integers, the stride
+    // must be a multiple of both the requested step and one whole unit.
+    const { amount, step: units, exponent } = decimalUnits(Math.abs(value), step);
+    const one = 10n ** BigInt(-exponent);
+    const stride = schema.type === "integer" ? units / gcd(units, one) * one : units;
+    const count = amount / stride + (exclusive || amount % stride !== 0n ? 1n : 0n);
+    const magnitude = Number(`${count * stride}e${exponent}`);
+    return upper <= 0 && magnitude ? -magnitude : magnitude;
+  }
+  if (exclusive) {
+    return Number.isFinite(lower) && Number.isFinite(upper) ? lower / 2 + upper / 2
       : value === schema.exclusiveMinimum ? lower + Math.max(1, Math.abs(lower) * Number.EPSILON)
       : upper - Math.max(1, Math.abs(upper) * Number.EPSILON);
   }
@@ -85,7 +103,7 @@ export function RequestField({ schema, value, onChange, label, required = true }
   if (Array.isArray(schema.type)) {
     const concrete = schema.type.find((item) => item !== "null")!;
     const concreteSchema = { ...schema, type: concrete, enum: schema.enum?.filter((item) => item !== null) };
-    return <div className="load-field">{(!schema.enum || schema.enum.includes(null)) && <label><input type="checkbox" checked={value === null} onChange={(event) => onChange(event.target.checked ? null : initialInput({ ...concreteSchema, default: undefined }))} /> Send null for {name}</label>}{value !== null && <RequestField schema={concreteSchema} value={value} onChange={onChange} label={label} required={required} />}</div>;
+    return <div className="load-field">{(!schema.enum || schema.enum.includes(null)) && <label><input type="checkbox" checked={value === null} disabled={concreteSchema.enum?.length === 0} onChange={(event) => onChange(event.target.checked ? null : initialInput({ ...concreteSchema, default: undefined }))} /> Send null for {name}</label>}{value !== null && <RequestField schema={concreteSchema} value={value} onChange={onChange} label={label} required={required} />}</div>;
   }
   if (schema.enum) {
     return <div className="load-field"><label htmlFor={id}>{name}{required ? " *" : ""}</label>

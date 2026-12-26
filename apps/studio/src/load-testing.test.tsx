@@ -184,3 +184,26 @@ it("validates decimal multiples exactly at large and fractional magnitudes", () 
   fireEvent.change(field, { target: { value: "3e-20" } });
   expect(field).toBeValid();
 });
+
+it.each<[InputSchema, number]>([
+  [{ type: "number", minimum: 0.3, maximum: 0.3, multipleOf: 0.1 }, 0.3],
+  [{ type: "number", exclusiveMinimum: 0.2, multipleOf: 0.1 }, 0.3],
+  [{ type: "number", maximum: -0.3, multipleOf: 0.1 }, -0.3],
+  [{ type: "number", exclusiveMaximum: -2e-20, multipleOf: 1e-20 }, -3e-20],
+  [{ type: "integer", minimum: 0.1, multipleOf: 0.5 }, 1],
+  [{ type: "integer", exclusiveMaximum: -3, multipleOf: 1.5 }, -6],
+])("initializes a valid multiple for %j", (schema, expected) => {
+  render(<RequestField schema={schema} value={initialInput(schema)} onChange={() => {}} label="Amount" />);
+  const field = screen.getByLabelText("Amount *");
+  expect(field).toHaveValue(expected);
+  expect(field).toBeValid();
+});
+
+it("keeps a null-only enum on its only allowed value", () => {
+  const schema: InputSchema = { type: ["string", "null"], enum: [null] };
+  render(<RequestField schema={schema} value={initialInput(schema)} onChange={() => {}} label="Mode" />);
+  const toggle = screen.getByLabelText("Send null for Mode");
+  expect(toggle).toBeChecked();
+  expect(toggle).toBeDisabled();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+});
