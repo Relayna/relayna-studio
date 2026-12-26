@@ -215,10 +215,87 @@ it("skips log clocks while typing and updates inspected rows on refresh", async 
   vi.mocked(api.fetchServiceLogs).mockResolvedValueOnce(logs("Failure\nNew trace"));
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   const refreshed = await screen.findByRole("button", { name: "Failure", expanded: false });
+  expect(screen.queryByLabelText("Selected log details")).toBeNull();
   fireEvent.click(refreshed);
   expect(screen.getByLabelText("Selected log details")).toHaveTextContent("New trace");
   fireEvent.click(refreshed);
   expect(screen.queryByLabelText("Selected log details")).not.toBeInTheDocument();
+});
+
+it.each([401, 403])("clears a denied same-window refresh including its timestamp and inspector (%i)", async status => {
+  vi.mocked(api.fetchServiceLogs)
+    .mockResolvedValueOnce(logs("Failure\nFirst trace"))
+    .mockRejectedValueOnce(Object.assign(new Error("Access denied"), { status }));
+  mount("/?layout=logs&monitor_window=custom&monitor_from=2026-10-02T07:31:00Z");
+  fireEvent.click(await screen.findByRole("button", { name: "Failure" }));
+  expect(screen.getByText(/^Fetched /)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText(/Access denied/);
+  expect(screen.getByText(/Not fetched/)).toBeVisible();
+  expect(screen.queryByText("Failure")).toBeNull();
+  expect(screen.queryByLabelText("Selected log details")).toBeNull();
+});
+
+it("updates the open inspector from matching evidence and closes it when the row disappears", async () => {
+  const row = logs().items[0];
+  vi.mocked(api.fetchServiceLogs)
+    .mockResolvedValueOnce({ count: 1, items: [{ ...row, fields: { attempt: 1 } }] })
+    .mockResolvedValueOnce({ count: 1, items: [{ ...row, level: "WARN", fields: { attempt: 2 } }] })
+    .mockResolvedValueOnce({ count: 0, items: [] });
+  mount("/?layout=logs");
+  fireEvent.click(await screen.findByRole("button", { name: row.message }));
+  const inspector = screen.getByLabelText("Selected log details");
+  expect(inspector).toHaveTextContent('"attempt": 1');
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(inspector).toHaveTextContent('"attempt": 2'));
+  expect(inspector).toHaveTextContent("WARN details");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText(/No logs matched/);
+  expect(screen.queryByLabelText("Selected log details")).toBeNull();
+});
+
+it("keeps rolling evidence through a refresh and an outage but isolates explicit window changes", async () => {
+  const read = vi.mocked(api.fetchServiceLogs);
+  mount("/?layout=logs");
+  await screen.findByText("Service log");
+  vi.useFakeTimers();
+  let finish!: (value: ReturnType<typeof logs>) => void;
+  read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error("Loki offline"));
+  fireEvent.click(screen.getByRole("button", { name: "Auto-refresh" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(read.mock.calls[1][1]?.to).not.toBe(read.mock.calls[0][1]?.to);
+  expect(screen.getByText("Service log")).toBeVisible();
+  expect(screen.getByText(/^Fetched .*Refreshing/)).toBeVisible();
+  await act(async () => finish(logs("Fresh evidence")));
+  expect(screen.getByRole("button", { name: /Jump to latest/ })).toBeVisible();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(screen.getByText(/Loki offline/)).toBeVisible();
+  expect(screen.getByText("Fresh evidence")).toBeVisible();
+  expect(screen.getByText(/^Fetched /)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Monitor time window"), { target: { value: "1h" } });
+  expect(screen.queryByText("Fresh evidence")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Jump to latest/ })).toBeNull();
+});
+
+it("hides task timeline evidence and focus controls at service scope", async () => {
+  mount("/?layout=investigation&monitor_task=order-7842");
+  await screen.findByRole("button", { name: /task failed/ });
+  fireEvent.change(screen.getByLabelText("Scope"), { target: { value: "service" } });
+  await screen.findByText("Service log");
+  expect(screen.queryByRole("button", { name: /task failed/ })).toBeNull();
+  expect(screen.getByText("Select a task to see events.")).toBeVisible();
+});
+
+it("only reports an empty timeline after a successful empty read", async () => {
+  vi.mocked(api.fetchTaskEvents).mockRejectedValueOnce(new Error("Timeline unavailable"))
+    .mockResolvedValue({ count: 0, items: [] });
+  mount("/?layout=investigation&monitor_task=order-7842");
+  await screen.findByText("Timeline unavailable");
+  expect(screen.queryByText(/No retained events/)).toBeNull();
+  await screen.findByText("Payment timed out");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText(/No retained events/)).toBeVisible();
 });
 
 it("clears rows and selection when a submitted log search is denied", async () => {

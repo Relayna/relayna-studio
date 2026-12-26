@@ -134,7 +134,7 @@ export function MonitorWorkspace({
   const [revision, setRevision] = useState(0);
   const [clock, setClock] = useState(Date.now);
   const [unread, setUnread] = useState(0);
-  const [inspectedLog, setInspectedLog] = useState<StudioLogEntry | null>(null);
+  const [selectedLog, setSelectedLog] = useState<StudioLogEntry | null>(null);
   const logScroll = useRef<HTMLDivElement>(null);
   const workspace = useRef<HTMLElement>(null);
   const expandButton = useRef<HTMLButtonElement>(null);
@@ -150,7 +150,8 @@ export function MonitorWorkspace({
       : taskScope
         ? "task"
         : "15m";
-  const selectedTime = params.get("monitor_event") || "";
+  const eventParam = params.get("monitor_event") || "";
+  const selectedTime = taskScope && Number.isFinite(Date.parse(eventParam)) ? eventParam : "";
   const customFrom = params.get("monitor_from") || "";
   const customTo = params.get("monitor_to") || "";
   const [fromDraft, setFromDraft] = useState(customFrom);
@@ -191,15 +192,10 @@ export function MonitorWorkspace({
     setToDraft(customTo);
   }, [customFrom, customTo]);
   useEffect(() => {
-    setPage(0);
-    setCursors([null]);
-  }, [service.service_id, taskFilter, status]);
-  useEffect(() => {
     if (!active || !preferences.refresh) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible" && !readsPending.current) {
-        setClock(Date.now());
-        setRevision((old) => old + 1);
+        refresh();
       }
     }, 5000);
     return () => window.clearInterval(timer);
@@ -324,8 +320,14 @@ export function MonitorWorkspace({
     keyword,
     level,
     source,
-    windowBounds,
+    windowMode,
+    selectedTime,
+    customFrom,
+    customTo,
   ]);
+  // Moving endpoints trigger another read without discarding the last
+  // successful result for this provider, scope and set of filters.
+  const logRevision = JSON.stringify([revision, windowBounds]);
   const logsReady =
     active &&
     Boolean(service.log_config) &&
@@ -333,7 +335,7 @@ export function MonitorWorkspace({
     (!taskScope ||
       (!(details.loading && !details.data) &&
         !(events.loading && !events.data)));
-  const logs = useMonitorRead(logKey, logsReady, revision, () => {
+  const logs = useMonitorRead(logKey, logsReady, logRevision, () => {
     const query = {
       query: keyword,
       level,
@@ -380,6 +382,15 @@ export function MonitorWorkspace({
         .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)),
     [logs.data],
   );
+  const inspectedLog = useMemo(() => {
+    if (!selectedLog || items.includes(selectedLog)) return selectedLog;
+    // Tied timestamps can leave multiple candidates after a refresh.
+    const matches = items.filter(item => sameLog(selectedLog, item));
+    return matches.length === 1 ? matches[0] : null;
+  }, [items, selectedLog]);
+  useEffect(() => {
+    if (!inspectedLog) setSelectedLog(null);
+  }, [inspectedLog]);
   // Row clocks use the browser defaults. Keep them in sync with the footer
   // even if the operator changes locale or time zone with the workspace open.
   const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions();
@@ -390,10 +401,8 @@ export function MonitorWorkspace({
           <MonitorLogRow
             key={`${item.timestamp}:${item.source}:${index}`}
             item={item}
-            expanded={sameLog(inspectedLog, item)}
-            onInspect={() =>
-              setInspectedLog((old) => (sameLog(old, item) ? null : item))
-            }
+            expanded={inspectedLog === item}
+            onInspect={() => setSelectedLog(inspectedLog === item ? null : item)}
           />
         ))}
       </tbody>
@@ -402,32 +411,23 @@ export function MonitorWorkspace({
   );
   const timeline = useMemo(
     () =>
-      [...(events.data?.items || [])].sort(
+      [...(taskScope && events.data ? events.data.items : [])].sort(
         (a, b) => Date.parse(eventTime(a)) - Date.parse(eventTime(b)),
       ),
-    [events.data],
+    [taskScope, events.data],
   );
   useEffect(() => {
     setUnread(0);
-    setInspectedLog(null);
+    setSelectedLog(null);
     logIdentity.current = "";
     if (logScroll.current) logScroll.current.scrollTop = 0;
-  }, [
-    scope,
-    selectedTaskId,
-    keyword,
-    level,
-    source,
-    windowMode,
-    selectedTime,
-    customFrom,
-    customTo,
-  ]);
+  }, [logs.key]);
   useEffect(() => {
     const latest = items[items.length - 1];
     const identity = latest
       ? `${latest.timestamp}:${latest.source}:${latest.message}`
       : "";
+    if (!identity) setUnread(0);
     if (logIdentity.current && identity && identity !== logIdentity.current)
       setUnread((old) => old + 1);
     logIdentity.current = identity;
@@ -746,16 +746,13 @@ export function MonitorWorkspace({
           hidden={layout !== "investigation"}
         >
           <h2>Task timeline</h2>
-          {events.loading && <p role="status">Loading timeline…</p>}
-          {events.error && (
+          {taskScope && events.loading && <p role="status">Loading timeline…</p>}
+          {taskScope && events.error && (
             <NoticeBanner tone="error">{events.error}</NoticeBanner>
           )}
-          {!timeline.length && !events.loading && (
-            <p>
-              {taskScope
-                ? "No retained events for this task."
-                : "Select a task to see events."}
-            </p>
+          {!taskScope && <p>Select a task to see events.</p>}
+          {taskScope && events.data && !events.error && !events.loading && !timeline.length && (
+            <p>No retained events for this task.</p>
           )}
           <div className="monitor-event-list">
             {timeline.map((event) => (
@@ -904,7 +901,7 @@ export function MonitorWorkspace({
           )}
           {logs.error && (
             <NoticeBanner tone="error">
-              {logs.paused ? "Log queries paused; displayed logs may be stale. Recovery will be checked automatically; other features remain available. " : "Refresh failed; displayed logs may be stale. "}{logs.error}
+              {logs.paused ? "Log queries paused; displayed logs may be stale. Recovery will be checked automatically; other features remain available. " : logs.data ? "Refresh failed; displayed logs may be stale. " : "Log request failed. "}{logs.error}
             </NoticeBanner>
           )}
           {unread > 0 && (
@@ -951,7 +948,7 @@ export function MonitorWorkspace({
             <MonitorLogDetail
               key={`${inspectedLog.timestamp}:${inspectedLog.source}:${inspectedLog.message}`}
               item={inspectedLog}
-              onClose={() => setInspectedLog(null)}
+              onClose={() => setSelectedLog(null)}
             />
           )}
           <footer>
@@ -1006,11 +1003,14 @@ export function MonitorWorkspace({
   );
 }
 
-function sameLog(selected: StudioLogEntry | null, item: StudioLogEntry) {
+function sameLog(selected: StudioLogEntry, item: StudioLogEntry) {
   return (
-    selected?.timestamp === item.timestamp &&
-    selected?.message === item.message &&
-    selected?.source === item.source
+    selected.timestamp === item.timestamp &&
+    selected.service_id === item.service_id &&
+    selected.task_id === item.task_id &&
+    selected.correlation_id === item.correlation_id &&
+    selected.message === item.message &&
+    selected.source === item.source
   );
 }
 

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 export function useMonitorRead<T>(
   requestKey: string,
   enabled: boolean,
-  revision: number,
+  revision: number | string,
   read: () => Promise<T>,
   providerKey = "",
 ) {
@@ -65,8 +65,11 @@ export function useMonitorRead<T>(
             cooldown.current.error = error;
             waitForRecovery();
           }
+          const denied = status === 401 || status === 403;
           setState((old) => ({
-            ...old,
+            key,
+            data: denied ? null : old.data,
+            updatedAt: denied ? null : old.updatedAt,
             error,
             loading: false,
           }));
@@ -76,7 +79,7 @@ export function useMonitorRead<T>(
       alive = false;
       clearTimeout(retry);
     };
-    // The key describes every request input. read is intentionally not an
+    // Key and revision describe the request inputs. read is intentionally not an
     // effect dependency: its inline identity changes on every render.
   }, [key, enabled, revision, providerKey, probe]);
   const result = state.key === key
