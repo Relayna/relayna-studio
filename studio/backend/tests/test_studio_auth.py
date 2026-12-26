@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from redis.asyncio import Redis
 from relayna_studio.app import create_studio_app
 from relayna_studio.auth import (
     SESSION_COOKIE,
@@ -399,6 +400,10 @@ async def test_active_admin_set_uses_composite_user_ids_for_atomic_last_admin_gu
         actor_user_id=first.user_id,
     )
     assert await fake_redis.smembers("studio:auth:active-admins") == {first.user_id, second.user_id}
+    with pytest.raises(ValueError, match="cannot demote"):
+        await store.update_member(
+            first.user_id.upper(), StudioUserUpdate(role=StudioRole.READONLY), actor_user_id=first.user_id
+        )
 
     await store.update_member(
         second.user_id,
@@ -412,6 +417,49 @@ async def test_active_admin_set_uses_composite_user_ids_for_atomic_last_admin_gu
             StudioUserUpdate(status=StudioMemberStatus.BLOCKED),
             actor_user_id="tenant-1:operator-oid",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["login", "role_patch"])
+@pytest.mark.parametrize("role", [StudioRole.ADMIN, StudioRole.READONLY])
+async def test_concurrent_block_survives_member_write(
+    tmp_path: Path, monkeypatch, operation: str, role: StudioRole
+) -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = StudioAuthStore(redis, prefix="studio:auth")
+    config = _config(tmp_path)
+    admin = await store.upsert_login({"tid": "t", "oid": "admin-oid", "email": "admin@example.test"}, config)
+    claims = {"tid": "t", "oid": "other", "email": "other@example.test"}
+    other = await store.upsert_login(claims, config)
+    await store.update_member(
+        other.user_id,
+        StudioUserUpdate(role=role, status=StudioMemberStatus.ACTIVE),
+        actor_user_id=admin.user_id,
+    )
+
+    # Commit a block after the first read, before the login or PATCH writes its result.
+    get = Redis.get
+
+    async def read_then_block(client, key):
+        value = await get(client, key)
+        monkeypatch.setattr(Redis, "get", get)
+        await store.update_member(
+            other.user_id, StudioUserUpdate(status=StudioMemberStatus.BLOCKED), actor_user_id=admin.user_id
+        )
+        return value
+
+    monkeypatch.setattr(Redis, "get", read_then_block)
+    if operation == "login":
+        result = await store.upsert_login(claims | {"name": "Updated"}, config)
+        assert result.display_name == "Updated"
+        assert result.role is role
+    else:
+        new_role = StudioRole.READONLY if role is StudioRole.ADMIN else StudioRole.ADMIN
+        result = await store.update_member(other.user_id, StudioUserUpdate(role=new_role), actor_user_id=admin.user_id)
+        assert result.role is new_role
+    assert result.status is StudioMemberStatus.BLOCKED
+    assert await store.get_member(other.user_id) == result
+    assert await redis.smembers("studio:auth:active-admins") == {admin.user_id}
 
 
 @pytest.mark.asyncio
