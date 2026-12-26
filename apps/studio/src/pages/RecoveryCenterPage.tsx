@@ -69,8 +69,10 @@ export function RecoveryCenterPage() {
     let active = true;
     const currentScope = `${planId || ""}:${environment}`;
     setPlan(null); setPlans([]); setConfirmation(null); setLoading(true); setError(null); setReadError(null);
+    let reading = false;
     async function load() {
-      if (lock.current) return;
+      if (lock.current || reading || document.hidden) return;
+      reading = true;
       const version = ++readVersion.current;
       try {
         const result = planId ? await fetchRecoveryPlan(planId) : await fetchRecoveryPlans(environment, offset);
@@ -79,11 +81,25 @@ export function RecoveryCenterPage() {
         else { setPlans(result.items); setTotal(result.count); }
         setReadError(null);
       } catch (e) { if (active && version === readVersion.current) setReadError(e instanceof Error ? e.message : "Recovery Center is unavailable."); }
-      finally { if (active) setLoading(false); }
+      finally {
+        reading = false;
+        if (active) setLoading(false);
+      }
     }
-    void load();
-    const timer = window.setInterval(() => void load(), 3000);
-    return () => { active = false; window.clearInterval(timer); };
+    let timer: number | undefined;
+    function syncPolling() {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      void load();
+      timer = window.setInterval(() => void load(), 3000);
+    }
+    document.addEventListener("visibilitychange", syncPolling);
+    syncPolling();
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", syncPolling);
+      window.clearInterval(timer);
+    };
   }, [planId, environment, offset]);
 
   async function mutate(action: () => Promise<void>) {
