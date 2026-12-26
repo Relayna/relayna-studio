@@ -27,14 +27,11 @@ function buildFlowNodes(graph: ExecutionGraph): Node[] {
   const incoming = new Map<string, number>();
   const outgoing = new Map<string, string[]>();
 
-  for (const node of graph.nodes) {
-    incoming.set(node.id, 0);
-    outgoing.set(node.id, []);
-  }
-
   for (const edge of graph.edges) {
     incoming.set(edge.target, (incoming.get(edge.target) ?? 0) + 1);
-    outgoing.set(edge.source, [...(outgoing.get(edge.source) ?? []), edge.target]);
+    const targets = outgoing.get(edge.source) ?? [];
+    targets.push(edge.target);
+    outgoing.set(edge.source, targets);
   }
 
   const levels = new Map<string, number>();
@@ -54,11 +51,12 @@ function buildFlowNodes(graph: ExecutionGraph): Node[] {
     for (const targetId of outgoing.get(currentId) ?? []) {
       const nextLevel = currentLevel + 1;
       const existingLevel = levels.get(targetId);
+      // A level marks a queued node, even after it has been processed.
+      if (existingLevel === undefined) {
+        queue.push(targetId);
+      }
       if (existingLevel === undefined || nextLevel > existingLevel) {
         levels.set(targetId, nextLevel);
-      }
-      if (!queue.includes(targetId)) {
-        queue.push(targetId);
       }
     }
   }
@@ -66,7 +64,9 @@ function buildFlowNodes(graph: ExecutionGraph): Node[] {
   const columns = new Map<number, typeof graph.nodes>();
   for (const node of graph.nodes) {
     const level = levels.get(node.id) ?? 0;
-    columns.set(level, [...(columns.get(level) ?? []), node]);
+    const column = columns.get(level) ?? [];
+    column.push(node);
+    columns.set(level, column);
   }
 
   const positionedNodes: Node[] = [];

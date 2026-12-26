@@ -23,7 +23,7 @@ vi.mock("@xyflow/react", async () => {
     }: {
       children: React.ReactNode;
       edges: Array<{ id: string; label?: string }>;
-      nodes: Array<{ id: string; data: { label: React.ReactNode } }>;
+      nodes: Array<{ id: string; position: { x: number; y: number }; data: { label: React.ReactNode } }>;
     }) =>
       React.createElement(
         "div",
@@ -31,7 +31,9 @@ vi.mock("@xyflow/react", async () => {
         React.createElement(
           "div",
           { "data-testid": "rf-nodes" },
-          nodes.map((node) => React.createElement("div", { key: node.id }, node.data.label)),
+          nodes.map(({ id, position, data }) =>
+            React.createElement("div", { key: id, "data-id": id, "data-x": position.x, "data-y": position.y }, data.label),
+          ),
         ),
         React.createElement(
           "div",
@@ -3716,6 +3718,14 @@ describe("App", () => {
     expect(await screen.findByText("Unable to load task detail.")).toBeInTheDocument();
   });
 
+  function graphPositions() {
+    return Array.from(screen.getByTestId("rf-nodes").children, (node) => [
+      node.getAttribute("data-id"),
+      Number(node.getAttribute("data-x")),
+      Number(node.getAttribute("data-y")),
+    ]);
+  }
+
   it("lays out an execution graph with no root node in its lazy graph surface", async () => {
     const { GraphSurface } = await import("./graph-surface");
     const cyclicGraph: ExecutionGraph = {
@@ -3737,6 +3747,42 @@ describe("App", () => {
     render(<GraphSurface graph={cyclicGraph} />);
     expect(screen.getByTestId("rf-root")).toBeInTheDocument();
     expect(screen.getByText("task_attempt")).toBeInTheDocument();
+    expect(graphPositions()).toEqual([
+      ["two", 310, 0],
+      ["one", 620, 0],
+    ]);
+  });
+
+  it("visits each target once but keeps later level updates and sorts each column by ID", async () => {
+    const { GraphSurface } = await import("./graph-surface");
+    const graph: ExecutionGraph = {
+      task_id: "task-join",
+      topology_kind: "workflow",
+      summary: { graph_completeness: "partial" },
+      nodes: ["z", "a", "via", "leaf", "join", "end"].map((id) => ({ id, kind: "task" })),
+      edges: [
+        { source: "z", target: "join", kind: "spawned" },
+        { source: "z", target: "join", kind: "spawned" },
+        { source: "a", target: "via", kind: "spawned" },
+        { source: "join", target: "leaf", kind: "spawned" },
+        { source: "via", target: "join", kind: "spawned" },
+        { source: "a", target: "missing", kind: "spawned" },
+        { source: "missing", target: "end", kind: "spawned" },
+      ],
+      annotations: {},
+      related_task_ids: [],
+    };
+
+    render(<GraphSurface graph={graph} />);
+    expect(graphPositions()).toEqual([
+      ["a", 0, 0],
+      ["z", 0, 168],
+      ["via", 310, 0],
+      ["end", 620, 0],
+      ["join", 620, 168],
+      ["leaf", 620, 336],
+    ]);
+    expect(screen.getByTestId("rf-edges").children).toHaveLength(graph.edges.length);
   });
 
   it("applies the task log source filter through the Studio route", async () => {
