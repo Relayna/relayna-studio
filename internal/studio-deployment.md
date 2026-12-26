@@ -26,10 +26,19 @@ docker build -f apps/studio/Dockerfile -t relayna-studio-frontend .
 
 ## Backend Runtime Config
 
-Required:
+Required for all deployments:
 
 - `RELAYNA_STUDIO_DATABASE_URL`
 - `RELAYNA_STUDIO_REDIS_URL`
+
+Entra is the default. Configure the [required Entra settings](../docs/studio-backend.md#required-when-using-entra-the-default)
+and mount the certificate and private key at the configured paths. Follow
+[Studio Entra Authentication](../docs/studio-entra-auth.md) for admin bootstrap.
+
+The local examples below use a shared sandbox administrator. Export
+`RELAYNA_STUDIO_OPERATOR_TOKEN` from a secret manager in the backend and
+verification shells. It must start with `op_live_` and contain at least 24
+characters. Keep this credential out of the frontend environment.
 
 Optional:
 
@@ -91,20 +100,19 @@ Recommended frontend runtime env:
 
 ## Local Source Run
 
-Backend from source:
+Run from the repository root. Export both database URLs for your local
+PostgreSQL and Redis instances, then start the backend:
 
 ```bash
-PYTHONPATH=src:studio/backend/src \
-RELAYNA_STUDIO_DATABASE_URL=postgresql+asyncpg://relayna:password@localhost:5432/relayna_studio \
-RELAYNA_STUDIO_REDIS_URL=redis://localhost:6379/0 \
-uv run python -m relayna_studio
+RELAYNA_STUDIO_AUTH_MODE=operator \
+RELAYNA_STUDIO_HOST=127.0.0.1 RELAYNA_STUDIO_PORT=8000 \
+uv run --project studio/backend python -m relayna_studio
 ```
 
 Frontend dev server from source:
 
 ```bash
-cd apps/studio
-STUDIO_BACKEND_URL=http://localhost:8000 npm run dev
+STUDIO_BACKEND_URL=http://127.0.0.1:8000 npm --prefix apps/studio run dev
 ```
 
 ## Example Container Topology
@@ -124,33 +132,53 @@ browser
 
 ## Verification Steps
 
-Build and run:
+Use the images built above. Export the PostgreSQL and Redis URLs with hosts
+reachable from the backend container (for example, `host.docker.internal`
+on Docker Desktop). Run these commands in the same shell with the operator
+token exported. Only the loopback ports are published.
 
 ```bash
-docker build -f studio/backend/Dockerfile -t relayna-studio-backend .
-docker build -f apps/studio/Dockerfile -t relayna-studio-frontend .
-
-docker run --rm -p 8000:8000 \
-  -e RELAYNA_STUDIO_DATABASE_URL=postgresql+asyncpg://relayna:password@host.docker.internal:5432/relayna_studio \
-  -e RELAYNA_STUDIO_REDIS_URL=redis://host.docker.internal:6379/0 \
+docker network create studio-check
+docker run --rm -d --name studio-backend --network studio-check -p 127.0.0.1:8000:8000 \
+  -e RELAYNA_STUDIO_DATABASE_URL -e RELAYNA_STUDIO_REDIS_URL \
+  -e RELAYNA_STUDIO_AUTH_MODE=operator -e RELAYNA_STUDIO_OPERATOR_TOKEN \
   relayna-studio-backend
 
-docker run --rm -p 8080:80 \
-  -e STUDIO_BACKEND_UPSTREAM=host.docker.internal:8000 \
+docker run --rm -d --name studio-frontend --network studio-check -p 127.0.0.1:8080:80 \
+  -e STUDIO_BACKEND_UPSTREAM=studio-backend:8000 \
   relayna-studio-frontend
 ```
 
-Verify:
+After startup, run this check with Bash, curl and jq. Both API paths must
+reject anonymous reads and return a service list with the operator token.
+Both deep links must serve the same SPA shell as `/index.html`.
 
 ```bash
-curl -s http://localhost:8000/studio/services
-curl -s http://localhost:8080/studio/services
-curl -I http://localhost:8080/services
-curl -I http://localhost:8080/tasks/search
+(
+  set -euo pipefail
+  tmp=$(mktemp -d)
+  trap 'rm -r "$tmp"' EXIT
+  for origin in http://127.0.0.1:8000 http://127.0.0.1:8080; do
+    url="$origin/studio/services"
+    code=$(curl -sS -o /dev/null -w '%{http_code}' "$url")
+    test "$code" = 401
+    curl -fsS "$url" --header @- <<< "Authorization: Bearer ${RELAYNA_STUDIO_OPERATOR_TOKEN:?}" |
+      jq -e '(.services | type == "array") and (.count == (.services | length))'
+  done
+
+  frontend=http://127.0.0.1:8080
+  curl -fsS "$frontend/index.html" -o "$tmp/index.html"
+  grep -q 'id="root"' "$tmp/index.html"
+  for path in /services /tasks/search; do
+    curl -fsS "$frontend$path" -o "$tmp/page"
+    cmp "$tmp/index.html" "$tmp/page"
+  done
+)
 ```
 
-Expected results:
+Remove the local verification containers and network when finished.
 
-- backend returns a valid Studio API response on `/studio/services`
-- frontend proxies `/studio/services` to the backend without changing origin
-- `/services` and `/tasks/search` return `index.html` instead of `404`
+```bash
+docker stop studio-frontend studio-backend
+docker network rm studio-check
+```
