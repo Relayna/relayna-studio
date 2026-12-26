@@ -1,14 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { act, fireEvent, render as renderWithoutTheme, screen, waitFor } from "@testing-library/react";
+import { useEffect, useState } from "react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setStudioCsrfToken, updateStudioUser } from "./api";
 import { SignOutButton, StudioAuthProvider, useStudioAuth } from "./auth-context";
 import { StudioThemeToggle } from "./studio-theme";
-
-function render(children: ReactNode) {
-  return renderWithoutTheme(children);
-}
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -97,23 +93,16 @@ describe("StudioAuthProvider", () => {
     expect(screen.getByRole("link", { name: "Sign in with Microsoft Entra" })).toHaveAttribute("href", expect.stringContaining("/studio/auth/login"));
     signedOut.unmount();
 
-    fetchMock
-      .mockResolvedValueOnce(response(session("pending", "readonly")))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    const pending = render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
-    expect(await screen.findByRole("heading", { name: "Access pending" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
-    pending.unmount();
-
-    fetchMock
-      .mockResolvedValueOnce(response(session("blocked", "readonly")))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    const blocked = render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
-    expect(await screen.findByRole("heading", { name: "Access blocked" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
-    blocked.unmount();
+    for (const status of ["pending", "blocked"] as const) {
+      fetchMock
+        .mockResolvedValueOnce(response(session(status, "readonly")))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const view = render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);
+      expect(await screen.findByRole("heading", { name: `Access ${status}` })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      expect(await screen.findByRole("heading", { name: "Sign in to Studio" })).toBeInTheDocument();
+      view.unmount();
+    }
 
     fetchMock.mockResolvedValueOnce(response(session("active", "readonly")));
     render(<StudioAuthProvider><SessionChild /></StudioAuthProvider>);

@@ -28,12 +28,6 @@ function service(overrides: Partial<ServiceRecord> = {}): ServiceRecord {
     tags: [],
     auth_mode: "internal_network",
     status: "healthy",
-    capabilities: null,
-    last_seen_at: null,
-    log_config: null,
-    metrics_config: null,
-    trace_config: null,
-    health: null,
     ...overrides,
   };
 }

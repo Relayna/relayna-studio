@@ -84,7 +84,6 @@ describe("AccessPage", () => {
 
   it("denies the page when the current member is not an administrator", () => {
     mocks.useStudioAuth.mockReturnValue({ user: pending, isAdmin: false, signOut: vi.fn() });
-    mocks.listStudioUsers.mockResolvedValue({ count: 0, users: [] });
     render(<AccessPage />);
     expect(screen.getByText("Studio administrator access is required.")).toBeInTheDocument();
     expect(mocks.listStudioUsers).not.toHaveBeenCalled();
