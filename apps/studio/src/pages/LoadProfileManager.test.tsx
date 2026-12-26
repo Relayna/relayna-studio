@@ -21,7 +21,6 @@ async function choose() {
   await screen.findByRole("option", { name: /Translation · run-1/ });
   await waitFor(() => expect(screen.getByLabelText("Source plan or run")).not.toBeDisabled());
   fireEvent.change(screen.getByLabelText("Source plan or run"), { target: { value: "run-1" } });
-  await screen.findByRole("button", { name: "Preview import" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Preview import" })).not.toBeDisabled());
   fireEvent.click(screen.getByRole("button", { name: "Preview import" }));
 }
@@ -49,7 +48,6 @@ describe("Chamber profile manager", () => {
     request.mockImplementation(async () => ({ profiles: [{ id: "saved", name: "Translate", max_vus: 8, max_iterations: 20, max_duration_seconds: 300 }], items: [], pagination: {} }) as never);
     const saved = vi.fn(); render(<LoadProfileManager base={base} onSaved={saved} />);
     fireEvent.click(screen.getByRole("button", { name: "Manage profiles" }));
-    await screen.findByRole("button", { name: "Remove" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Remove" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     expect(request.mock.calls.some(([, options]) => options?.method === "DELETE")).toBe(false);

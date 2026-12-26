@@ -5,8 +5,8 @@ import { StudioBrandLogo, StudioThemeProvider, StudioThemeToggle } from "./studi
 
 const key = "relayna.studio.theme";
 
-function Controls() {
-  return <StudioThemeProvider><StudioBrandLogo /><StudioThemeToggle /></StudioThemeProvider>;
+function Controls({ forceLight }: { forceLight?: boolean }) {
+  return <StudioThemeProvider forceLight={forceLight}><StudioBrandLogo /><StudioThemeToggle /></StudioThemeProvider>;
 }
 
 beforeEach(() => {
@@ -27,17 +27,16 @@ afterEach(() => {
 describe("Studio appearance", () => {
   it("keeps a forced light surface independent of saved and in-memory workspace preferences", () => {
     localStorage.setItem(key, "dark");
-    const controls = (forceLight: boolean) => <StudioThemeProvider forceLight={forceLight}><StudioBrandLogo /><StudioThemeToggle /></StudioThemeProvider>;
-    const view = render(controls(true));
+    const view = render(<Controls forceLight />);
     fireEvent.click(screen.getByRole("button", { name: "Switch to dark mode" }));
     expect(document.documentElement).toHaveAttribute("data-rn-theme", "light");
     expect(localStorage.getItem(key)).toBe("dark");
-    view.rerender(controls(false));
+    view.rerender(<Controls />);
     expect(document.documentElement).toHaveAttribute("data-rn-theme", "dark");
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Blocked"); });
     fireEvent.click(screen.getByRole("button", { name: "Switch to light mode" }));
-    view.rerender(controls(true));
-    view.rerender(controls(false));
+    view.rerender(<Controls forceLight />);
+    view.rerender(<Controls />);
     expect(document.documentElement).toHaveAttribute("data-rn-theme", "light");
   });
 

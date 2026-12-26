@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FailedTasksPage } from "./FailedTasksPage";
 
 const api = vi.hoisted(() => ({
-  fetchFailedTaskEmailSettings: vi.fn().mockResolvedValue(null),
+  fetchFailedTaskEmailSettings: vi.fn().mockResolvedValue({
+    configured: false, enabled: false, batch_wait_seconds: 172800, max_batch_wait_seconds: 604800, receivers: [],
+  }),
   fetchFailedTasks: vi.fn(),
   fetchFailedTaskDetail: vi.fn(),
   markFailedTaskInvestigated: vi.fn(),
@@ -47,6 +49,23 @@ afterEach(() => {
   payments.status = "healthy";
   vi.restoreAllMocks();
   vi.clearAllMocks();
+});
+
+it("disables notification controls when email delivery is not configured", async () => {
+  api.fetchFailedTasks.mockResolvedValueOnce({ items: [] });
+  mount();
+  fireEvent.click(screen.getByText("Email notification settings"));
+  expect(await screen.findByText("Not configured")).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: "Enabled" })).toBeDisabled();
+});
+
+it("keeps failures available when email settings cannot load", async () => {
+  api.fetchFailedTaskEmailSettings.mockRejectedValueOnce(new Error("Notification settings unavailable"));
+  api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] });
+  mount();
+  expect(await screen.findByText("Notification settings unavailable")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "View payments failure A" })).toBeEnabled();
+  expect(screen.queryByText("Not configured")).not.toBeInTheDocument();
 });
 
 describe("Failed task identity", () => {

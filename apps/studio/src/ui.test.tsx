@@ -104,8 +104,8 @@ describe("shared UI helpers", () => {
       summary: { graph_completeness: "complete" },
     };
     const mermaid = buildMermaid(graph);
-    expect(mermaid).toContain("node_node_");
-    expect(mermaid).toContain("node_node_2");
+    expect(mermaid).toContain("node_node[");
+    expect(mermaid).toContain("node_node_2[");
     expect(mermaid).toContain("node_item");
     expect(mermaid).toContain('Quoted \\"task\\"');
     expect(mermaid).not.toContain("dangling");
@@ -123,7 +123,6 @@ describe("shared UI helpers", () => {
     rerender(<LogMessage message={'\u001b[1;31mbold red\u001b[22;39m plain\u001b[0m\u001b[999m'} />);
     expect(screen.getByText("bold red")).toHaveStyle({ fontWeight: "700", color: "var(--studio-ansi-red)" });
     expect(screen.getByText("plain").style.color).toBe("");
-    expect(screen.getByText("plain")).toBeInTheDocument();
   });
 
   it("keeps focus inside a pending confirmation and restores the opener on close", () => {

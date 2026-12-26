@@ -34,6 +34,20 @@ function mount(path = "/queues?environment=prod") {
     </MemoryRouter>,
   );
 }
+function pendingServiceReads() {
+  const resolveReads: Array<(data: CockpitResponse) => void> = [];
+  registry.mockReturnValue({
+    services: Array.from({ length: 5 }, (_, i) => ({
+      ...cockpitService,
+      service_id: `slow${i}`,
+    })),
+    loading: false,
+  } as ReturnType<typeof useStudioServices>);
+  fetcher.mockImplementation(
+    () => new Promise((resolve) => resolveReads.push(resolve)),
+  );
+  return resolveReads;
+}
 beforeEach(() => {
   registry.mockReturnValue({
     services: [cockpitService],
@@ -52,6 +66,7 @@ describe("queue and worker cockpit", () => {
   it("explains capacity, ownership and expiry and preserves investigation scope", async () => {
     mount();
     expect(await screen.findByText("orders.tasks")).toBeInTheDocument();
+    expect(screen.getByText("Handler duration p95").nextElementSibling).toHaveTextContent(/^0s$/);
     expect(
       screen.getByText("Drain estimate: Not draining"),
     ).toBeInTheDocument();
@@ -288,20 +303,7 @@ describe("queue and worker cockpit", () => {
     ).toBeInTheDocument();
   });
   it("bounds service fanout to four pending reads", async () => {
-    registry.mockReturnValue({
-      services: Array.from({ length: 5 }, (_, i) => ({
-        ...cockpitService,
-        service_id: `s${i}`,
-      })),
-      loading: false,
-    } as ReturnType<typeof useStudioServices>);
-    const resolvers: Array<(data: CockpitResponse) => void> = [];
-    fetcher.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolvers.push(resolve);
-        }),
-    );
+    const resolvers = pendingServiceReads();
     mount();
     expect(fetcher).toHaveBeenCalledTimes(4);
     await act(async () => {
@@ -317,17 +319,7 @@ describe("queue and worker cockpit", () => {
   });
   it("finishes a slow sweep before admitting an automatic refresh", async () => {
     vi.useFakeTimers();
-    const resolveReads: Array<(data: CockpitResponse) => void> = [];
-    registry.mockReturnValue({
-      services: Array.from({ length: 5 }, (_, i) => ({
-        ...cockpitService,
-        service_id: `slow${i}`,
-      })),
-      loading: false,
-    } as ReturnType<typeof useStudioServices>);
-    fetcher.mockImplementation(
-      () => new Promise((resolve) => resolveReads.push(resolve)),
-    );
+    const resolveReads = pendingServiceReads();
     mount();
     await act(async () => {
       vi.advanceTimersByTime(30_000);

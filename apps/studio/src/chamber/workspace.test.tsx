@@ -68,47 +68,49 @@ describe("Chamber connection", () => {
 });
 
 describe("full assessment configuration", () => {
-  it("uses form fields rather than JSON body for form encoded journeys", async () => {
-    const onPlan = vi.fn(); show(<AssessmentBuilder base={base} service={service} isAdmin onPlan={onPlan} />);
-    fireEvent.change(await screen.findByLabelText("Kubernetes context"), { target: { value: "cluster" } });
-    fireEvent.change(screen.getByLabelText("Namespace"), { target: { value: "dev" } });
+  async function openTraffic(context: string, namespace: string) {
+    const onPlan = vi.fn();
+    show(<AssessmentBuilder base={base} service={service} isAdmin onPlan={onPlan} />);
+    fireEvent.change(await screen.findByLabelText("Kubernetes context"), { target: { value: context } });
+    fireEvent.change(screen.getByLabelText("Namespace"), { target: { value: namespace } });
     fireEvent.click(screen.getByRole("button", { name: "Traffic" }));
+    return onPlan;
+  }
+
+  async function reviewAssessment(onPlan: ReturnType<typeof vi.fn>) {
+    fireEvent.click(screen.getByRole("button", { name: "Review assessment" }));
+    await waitFor(() => expect(onPlan).toHaveBeenCalledOnce());
+    const call = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"));
+    return JSON.parse(call![1].body).config;
+  }
+
+  it("uses form fields rather than JSON body for form encoded journeys", async () => {
+    const onPlan = await openTraffic("cluster", "dev");
     fireEvent.change(screen.getByLabelText("Request encoding"), { target: { value: "form" } });
     fireEvent.change(screen.getByLabelText("Journey 1 form fields"), { target: { value: '{"name":"synthetic"}' } });
     fireEvent.click(screen.getByRole("button", { name: "Apply journey 1 form fields" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review assessment" }));
-    await waitFor(() => expect(onPlan).toHaveBeenCalled());
-    const call = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"));
-    expect(JSON.parse(call![1].body).config.traffic.journeys[0].form).toEqual({ name: "synthetic" });
+    const config = await reviewAssessment(onPlan);
+    expect(config.traffic.journeys[0].form).toEqual({ name: "synthetic" });
   });
   it("plans managed uploads in the canonical multipart files field", async () => {
     const original = mocks.requestJson.getMockImplementation()!;
     mocks.requestJson.mockImplementation(async (path, init) => path.endsWith("/uploads") ? { file: { field: "file", filename: "input.txt", path: "/managed/input", pathToken: "signed" } } : original(path, init));
-    const onPlan = vi.fn(); show(<AssessmentBuilder base={base} service={service} isAdmin onPlan={onPlan} />);
-    fireEvent.change(await screen.findByLabelText("Kubernetes context"), { target: { value: "cluster" } });
-    fireEvent.change(screen.getByLabelText("Namespace"), { target: { value: "dev" } });
-    fireEvent.click(screen.getByRole("button", { name: "Traffic" }));
+    const onPlan = await openTraffic("cluster", "dev");
     fireEvent.change(screen.getByLabelText("Request encoding"), { target: { value: "multipart" } });
     fireEvent.change(screen.getByLabelText("Upload test file"), { target: { files: [new File(["fixture"], "input.txt", { type: "text/plain" })] } });
     await screen.findByText("file: input.txt");
-    fireEvent.click(screen.getByRole("button", { name: "Review assessment" }));
-    await waitFor(() => expect(onPlan).toHaveBeenCalled());
-    const call = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"));
-    const journey = JSON.parse(call![1].body).config.traffic.journeys[0];
+    const config = await reviewAssessment(onPlan);
+    const journey = config.traffic.journeys[0];
     expect(journey.multipart.files[0]).toMatchObject({ field: "file", pathToken: "signed" });
     expect(journey.files).toBeUndefined();
   });
   it("preserves multiple journeys and capacity gates when planning without starting", async () => {
-    const onPlan = vi.fn(); show(<AssessmentBuilder base={base} service={service} isAdmin onPlan={onPlan} />);
-    fireEvent.change(await screen.findByLabelText("Kubernetes context"), { target: { value: "aks-dev" } });
-    fireEvent.change(screen.getByLabelText("Namespace"), { target: { value: "sandbox" } });
-    fireEvent.click(screen.getByRole("button", { name: "Traffic" })); fireEvent.click(screen.getByRole("button", { name: "Add journey" }));
+    const onPlan = await openTraffic("aks-dev", "sandbox");
+    fireEvent.click(screen.getByRole("button", { name: "Add journey" }));
     fireEvent.click(screen.getByRole("button", { name: "Performance" }));
     fireEvent.change(screen.getByLabelText("Load model"), { target: { value: "capacity" } });
     fireEvent.change(screen.getByLabelText("Arrivals per second"), { target: { value: "7" } });
-    fireEvent.click(screen.getByRole("button", { name: "Review assessment" }));
-    await waitFor(() => expect(onPlan).toHaveBeenCalled());
-    const call = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans")); const config = JSON.parse(call![1].body).config;
+    const config = await reviewAssessment(onPlan);
     expect(config.traffic.journeys).toHaveLength(2); expect(config.traffic.load.ratePerSecond).toBe(7); expect(config.traffic.load.thresholds.p95Ms).toBe(500); expect(config.runtime.kubernetesContext).toBe("aks-dev");
     expect(mocks.requestJson.mock.calls.some(([path]) => path.endsWith("/start"))).toBe(false);
   });
@@ -122,11 +124,9 @@ describe("full assessment configuration", () => {
     await waitFor(() => expect(mocks.requestJson.mock.calls.some(([path]) => path.endsWith("/catalog/capabilities"))).toBe(true));
     fireEvent.click(screen.getByRole("button", { name: "Validate scenario" }));
     fireEvent.click(await screen.findByRole("button", { name: "Load reviewed scenario" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review assessment" }));
-    await waitFor(() => expect(onPlan).toHaveBeenCalled());
-    const call = mocks.requestJson.mock.calls.find(([path]) => path.endsWith("/plans"));
-    expect(JSON.parse(call![1].body).config.experiment.latencyMs).toBe(200);
-    expect(JSON.parse(call![1].body).config.agents.exclude).toEqual(["planner"]);
+    const config = await reviewAssessment(onPlan);
+    expect(config.experiment.latencyMs).toBe(200);
+    expect(config.agents.exclude).toEqual(["planner"]);
   });
   it("disables assessment mutation for a read-only operator", async () => {
     show(<AssessmentBuilder base={base} service={service} isAdmin={false} onPlan={vi.fn()} />);
