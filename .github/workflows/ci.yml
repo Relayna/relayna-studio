@@ -82,10 +82,7 @@ jobs:
           tar -xzf "$archive" prometheus-3.5.0.linux-amd64/promtool
           echo "$RUNNER_TEMP/prometheus-3.5.0.linux-amd64" >> "$GITHUB_PATH"
 
-      - name: Run Studio backend tests
-        run: make -C studio/backend test
-
-      - name: Enforce Studio backend coverage
+      - name: Run Studio backend tests and enforce coverage
         run: make -C studio/backend coverage
 
       - name: Build Studio backend wheel
