@@ -77,19 +77,9 @@ def test_trace_router_translates_every_error(error: Exception, status_code: int)
 def test_log_router_translates_every_error(error: Exception, status_code: int) -> None:
     service = AsyncMock()
     router = logs.create_studio_logs_router(log_query_service=service)
-    kwargs = {
-        "correlation_id": None,
-        "level": None,
-        "source": None,
-        "pod": None,
-        "query": None,
-        "before": None,
-        "from_time": None,
-        "to_time": None,
-        "limit": 100,
-    }
+    kwargs = {"from_time": None, "to_time": None, "limit": 100}
     service.query_service_logs.side_effect = error
-    _assert_http_status(_endpoint(router, "service_logs")("svc", task_id=None, **kwargs), status_code)
+    _assert_http_status(_endpoint(router, "service_logs")("svc", **kwargs), status_code)
     service.query_task_logs.side_effect = error
     _assert_http_status(_endpoint(router, "task_logs")("svc", "task", **kwargs), status_code)
 
@@ -168,47 +158,12 @@ def test_event_router_translates_validation_and_missing_services() -> None:
     stream = AsyncMock()
     router = events.create_studio_events_router(ingest_service=service, event_stream=stream)
     service.list_service_events.side_effect = registry.ServiceNotFoundError("missing")
-    _assert_http_status(
-        _endpoint(router, "service_events")(
-            "svc",
-            task_id=None,
-            source_kind=None,
-            event_type=None,
-            from_time=None,
-            to_time=None,
-            before=None,
-            limit=100,
-        ),
-        404,
-    )
-    _assert_http_status(
-        _endpoint(router, "service_events")(
-            "svc",
-            task_id=None,
-            source_kind=None,
-            event_type=None,
-            from_time="bad",
-            to_time=None,
-            before=None,
-            limit=100,
-        ),
-        422,
-    )
-    _assert_http_status(
-        _endpoint(router, "service_events")(
-            "svc",
-            task_id=None,
-            source_kind=None,
-            event_type=None,
-            from_time="2026-01-02T00:00:00Z",
-            to_time="2026-01-01T00:00:00Z",
-            before=None,
-            limit=100,
-        ),
-        422,
-    )
+    service_events = _endpoint(router, "service_events")
+    _assert_http_status(service_events("svc"), 404)
+    _assert_http_status(service_events("svc", from_time="bad"), 422)
+    _assert_http_status(service_events("svc", from_time="2026-01-02T00:00:00Z", to_time="2026-01-01T00:00:00Z"), 422)
     service.list_task_events.side_effect = registry.ServiceNotFoundError("missing")
-    _assert_http_status(_endpoint(router, "task_events")("svc", "task", before=None, limit=100), 404)
+    _assert_http_status(_endpoint(router, "task_events")("svc", "task"), 404)
     service.registry_service.get_service.side_effect = registry.ServiceNotFoundError("missing")
     _assert_http_status(_endpoint(router, "service_events_stream")("svc"), 404)
     _assert_http_status(_endpoint(router, "task_events_stream")("svc", "task"), 404)
