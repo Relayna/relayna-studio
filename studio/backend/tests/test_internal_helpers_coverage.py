@@ -139,7 +139,7 @@ def test_trace_scalar_collection_timestamp_and_state_helpers() -> None:
     assert traces._list_of_mappings([{"a": 1}, "bad"]) == [{"a": 1}]
     assert traces._list_of_mappings("bad") == []
     assert traces._dedupe_strings(["a", "", "a", "b"]) == ["a", "", "b"]
-    assert traces._timestamp_sort_key(None) == ""
+    assert traces._timestamp_sort_key(None) == datetime.min.replace(tzinfo=UTC)
     assert traces._earliest_timestamp(None, "2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z") == "2026-01-01T00:00:00Z"
     assert traces._latest_timestamp(None, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z") == "2026-01-02T00:00:00Z"
     assert traces._duration_ms(None, None) is None
