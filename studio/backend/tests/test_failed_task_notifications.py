@@ -21,51 +21,15 @@ from relayna_studio.failed_task_notifications import (
     build_failed_task_email_body,
     build_failed_task_email_title,
 )
+from test_studio_federation import FakeRedis as FederationRedis
 
 
-class FakeRedis:
-    instances: list[FakeRedis] = []
-
-    def __init__(self, url: str = "redis://test") -> None:
-        self.url = url
-        self.values: dict[str, str] = {}
-        self.sets: dict[str, set[str]] = {}
-        self.close_calls = 0
-        FakeRedis.instances.append(self)
-
-    @classmethod
-    def from_url(cls, url: str) -> FakeRedis:
-        return cls(url)
-
-    async def get(self, key: str) -> str | None:
-        return self.values.get(key)
-
-    async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
-        del ex
-        if nx and key in self.values:
-            return False
-        self.values[key] = value
-        return True
-
+class FakeRedis(FederationRedis):
     def lock(self, key: str, *, timeout: float, blocking: bool) -> AsyncMock:
         assert not blocking
         lock = AsyncMock(timeout=timeout)
         lock.acquire.side_effect = lambda: key not in self.values
         return lock
-
-    async def delete(self, *keys: str) -> int:
-        deleted = 0
-        for key in keys:
-            if key in self.values:
-                del self.values[key]
-                deleted += 1
-        return deleted
-
-    async def smembers(self, key: str) -> set[str]:
-        return set(self.sets.get(key, set()))
-
-    async def aclose(self) -> None:
-        self.close_calls += 1
 
 
 class FakeFederationService:
