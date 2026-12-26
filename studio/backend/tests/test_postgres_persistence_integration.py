@@ -66,7 +66,6 @@ from relayna_studio.events import (
     RedisStudioEventStore,
     StudioEventEnvelope,
     StudioEventIngestService,
-    StudioEventStream,
     StudioPullSyncWorker,
 )
 from relayna_studio.failed_task_notifications import FailedTaskEmailNotificationWorker
@@ -432,6 +431,8 @@ async def test_redis_event_interrupted_before_exec_is_retryable_once(redis: Redi
 @pytest.mark.asyncio
 @pytest.mark.parametrize("postgres", [False, True])
 async def test_task_channels_isolate_ambiguous_pairs_and_filter_legacy_publications(database, redis, postgres):
+    from relayna_studio.events import StudioEventStream
+
     store = PostgresStudioEventStore(database, redis) if postgres else RedisStudioEventStore(redis)
     first = event_envelope(task_id="c", event_id="first")
     first.service_id = "a:b"
