@@ -342,7 +342,11 @@ async def test_metrics_outage_skips_task_window_upstream_work(clock):
     from relayna_studio.registry import PrometheusMetricsConfig
 
     record = make_record().model_copy(
-        update={"metrics_config": PrometheusMetricsConfig(base_url="https://metrics.test", namespace="production")}
+        update={
+            "metrics_config": PrometheusMetricsConfig(
+                base_url="https://metrics.test", namespace="production", service_selector_labels={"app": "payments"}
+            )
+        }
     )
     provider = SimpleNamespace(query_metrics=AsyncMock(side_effect=StudioMetricsProviderError("offline")))
     service = StudioMetricsQueryService(
@@ -405,7 +409,11 @@ async def test_failed_metrics_batch_cancels_siblings_and_queued_queries():
             await asyncio.wait_for(
                 provider.query_metrics(
                     service=make_record(),
-                    config=PrometheusMetricsConfig(base_url="https://metrics.test", namespace="production"),
+                    config=PrometheusMetricsConfig(
+                        base_url="https://metrics.test",
+                        namespace="production",
+                        service_selector_labels={"app": "payments"},
+                    ),
                     query=StudioMetricsQuery(),
                 ),
                 1,
@@ -450,7 +458,11 @@ async def test_query_rejection_returns_validation_error_and_allows_next_query(st
     policy = StudioOutboundUrlPolicy(allowed_hosts=["loki.example.test"])
     record = make_record(log_config=make_log_config()).model_copy(
         update={
-            "metrics_config": PrometheusMetricsConfig(base_url="https://loki.example.test", namespace="production"),
+            "metrics_config": PrometheusMetricsConfig(
+                base_url="https://loki.example.test",
+                namespace="production",
+                service_selector_labels={"app": "payments"},
+            ),
             "trace_config": TempoTraceConfig(base_url="https://loki.example.test"),
         }
     )

@@ -574,7 +574,7 @@ def _service_values(record: ServiceRecord) -> dict[str, Any]:
 
 
 def _service_from_row(row: RowMapping) -> ServiceRecord:
-    return ServiceRecord.model_validate(
+    record = ServiceRecord.model_validate(
         {
             "service_id": row["service_id"],
             "name": row["name"],
@@ -590,10 +590,12 @@ def _service_from_row(row: RowMapping) -> ServiceRecord:
             "trace_config": row["trace_config"],
         }
     )
+    record._revision = row["updated_at"]
+    return record
 
 
 async def _upsert_service_projection(
-    session: AsyncSession, record: ServiceRecord, *, update_task_metadata: bool = True
+    session: AsyncSession, record: ServiceRecord, *, update_task_metadata: bool = True, reset_health: bool = False
 ) -> None:
     values = {
         "service_id": record.service_id,
@@ -611,10 +613,8 @@ async def _upsert_service_projection(
         .values(**values)
         .on_conflict_do_update(
             index_elements=[service_projections.c.service_id],
-            # Health owns this column in its own transaction. Omitting it from
-            # registry updates prevents a stale pre-lock read from overwriting
-            # a newer health refresh.
-            set_={key: value for key, value in values.items() if key != "health_status"},
+            # Preserve concurrent health updates unless the binding itself changed.
+            set_={key: value for key, value in values.items() if reset_health or key != "health_status"},
         )
     )
     if update_task_metadata:
@@ -629,6 +629,24 @@ async def _upsert_service_projection(
             )
             .values(service_name=record.name, environment=record.environment)
         )
+
+
+async def _lock_service(session: AsyncSession, service_id: str, expected: ServiceRecord | None) -> RowMapping:
+    # A rebind and a late refresh must serialize on the same row, including
+    # health writes after worker I/O. Never hold the lock during the request.
+    result = await session.execute(
+        select(
+            services.c.name, services.c.environment, services.c.base_url, services.c.auth_mode, services.c.updated_at
+        )
+        .where(services.c.service_id == service_id, services.c.deleted_at.is_(None))
+        .with_for_update()
+    )
+    row = result.mappings().one_or_none()
+    if row is None:
+        raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+    if expected is not None:
+        expected._check_revision(row["updated_at"], (row["base_url"], row["environment"], row["auth_mode"]))
+    return row
 
 
 class PostgresServiceRegistryStore:
@@ -650,13 +668,15 @@ class PostgresServiceRegistryStore:
                 ).one_or_none()
                 if existing is not None and existing.deleted_at is None:
                     raise DuplicateServiceError(f"Service '{record.service_id}' is already registered.")
+                values = _service_values(record)
                 if existing is None:
-                    await session.execute(insert(services).values(**_service_values(record)))
+                    await session.execute(insert(services).values(**values))
                 else:
                     await session.execute(
-                        update(services)
-                        .where(services.c.service_id == record.service_id)
-                        .values(**_service_values(record))
+                        delete(health_current).where(health_current.c.service_id == record.service_id)
+                    )
+                    await session.execute(
+                        update(services).where(services.c.service_id == record.service_id).values(**values)
                     )
                 await _upsert_service_projection(session, record)
                 await _append_audit(
@@ -673,6 +693,7 @@ class PostgresServiceRegistryStore:
                     f"and base_url '{record.base_url}'."
                 ) from exc
             raise DuplicateServiceError(f"Service '{record.service_id}' is already registered.") from exc
+        record._revision = values["updated_at"]
         return record
 
     async def list_records(self) -> list[ServiceRecord]:
@@ -697,33 +718,30 @@ class PostgresServiceRegistryStore:
             )
             return _service_from_row(row) if row else None
 
-    async def update(self, service_id: str, record: ServiceRecord) -> ServiceRecord:
+    async def update(
+        self, service_id: str, record: ServiceRecord, *, expected: ServiceRecord | None = None
+    ) -> ServiceRecord:
         try:
             async with self.database.transaction() as session:
                 from ._observability_profiles import _validate_profile_bindings
 
                 record = await _validate_profile_bindings(session, record)
-                # Compare while owning the same service row lock as the write:
-                # concurrent capability refreshes must not use stale metadata
-                # to decide whether task projections need to be rewritten.
-                existing = (
-                    await session.execute(
-                        select(services.c.name, services.c.environment)
-                        .where(services.c.service_id == service_id, services.c.deleted_at.is_(None))
-                        .with_for_update()
-                    )
-                ).one_or_none()
-                if existing is None:
-                    raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+                existing = await _lock_service(session, service_id, expected)
+                reset_health = record._binding != (existing["base_url"], existing["environment"], existing["auth_mode"])
+                if reset_health:
+                    await session.execute(delete(health_current).where(health_current.c.service_id == service_id))
+                values = _service_values(record)
                 await session.execute(
                     update(services)
                     .where(services.c.service_id == service_id, services.c.deleted_at.is_(None))
-                    .values(**_service_values(record))
+                    .values(**values)
                 )
                 await _upsert_service_projection(
                     session,
                     record,
-                    update_task_metadata=existing.name != record.name or existing.environment != record.environment,
+                    reset_health=reset_health,
+                    update_task_metadata=existing["name"] != record.name
+                    or existing["environment"] != record.environment,
                 )
                 await _append_audit(
                     session,
@@ -741,6 +759,7 @@ class PostgresServiceRegistryStore:
                 f"A service is already registered for environment '{record.environment}' "
                 f"and base_url '{record.base_url}'."
             ) from exc
+        record._revision = values["updated_at"]
         return record
 
     async def delete(self, service_id: str) -> None:
@@ -752,6 +771,7 @@ class PostgresServiceRegistryStore:
             )
             if getattr(result, "rowcount", 0) == 0:
                 raise ServiceNotFoundError(f"Service '{service_id}' was not found.")
+            await session.execute(delete(health_current).where(health_current.c.service_id == service_id))
             await session.execute(delete(_load_profiles).where(_load_profiles.c.service_id == service_id))
             await session.execute(delete(service_projections).where(service_projections.c.service_id == service_id))
             await session.execute(delete(task_projections).where(task_projections.c.service_id == service_id))
@@ -1605,7 +1625,9 @@ class PostgresStudioHealthStore:
             )
         return StudioServiceHealthDocument.model_validate(payload) if payload else None
 
-    async def set_health(self, service_id: str, document: StudioServiceHealthDocument) -> StudioServiceHealthDocument:
+    async def set_health(
+        self, service_id: str, document: StudioServiceHealthDocument, *, expected: ServiceRecord | None = None
+    ) -> StudioServiceHealthDocument:
         payload = document.model_dump(mode="json")
         checked_at = document.last_checked_at or _utcnow()
         values = {
@@ -1616,6 +1638,8 @@ class PostgresStudioHealthStore:
             "updated_at": _utcnow(),
         }
         async with self.database.transaction() as session:
+            if expected is not None:
+                await _lock_service(session, service_id, expected)
             await session.execute(
                 pg_insert(health_current)
                 .values(**values)

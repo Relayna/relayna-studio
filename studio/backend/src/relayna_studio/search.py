@@ -463,7 +463,11 @@ class StudioSearchService(StudioSearchIndexer):
             status=service.status.value if hasattr(service.status, "value") else str(service.status),
             health_status=health_status
             if health_status is not None
-            else (existing.health_status if existing else None),
+            else (
+                existing.health_status
+                if existing and (existing.base_url, existing.environment, existing.auth_mode) == service._binding
+                else None
+            ),
             base_url=service.base_url,
             auth_mode=service.auth_mode,
             last_seen_at=_isoformat(service.last_seen_at),

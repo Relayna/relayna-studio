@@ -288,7 +288,7 @@ async def test_registry_constraints_soft_delete_projection_and_audit(database: S
     await store.update(record.service_id, metadata_update)
     service_projection = await projection.get_service_document(record.service_id)
     task_projection = await projection.get_task_document(task.document_id)
-    assert service_projection is not None and service_projection.health_status == "healthy"
+    assert service_projection is not None and service_projection.health_status is None
     assert task_projection is not None
     assert (task_projection.service_name, task_projection.environment) == ("Payments v3", "staging")
 
@@ -2166,7 +2166,9 @@ async def test_contention_capability_refresh_skips_task_writes_and_locked_rows(d
         )
         with _contention_queries(database) as queries:
             refreshed = await asyncio.wait_for(
-                registry.store_capability_document("payments-api", capabilities, mark_healthy=True),
+                registry.store_capability_document(
+                    await registry.get_service("payments-api"), capabilities, mark_healthy=True
+                ),
                 timeout=2,
             )
     assert refreshed.capabilities == capabilities.model_dump(mode="json")
