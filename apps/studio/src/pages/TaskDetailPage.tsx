@@ -7,7 +7,10 @@ import { usePortableUpdates } from "../portable-updates";
 import { TaskActions } from "../task-actions";
 import { InteractionTimeline } from "../interaction-timeline";
 import { serviceProfile } from "../conversation-capability";
-import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, normalizeStatusValue, parseTimestamp, scopedTaskEvents, TASK_TERMINAL_STATUSES } from "../task-history";
+import {
+  completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence,
+  normalizeStatusValue, parseTimestamp, scopedTaskEvents, TASK_TERMINAL_STATUSES,
+} from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -614,7 +617,11 @@ export function TaskDetailPage() {
     setTaskMetricManualFrom("");
     setTaskMetricManualTo("");
     setShowGraph(false);
-    if (!hasDetail) {
+  }, [hasDetail, serviceId, taskId]);
+
+  const detailSnapshot = portableHistory ? hasDetail : taskDetail;
+  useEffect(() => {
+    if (!taskDetail || taskDetail.service_id !== serviceId || taskDetail.task_id !== taskId) {
       setTaskTimeline(null);
       setTaskLogs(null);
       setTaskLogsError(null);
@@ -624,12 +631,8 @@ export function TaskDetailPage() {
       setTaskTracePathError(null);
       setSelectedTracePathNodeId(null);
       setSelectedTraceSpan(null);
+      return;
     }
-  }, [hasDetail, serviceId, taskId]);
-
-  const detailSnapshot = portableHistory ? hasDetail : taskDetail;
-  useEffect(() => {
-    if (!detailSnapshot) return;
     setTaskTimeline(null);
     if (!usesTaskHistory) {
       void loadTaskTimeline(serviceId, taskId);

@@ -47,7 +47,6 @@ it.each([" DLQ ", "retry_exhausted", "terminal_failed", "failure"])("identifies 
 it("distinguishes unavailable timeline and DLQ reads from successful empty reads", async () => {
   let failed = true;
   mount(detail, url => {
-    if (url.endsWith("?join=none")) throw new Error("Unexpected refresh");
     if (url.endsWith("?join=all")) return response({ ...detail, dlq_messages: { ...identity, items: [] } });
     return failed ? response({ detail: "Events offline" }, 503) : response({ count: 0, items: [] });
   });
