@@ -11,7 +11,7 @@ import pytest
 import relayna_studio.app as studio_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from redis_transactions import FakeTransactions
+from redis_transaction import RedisTransactions
 from relayna_studio import (
     CreateServiceRequest,
     LokiLogConfig,
@@ -107,7 +107,7 @@ class FakePipeline:
         return results
 
 
-class FakeRedis(FakeTransactions):
+class FakeRedis(RedisTransactions):
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
         self.sets: dict[str, set[str]] = {}
