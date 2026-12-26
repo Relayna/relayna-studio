@@ -31,6 +31,7 @@ from relayna.api import (
     CapabilityDocument,
 )
 
+from ._coerce_text import _normalize_string
 from ._portable_updates import _wait_for_change
 from ._service_reads import _ReadDenied, _ServiceReads
 from .auth import StudioMember
@@ -1818,13 +1819,6 @@ def _latest_history_event(events: list[Any]) -> dict[str, Any]:
 def _quote_path_segment(value: str) -> str:
     segment = quote(value.strip(), safe="")
     return segment.replace(".", "%2E") if segment in {".", ".."} else segment
-
-
-def _normalize_string(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
 
 
 def _first_distinct_string(values: Iterable[str | None], *, exclude: str | None = None) -> str | None:
