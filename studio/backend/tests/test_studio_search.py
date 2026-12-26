@@ -374,7 +374,7 @@ def test_search_service_indexes_events_and_filters_tasks() -> None:
             store=StoreProxy(search_service.store),  # type: ignore[arg-type]
         )
         fallback_tasks = await fallback_search._load_task_documents({task_results.items[0].document_id, "missing"})
-        fallback_services = await fallback_search._load_service_documents(["payments-api", "missing"])
+        fallback_services = await fallback_search.store.get_service_documents(["payments-api", "missing"])
         assert [document.task_id for document in fallback_tasks] == ["task-123"]
         assert list(fallback_services) == ["payments-api"]
 
@@ -1172,12 +1172,12 @@ def test_create_studio_app_exposes_services_search_before_service_id_route(monke
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="tzset is required to validate local-time parsing")
-def test_parse_datetime_treats_offsetless_timestamps_as_local_time(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_parse_datetime_treats_offsetless_timestamps_as_utc(monkeypatch: pytest.MonkeyPatch) -> None:
     previous_tz = os.environ.get("TZ")
     monkeypatch.setenv("TZ", "Asia/Bangkok")
     time.tzset()
     try:
-        assert _later_iso("2026-04-10T10:00:00", "2026-04-10T09:00:00Z") == "2026-04-10T09:00:00Z"
+        assert _later_iso("2026-04-10T10:00:00", "2026-04-10T09:00:00Z") == "2026-04-10T10:00:00Z"
         assert _later_iso("2026-04-10T10:00:00Z", "2026-04-10T09:00:00") == "2026-04-10T10:00:00Z"
     finally:
         if previous_tz is not None:

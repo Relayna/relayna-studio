@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from .events import _parse_timestamp
 from .identity import _task_detail_path
 from .logs import (
     StudioLogConfigError,
@@ -44,8 +45,6 @@ def _normalize_text(value: str | None) -> str:
 
 def _tokenize(value: str | None) -> list[str]:
     normalized = _normalize_text(value)
-    if not normalized:
-        return []
     return [match.group(0) for match in _TOKEN_RE.finditer(normalized)]
 
 
@@ -58,20 +57,12 @@ def _build_prefix_tokens(value: str | None) -> set[str]:
 
 
 def _parse_datetime(value: str | datetime | None) -> datetime | None:
-    if value is None:
-        return None
     if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.astimezone()
-    normalized = value.strip()
-    if not normalized:
-        return None
-    if normalized.endswith("Z"):
-        normalized = f"{normalized[:-1]}+00:00"
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
+        return _parse_timestamp(value)
+    except OverflowError:
         return None
-    return parsed if parsed.tzinfo is not None else parsed.astimezone()
 
 
 def _isoformat(value: datetime | None) -> str | None:
@@ -80,24 +71,29 @@ def _isoformat(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _later_iso(left: str | None, right: str | None) -> str | None:
+def _time_bound(value: str | None, name: str) -> datetime | None:
+    parsed = _parse_datetime(value)
+    if value is not None and parsed is None:
+        raise ValueError(f"Invalid '{name}' timestamp. Use an ISO 8601 datetime.")
+    return parsed
+
+
+def _compare_iso(left: str | None, right: str | None, *, latest: bool) -> str | None:
     left_dt = _parse_datetime(left)
     right_dt = _parse_datetime(right)
     if left_dt is None:
         return _isoformat(right_dt)
     if right_dt is None:
         return _isoformat(left_dt)
-    return _isoformat(max(left_dt, right_dt))
+    return _isoformat((max if latest else min)(left_dt, right_dt))
+
+
+def _later_iso(left: str | None, right: str | None) -> str | None:
+    return _compare_iso(left, right, latest=True)
 
 
 def _earlier_iso(left: str | None, right: str | None) -> str | None:
-    left_dt = _parse_datetime(left)
-    right_dt = _parse_datetime(right)
-    if left_dt is None:
-        return _isoformat(right_dt)
-    if right_dt is None:
-        return _isoformat(left_dt)
-    return _isoformat(min(left_dt, right_dt))
+    return _compare_iso(left, right, latest=False)
 
 
 def _encode_cursor(payload: dict[str, str]) -> str:
@@ -116,11 +112,7 @@ def _decode_cursor(cursor: str) -> dict[str, str]:
         raise ValueError("Invalid cursor.") from exc
     if not isinstance(payload, dict):
         raise ValueError("Invalid cursor.")
-    normalized: dict[str, str] = {}
-    for key, value in payload.items():
-        if isinstance(key, str) and isinstance(value, str):
-            normalized[key] = value
-    return normalized
+    return {key: value for key, value in payload.items() if isinstance(value, str)}
 
 
 class StudioTaskSearchDocument(BaseModel):
@@ -494,13 +486,8 @@ class StudioSearchService(StudioSearchIndexer):
             environment=service.environment,
             task_id=event.task_id,
             correlation_id=event.correlation_id,
-            status=_normalize_optional_string(event.payload.get("status")),
-            stage=_normalize_optional_string(event.payload.get("stage")),
-            first_seen_at=event.timestamp or event.ingested_at,
-            last_seen_at=event.timestamp or event.ingested_at,
             latest_event_type=event.event_type,
             latest_event_at=event.timestamp,
-            latest_ingested_at=event.ingested_at,
             detail_path=detail_path,
         )
         status_value = _normalize_optional_string(event.payload.get("status"))
@@ -533,53 +520,31 @@ class StudioSearchService(StudioSearchIndexer):
         await self.store.set_task_document(document)
 
     async def search_tasks(self, query: StudioTaskSearchQuery) -> StudioTaskSearchResponse:
-        if not any(
-            [
-                query.service_id,
-                query.task_id,
-                query.correlation_id,
-                query.status,
-                query.stage,
-                query.from_timestamp,
-                query.to_timestamp,
-            ]
-        ):
+        filters = {
+            name: value
+            for name in ("service_id", "task_id", "correlation_id", "status", "stage")
+            if (value := _normalize_optional_string(getattr(query, name))) is not None
+        }
+        from_dt = _time_bound(query.from_timestamp, "from")
+        to_dt = _time_bound(query.to_timestamp, "to")
+        if not filters and from_dt is None and to_dt is None:
             raise ValueError("Provide at least one task search filter or a time range.")
 
         database_search = getattr(self.store, "_search_task_page", None)
         if callable(database_search):
             page, next_cursor = await database_search(query)
         else:
-            filter_sets: list[set[str]] = []
-            for field_name, value in (
-                ("service_id", query.service_id),
-                ("task_id", query.task_id),
-                ("correlation_id", query.correlation_id),
-                ("status", query.status),
-                ("stage", query.stage),
-            ):
-                normalized = _normalize_optional_string(value)
-                if normalized is None:
-                    continue
-                filter_sets.append(await self.store.list_task_document_ids_for_filter(field_name, normalized))
+            filter_sets = [
+                await self.store.list_task_document_ids_for_filter(name, value) for name, value in filters.items()
+            ]
             candidate_ids = set.intersection(*filter_sets) if filter_sets else await self.store.list_task_document_ids()
-
             items = await self._load_task_documents(candidate_ids)
-            from_dt = _parse_datetime(query.from_timestamp)
-            to_dt = _parse_datetime(query.to_timestamp)
             filtered = [
                 item
                 for item in items
                 if _within_range(_parse_datetime(item.last_seen_at), from_dt=from_dt, to_dt=to_dt)
             ]
-            filtered.sort(
-                key=lambda item: (
-                    _parse_datetime(item.last_seen_at) or datetime.min.replace(tzinfo=UTC),
-                    item.service_id,
-                    item.task_id,
-                ),
-                reverse=True,
-            )
+            filtered.sort(key=_task_sort_key, reverse=True)
             page, next_cursor = _paginate_task_documents(filtered, limit=query.limit, cursor=query.cursor)
         if not page:
             fallback_items = await self._search_task_logs(query)
@@ -611,36 +576,19 @@ class StudioSearchService(StudioSearchIndexer):
         else:
             candidate_ids = await self.store.list_service_document_ids()
 
-        matched_fields_by_service: dict[str, list[str]] = {}
-        if query_terms:
-            for term in query_terms:
-                token_matches = await self.store.list_service_document_ids_for_token(term)
-                candidate_ids &= token_matches
+        for term in query_terms:
+            candidate_ids &= await self.store.list_service_document_ids_for_token(term)
 
-        documents_by_id = await self._load_service_documents(sorted(candidate_ids))
-        if query_terms:
-            for service_id in list(candidate_ids):
-                document = documents_by_id.get(service_id)
-                if document is None:
-                    candidate_ids.discard(service_id)
-                    continue
-                matched_fields = _matched_service_fields(document, query_terms)
-                if not matched_fields:
-                    candidate_ids.discard(service_id)
-                    continue
-                matched_fields_by_service[service_id] = matched_fields
-
+        documents_by_id = await self.store.get_service_documents(sorted(candidate_ids))
         items: list[StudioServiceSearchItem] = []
         for service_id in candidate_ids:
             document = documents_by_id.get(service_id)
             if document is None:
                 continue
-            items.append(
-                StudioServiceSearchItem(
-                    **document.model_dump(),
-                    matched_fields=matched_fields_by_service.get(service_id, []),
-                )
-            )
+            matched_fields = _matched_service_fields(document, query_terms) if query_terms else []
+            if query_terms and not matched_fields:
+                continue
+            items.append(StudioServiceSearchItem(**document.model_dump(), matched_fields=matched_fields))
         items.sort(key=lambda item: (item.name.lower(), item.service_id))
         page, next_cursor = _paginate_service_documents(items, limit=query.limit, cursor=query.cursor)
         return StudioServiceSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
@@ -660,9 +608,6 @@ class StudioSearchService(StudioSearchIndexer):
             items.append(document)
         await self.store.delete_task_documents(expired_ids, expired_only=True)
         return items
-
-    async def _load_service_documents(self, service_ids: list[str]) -> dict[str, StudioServiceSearchDocument]:
-        return await self.store.get_service_documents(service_ids)
 
     async def _search_task_logs(self, query: StudioTaskSearchQuery) -> list[StudioTaskSearchDocument]:
         if self.log_query_service is None or not _eligible_for_loki_fallback(query):
@@ -740,14 +685,7 @@ class StudioSearchService(StudioSearchIndexer):
                 )
 
         items = list(documents_by_id.values())
-        items.sort(
-            key=lambda item: (
-                _parse_datetime(item.last_seen_at) or datetime.min.replace(tzinfo=UTC),
-                item.service_id,
-                item.task_id,
-            ),
-            reverse=True,
-        )
+        items.sort(key=_task_sort_key, reverse=True)
         return items
 
     async def _query_loki_fallback_logs(
@@ -769,8 +707,8 @@ class StudioSearchService(StudioSearchIndexer):
                 task_id=task_id,
                 correlation_id=query.correlation_id,
                 query=text_query,
-                from_time=query.from_timestamp,
-                to_time=query.to_timestamp,
+                from_time=_isoformat(_parse_datetime(query.from_timestamp)),
+                to_time=_isoformat(_parse_datetime(query.to_timestamp)),
                 limit=min(max(1, query.limit), 200),
             )
             return await self.log_query_service.query_service_logs(service.service_id, log_query)
@@ -907,6 +845,18 @@ def create_studio_search_router(
     return router
 
 
+def _task_sort_key(item: StudioTaskSearchDocument) -> tuple[datetime, str, str]:
+    return _parse_datetime(item.last_seen_at) or datetime.min.replace(tzinfo=UTC), item.service_id, item.task_id
+
+
+def _task_cursor_key(cursor: str) -> tuple[datetime, str, str]:
+    boundary = _decode_cursor(cursor)
+    if set(boundary) != {"last_seen_at", "service_id", "task_id"}:
+        raise ValueError("Invalid cursor.")
+    timestamp = _parse_datetime(boundary["last_seen_at"]) or datetime.min.replace(tzinfo=UTC)
+    return timestamp, boundary["service_id"], boundary["task_id"]
+
+
 def _paginate_task_documents(
     items: list[StudioTaskSearchDocument],
     *,
@@ -915,15 +865,8 @@ def _paginate_task_documents(
 ) -> tuple[list[StudioTaskSearchDocument], str | None]:
     start_index = 0
     if cursor:
-        decoded = _decode_cursor(cursor)
-        for index, item in enumerate(items):
-            if decoded == {
-                "last_seen_at": item.last_seen_at or "",
-                "service_id": item.service_id,
-                "task_id": item.task_id,
-            }:
-                start_index = index + 1
-                break
+        boundary = _task_cursor_key(cursor)
+        start_index = next((i for i, item in enumerate(items) if _task_sort_key(item) < boundary), len(items))
     page = items[start_index : start_index + max(1, limit)]
     next_cursor = None
     if start_index + len(page) < len(items) and page:
@@ -1018,10 +961,7 @@ def _json_log_fields(message: str) -> dict[str, Any]:
 
 
 def _message_field(fields: dict[str, Any], key: str) -> str | None:
-    value = fields.get(key)
-    if value is None:
-        return None
-    return _normalize_optional_string(str(value))
+    return _normalize_optional_string(fields.get(key))
 
 
 def _eligible_for_loki_fallback(query: StudioTaskSearchQuery) -> bool:

@@ -1142,7 +1142,7 @@ class PostgresStudioSearchStore:
         self,
         query: StudioTaskSearchQuery,
     ) -> tuple[list[StudioTaskSearchDocument], str | None]:
-        from .search import _decode_cursor, _encode_cursor, _normalize_optional_string
+        from .search import _encode_cursor, _normalize_optional_string, _task_cursor_key, _time_bound
 
         table = task_projections.c
         filters = [or_(table.expires_at.is_(None), table.expires_at > datetime.now(UTC))]
@@ -1150,30 +1150,17 @@ class PostgresStudioSearchStore:
             value = _normalize_optional_string(getattr(query, name))
             if value is not None:
                 filters.append(table[name] == value)
-        if query.from_timestamp:
-            from_timestamp = _dt(query.from_timestamp)
-            if from_timestamp is None:
-                raise ValueError("Invalid 'from' timestamp. Use an ISO 8601 datetime.")
+        if (from_timestamp := _time_bound(query.from_timestamp, "from")) is not None:
             filters.append(table.last_seen_at >= from_timestamp)
-        if query.to_timestamp:
-            to_timestamp = _dt(query.to_timestamp)
-            if to_timestamp is None:
-                raise ValueError("Invalid 'to' timestamp. Use an ISO 8601 datetime.")
+        if (to_timestamp := _time_bound(query.to_timestamp, "to")) is not None:
             filters.append(table.last_seen_at <= to_timestamp)
         # Match Python ordering for missing timestamps and keep cursor positions
         # stable when the boundary document is deleted between page requests.
         timestamp = func.coalesce(table.last_seen_at, datetime.min.replace(tzinfo=UTC))
         if query.cursor:
-            boundary = _decode_cursor(query.cursor)
-            if set(boundary) != {"last_seen_at", "service_id", "task_id"}:
-                raise ValueError("Invalid cursor.")
+            boundary = _task_cursor_key(query.cursor)
             filters.append(
-                tuple_(timestamp, table.service_id, table.task_id)
-                < tuple_(
-                    literal(_dt(boundary["last_seen_at"]) or datetime.min.replace(tzinfo=UTC)),
-                    literal(boundary["service_id"]),
-                    literal(boundary["task_id"]),
-                )
+                tuple_(timestamp, table.service_id, table.task_id) < tuple_(*(literal(value) for value in boundary))
             )
         statement = (
             select(task_projections)

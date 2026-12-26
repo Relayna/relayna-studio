@@ -582,7 +582,7 @@ def test_search_time_range_cursor_pagination_and_matching_edges() -> None:
             last_seen_at=f"2026-01-0{index}T00:00:00Z",
             detail_path=f"/tasks/{index}",
         )
-        for index in range(1, 4)
+        for index in range(3, 0, -1)
     ]
     first_page, cursor = search._paginate_task_documents(task_items, limit=1, cursor=None)
     assert len(first_page) == 1 and cursor is not None
