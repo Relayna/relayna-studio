@@ -666,16 +666,13 @@ async def test_tempo_provider_and_trace_query_failure_edges() -> None:
     registry_service = AsyncMock()
     registry_service.get_service.return_value = record
     query_service = traces.StudioTraceQueryService(registry_service=registry_service, providers={})
-    empty = await query_service._query_task_traces_for_service(
-        service=record,
-        task_id="task",
-        detail_payload={},
-    )
+    empty = traces.StudioTraceResponse(service_id=record.service_id, task_id="task")
+    await query_service._populate_task_traces(service=record, response=empty, detail_payload={})
     assert "No trace identifiers" in empty.warnings[-1]
     with pytest.raises(traces.StudioTraceConfigError):
-        await query_service._query_task_traces_for_service(
+        await query_service._populate_task_traces(
             service=record,
-            task_id="task",
+            response=traces.StudioTraceResponse(service_id=record.service_id, task_id="task"),
             detail_payload={"trace_id": "a" * 32},
         )
 
@@ -1153,7 +1150,7 @@ async def test_trace_path_integration_failures_and_selection_edges(monkeypatch: 
         del self, kwargs
         raise traces.StudioTraceProviderError("bad provider")
 
-    monkeypatch.setattr(traces.StudioTraceQueryService, "_query_task_traces_for_service", broken_trace_query)
+    monkeypatch.setattr(traces.StudioTraceQueryService, "_populate_task_traces", broken_trace_query)
     path = await service.query_task_trace_path("payments-api", "task")
     assert any("task detail" in warning for warning in path.warnings)
     assert any("provider spans" in warning for warning in path.warnings)

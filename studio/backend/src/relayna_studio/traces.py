@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import quote
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -181,7 +180,7 @@ class TempoTraceProvider:
                 raise StudioTraceProviderError("Tempo connection profile is unavailable.") from exc
         else:
             headers = {"Accept": "application/json"}
-        path = config.query_path.replace("{trace_id}", quote(trace_id, safe=""))
+        path = config.query_path.replace("{trace_id}", trace_id)
         url = f"{config.base_url.rstrip('/')}{path}"
         backend_url = f"{(config.public_base_url or _browser_safe_base_url(config.base_url)).rstrip('/')}{path}"
         if config.tenant_id:
@@ -262,55 +261,45 @@ class StudioTraceQueryService:
 
     async def query_task_traces(self, service_id: str, task_id: str) -> StudioTraceResponse:
         service = await self._registry_service.get_service(service_id)
-        return await self._query_task_traces_for_service(service=service, task_id=task_id)
+        response = StudioTraceResponse(service_id=service.service_id, task_id=task_id)
+        await self._populate_task_traces(service=service, response=response)
+        return response
 
-    async def _query_task_traces_for_service(
+    async def _populate_task_traces(
         self,
         *,
         service: ServiceRecord,
-        task_id: str,
+        response: StudioTraceResponse,
         detail_payload: Mapping[str, Any] | None = None,
-    ) -> StudioTraceResponse:
-        if service.trace_config is not None:
-            self._availability.check(_provider_key(service.service_id, service.trace_config), StudioTraceProviderError)
-        trace_ids, warnings = await self._discover_task_trace_ids(
+    ) -> None:
+        # The trace path can still show discovery and completed lookups if a later query fails.
+        config = service.trace_config
+        if config is not None:
+            self._availability.check(_provider_key(service.service_id, config), StudioTraceProviderError)
+        response.trace_ids, response.warnings = await self._discover_task_trace_ids(
             service,
-            task_id,
+            response.task_id,
             detail_payload=detail_payload,
         )
-        config = service.trace_config
         if config is None:
-            warnings.append("No trace provider configured for this service.")
-            return StudioTraceResponse(
-                service_id=service.service_id,
-                task_id=task_id,
-                trace_ids=trace_ids,
-                warnings=warnings,
-            )
-        if not trace_ids:
-            warnings.append("No trace identifiers were found in task events or logs.")
-            return StudioTraceResponse(service_id=service.service_id, task_id=task_id, trace_ids=[], warnings=warnings)
+            response.warnings.append("No trace provider configured for this service.")
+            return
+        if not response.trace_ids:
+            response.warnings.append("No trace identifiers were found in task events or logs.")
+            return
         provider = self._providers.get(config.provider)
         if provider is None:
             raise StudioTraceConfigError(
                 f"Unsupported trace provider '{config.provider}' for service '{service.service_id}'."
             )
-        spans: list[StudioTraceSpan] = []
-        for trace_id in trace_ids:
-            spans.extend(
+        for trace_id in response.trace_ids:
+            response.spans.extend(
                 await self._availability.run(
                     _provider_key(service.service_id, config),
                     lambda trace_id=trace_id: provider.query_trace(service=service, config=config, trace_id=trace_id),
                     StudioTraceProviderError,
                 )
             )
-        return StudioTraceResponse(
-            service_id=service.service_id,
-            task_id=task_id,
-            trace_ids=trace_ids,
-            spans=spans,
-            warnings=warnings,
-        )
 
     async def query_task_trace_path(self, service_id: str, task_id: str) -> StudioTracePathResponse:
         service = await self._registry_service.get_service(service_id)
@@ -326,22 +315,17 @@ class StudioTraceQueryService:
             except StudioFederationError as exc:
                 warnings.append(f"Studio could not inspect task detail for trace path evidence: {exc.detail}")
 
+        trace_response = StudioTraceResponse(service_id=service.service_id, task_id=normalized_task_id)
         try:
-            trace_response = await self._query_task_traces_for_service(
-                service=service,
-                task_id=normalized_task_id,
-                detail_payload=detail_payload,
-            )
-            warnings.extend(trace_response.warnings)
+            await self._populate_task_traces(service=service, response=trace_response, detail_payload=detail_payload)
         except (StudioTraceConfigError, StudioTraceProviderError) as exc:
-            fallback_trace_ids: set[str] = set()
-            _collect_detail_trace_ids(detail_payload, fallback_trace_ids)
-            trace_response = StudioTraceResponse(
-                service_id=service.service_id,
-                task_id=normalized_task_id,
-                trace_ids=sorted(fallback_trace_ids),
-            )
-            warnings.append(f"Studio could not enrich the task trace path with provider spans: {exc}")
+            if not trace_response.trace_ids:
+                # A paused provider skips discovery, but task detail is already available.
+                fallback_trace_ids: set[str] = set()
+                _collect_detail_trace_ids(detail_payload, fallback_trace_ids)
+                trace_response.trace_ids = sorted(fallback_trace_ids)
+            trace_response.warnings.append(f"Studio could not enrich the task trace path with provider spans: {exc}")
+        warnings.extend(trace_response.warnings)
 
         event_items: list[dict[str, Any]] = []
         if self._event_ingest_service is not None:
@@ -875,11 +859,7 @@ def _best_node_for_dlq(nodes: list[StudioTracePathNode], item: Mapping[str, Any]
     task_id = _string(item.get("task_id"))
     queue_name = _string(item.get("queue_name"))
     candidates = [node for node in nodes if node.kind == "dlq_record" and (task_id is None or node.task_id == task_id)]
-    if queue_name:
-        queue_match = _first_node(candidates, queue_name=queue_name)
-        if queue_match is not None:
-            return queue_match
-    return candidates[0] if candidates else None
+    return _first_node(candidates, queue_name=queue_name)
 
 
 class _SpanNodeIndex:
@@ -949,11 +929,12 @@ def _trace_path_summary(
         _latest_timestamp(*(node.ended_at or node.started_at for node in nodes)),
         _latest_timestamp(*(span.end_time for span in spans)),
     )
+    duration_ms = _float_or_none(graph_summary.get("duration_ms"))
     return StudioTracePathSummary(
         status=_string(graph_summary.get("status")) or _latest_status_from_nodes(nodes),
         started_at=started_at,
         ended_at=ended_at,
-        duration_ms=_float_or_none(graph_summary.get("duration_ms")) or _duration_ms(started_at, ended_at),
+        duration_ms=duration_ms if duration_ms is not None else _duration_ms(started_at, ended_at),
         graph_completeness=_string(graph_summary.get("graph_completeness")),
         trace_ids=trace_ids,
         node_count=len(nodes),
@@ -1064,7 +1045,11 @@ def _is_trace_id(value: str) -> bool:
 
 
 def _browser_safe_base_url(value: str) -> str:
-    return value.replace("://host.docker.internal", "://localhost", 1)
+    parts = urlsplit(value)
+    if parts.hostname != "host.docker.internal":
+        return value
+    netloc = "localhost" if parts.port is None else f"localhost:{parts.port}"
+    return parts._replace(netloc=netloc).geturl()
 
 
 def _attributes(items: Any) -> dict[str, Any]:
@@ -1094,8 +1079,13 @@ def _attribute_value(value: Any) -> Any:
 
 def _normalize_span(raw: Mapping[str, Any], *, service: str | None, backend_url: str) -> StudioTraceSpan:
     attributes = _attributes(raw.get("attributes", []))
-    start_ns = _int_or_none(raw.get("startTimeUnixNano") or raw.get("start_time_unix_nano"))
-    end_ns = _int_or_none(raw.get("endTimeUnixNano") or raw.get("end_time_unix_nano"))
+    try:
+        start_ns = _int_or_none(raw.get("startTimeUnixNano", raw.get("start_time_unix_nano")))
+        end_ns = _int_or_none(raw.get("endTimeUnixNano", raw.get("end_time_unix_nano")))
+        start_time = _ns_to_iso(start_ns)
+        end_time = _ns_to_iso(end_ns)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise StudioTraceProviderError("Tempo returned an out-of-range span timestamp.") from exc
     duration_ms = None
     if start_ns is not None and end_ns is not None and end_ns >= start_ns:
         duration_ms = (end_ns - start_ns) / 1_000_000
@@ -1107,8 +1097,8 @@ def _normalize_span(raw: Mapping[str, Any], *, service: str | None, backend_url:
         kind=_string(raw.get("kind")),
         service=service,
         source=_string(attributes.get("service.name") or attributes.get("messaging.system") or service),
-        start_time=_ns_to_iso(start_ns),
-        end_time=_ns_to_iso(end_ns),
+        start_time=start_time,
+        end_time=end_time,
         duration_ms=duration_ms,
         attributes=attributes,
         backend_url=backend_url,
@@ -1129,7 +1119,7 @@ def _tempo_id_to_hex(value: Any, *, byte_length: int) -> str:
         return lower
     try:
         decoded = base64.b64decode(raw, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         return raw
     if len(decoded) != byte_length:
         return raw
