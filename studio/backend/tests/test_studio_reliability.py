@@ -24,13 +24,20 @@ from relayna_studio._reliability import (
     _Store,
 )
 from relayna_studio.auth import StudioMemberStatus, StudioRole
-from relayna_studio.database import PostgresFailedTaskEmailSettingsStore, StudioDatabase, metadata, services
+from relayna_studio.database import (
+    PostgresFailedTaskEmailSettingsStore,
+    StudioDatabase,
+    metadata,
+    operator_settings,
+    services,
+)
 from relayna_studio.registry import (
     PrometheusMetricsConfig,
     ServiceNotFoundError,
     ServiceRecord,
     StudioOutboundUrlPolicy,
 )
+from sqlalchemy import delete, insert, update
 
 NOW = datetime(2026, 10, 25, 12, tzinfo=UTC)
 
@@ -256,23 +263,11 @@ async def test_readonly_cannot_write_goals():
     await rt.http_client.aclose()
 
 
-@pytest.mark.skipif(not os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL"), reason="Requires disposable PostgreSQL")
-@pytest.mark.asyncio
-async def test_postgres_goal_receipts_concurrent_dedupe_failure_retry_scope_and_delete():
-    database = StudioDatabase(os.environ["RELAYNA_STUDIO_TEST_DATABASE_URL"], pool_size=1, pool_max_overflow=0)
-    async with database.engine.begin() as connection:
-        await connection.run_sync(metadata.create_all)
-    rt = runtime(database=database)
-    rt.failed_task_email_settings_store = PostgresFailedTaskEmailSettingsStore(database, default_enabled=True)
-    store = _Store(database)
-    item = goal(id="integration-" + os.urandom(4).hex())
-    from sqlalchemy import delete, insert, update
-
-    item = item.model_copy(update={"service_id": item.id})
+async def _insert_service(database: StudioDatabase, service_id: str) -> None:
     async with database.transaction() as session:
         await session.execute(
             insert(services).values(
-                service_id=item.service_id,
+                service_id=service_id,
                 name="Orders",
                 base_url="https://orders.example.com",
                 environment="production",
@@ -281,6 +276,22 @@ async def test_postgres_goal_receipts_concurrent_dedupe_failure_retry_scope_and_
                 status="registered",
             )
         )
+
+
+@pytest.mark.skipif(not os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL"), reason="Requires disposable PostgreSQL")
+@pytest.mark.asyncio
+async def test_postgres_goal_receipts_concurrent_dedupe_failure_retry_scope_and_delete():
+    database = StudioDatabase(os.environ["RELAYNA_STUDIO_TEST_DATABASE_URL"], pool_size=1, pool_max_overflow=0)
+    async with database.engine.begin() as connection:
+        await connection.run_sync(metadata.create_all)
+    rt = runtime(database=database)
+    store = _Store(database)
+    item = goal(id="integration-" + os.urandom(4).hex())
+    item = item.model_copy(update={"service_id": item.id})
+    settings = PostgresFailedTaskEmailSettingsStore(database, default_enabled=True)
+    settings.KEY = f"test-email:{item.id}"
+    rt.failed_task_email_settings_store = settings
+    await _insert_service(database, item.service_id)
     await store.save(item)
     labels = _export(item, "orders-api")["prometheus"]["groups"][0]["rules"][0]["labels"]
     labels = {**labels, "alertname": "RelaynaReliabilityGoal"}
@@ -298,12 +309,12 @@ async def test_postgres_goal_receipts_concurrent_dedupe_failure_retry_scope_and_
         await _deliver(rt, store, resolved)
         assert (await _deliver(rt, store, alert))["state"] == "duplicate"
         next_alert = alert.model_copy(update={"startsAt": "2026-10-25T11:00:00Z"})
-        await rt.failed_task_email_settings_store.update(enabled=False)
+        await settings.update(enabled=False)
         with pytest.raises(HTTPException) as disabled:
             await _deliver(rt, store, next_alert)
         assert disabled.value.status_code == 503
         assert (await store.get(item.id))["delivery"]["state"] == "disabled"
-        await rt.failed_task_email_settings_store.update(enabled=True)
+        await settings.update(enabled=True)
         send.side_effect = RuntimeError("transport error with sensitive data")
         with pytest.raises(HTTPException) as failed:
             await _deliver(rt, store, next_alert)
@@ -324,6 +335,7 @@ async def test_postgres_goal_receipts_concurrent_dedupe_failure_retry_scope_and_
     finally:
         await store.remove(item.id)
         async with database.transaction() as session:
+            await session.execute(delete(operator_settings).where(operator_settings.c.setting_key == settings.KEY))
             await session.execute(delete(services).where(services.c.service_id == item.service_id))
         await rt.http_client.aclose()
         await database.engine.dispose()
@@ -372,24 +384,11 @@ def test_public_origin_is_explicit_and_cannot_contain_credentials_or_paths():
 @pytest.mark.skipif(not os.getenv("RELAYNA_STUDIO_TEST_DATABASE_URL"), reason="Requires disposable PostgreSQL")
 @pytest.mark.asyncio
 async def test_goal_http_lifecycle_filters_export_preview_and_retirement():
-    from sqlalchemy import delete, insert
-
     database = StudioDatabase(os.environ["RELAYNA_STUDIO_TEST_DATABASE_URL"])
     rt = runtime(database=database)
     service_id = "http-" + os.urandom(4).hex()
     rt.registry_service.get_service.return_value.service_id = service_id
-    async with database.transaction() as session:
-        await session.execute(
-            insert(services).values(
-                service_id=service_id,
-                name="Orders",
-                base_url="https://orders.example.com",
-                environment="production",
-                tags=[],
-                auth_mode="none",
-                status="registered",
-            )
-        )
+    await _insert_service(database, service_id)
     app = FastAPI()
 
     @app.middleware("http")
