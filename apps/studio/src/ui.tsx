@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -51,35 +52,32 @@ export const mutedTextStyle: CSSProperties = {
   overflowWrap: "anywhere",
 };
 
-export const primaryButtonStyle: CSSProperties = {
+const buttonStyle: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   justifyContent: "center",
   gap: 8,
-  border: "none",
   borderRadius: 14,
+  fontWeight: 500,
+  cursor: "pointer",
+};
+
+export const primaryButtonStyle: CSSProperties = {
+  ...buttonStyle,
+  border: "none",
   background: "var(--studio-primary)",
   color: "var(--studio-primary-contrast)",
   padding: "12px 16px",
   fontSize: 14,
-  fontWeight: 500,
-  cursor: "pointer",
-  boxShadow: "none",
 };
 
 export const secondaryButtonStyle: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  justifyContent: "center",
-  gap: 8,
-  borderRadius: 14,
+  ...buttonStyle,
   border: "1px solid var(--studio-border)",
   background: "var(--studio-surface)",
   color: "var(--studio-text)",
   padding: "10px 14px",
   fontSize: 13,
-  fontWeight: 500,
-  cursor: "pointer",
 };
 
 export function StudioIcon({
@@ -353,22 +351,21 @@ export function ConfirmationDialog({
   const dialogRef = useRef<HTMLElement | null>(null);
   const challengeInputRef = useRef<HTMLInputElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
-  const previouslyFocusedElementRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setChallengeValue("");
   }, [title, challengeText]);
 
-  useEffect(() => {
-    previouslyFocusedElementRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusTarget = challengeInputRef.current || cancelButtonRef.current || dialogRef.current;
-    focusTarget?.focus();
-
-    return () => {
-      previouslyFocusedElementRef.current?.focus();
-    };
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => opener?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    // Both action buttons are disabled during submission.
+    const target = challengeInputRef.current ?? (pending ? dialogRef.current : cancelButtonRef.current);
+    target?.focus();
+  }, [pending, challengeText]);
 
   const requiresChallenge = Boolean(challengeText);
   const challengeMatches = !requiresChallenge || challengeValue === challengeText;
@@ -407,7 +404,7 @@ export function ConfirmationDialog({
     const lastElement = focusableElements[focusableElements.length - 1];
     const activeElement = document.activeElement;
     const activeElementIsInsideDialog =
-      activeElement instanceof Node && Boolean(dialogRef.current?.contains(activeElement));
+      activeElement !== dialogRef.current && Boolean(dialogRef.current?.contains(activeElement));
 
     if (event.shiftKey && (!activeElementIsInsideDialog || activeElement === firstElement)) {
       event.preventDefault();
