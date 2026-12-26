@@ -2433,7 +2433,7 @@ describe("App", () => {
   });
 
   it("operates every service observe filter, reload, health, SSE, and delete control", async () => {
-    window.history.replaceState({}, "", "/services/payments-api");
+    window.history.replaceState({}, "", "/services/payments-api?environment=prod&view=overview");
     services[0] = {
       ...services[0],
       metrics_config: {
@@ -2493,6 +2493,29 @@ describe("App", () => {
     fireEvent.change(within(dialog).getByLabelText("Type payments-api to confirm deletion"), { target: { value: "payments-api" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete Service" }));
     await waitFor(() => expect(window.location.pathname).toBe("/services"));
+    expect(window.location.search).toBe("?environment=prod");
+  });
+
+  it("waits for the registry before reporting a missing service", async () => {
+    window.history.replaceState({}, "", "/services/payments-api");
+    const original = fetchMock.getMockImplementation()!;
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementation((input, init) => String(input) === "/studio/services"
+      ? new Promise<Response>(resolve => { finish = resolve; }) : original(input, init));
+    render(<App />);
+    await screen.findByText("Loading service registry…", {}, { timeout: 5000 });
+    expect(screen.queryByText(/not present in the Studio registry/)).not.toBeInTheDocument();
+    await act(async () => finish(serviceListResponse([])));
+    expect(screen.getByText(/not present in the Studio registry/)).toBeInTheDocument();
+  });
+
+  it("reports denied enablement through the registry banner", async () => {
+    window.history.replaceState({}, "", "/services/payments-api");
+    render(<App />);
+    fireEvent.click(await screen.findByText("Lifecycle actions"));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "Cannot enable this service" }, 403));
+    fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+    expect(await screen.findByText("Cannot enable this service")).toBeInTheDocument();
   });
 
   it("keeps lifecycle enablement inside the labelled service action menu", async () => {

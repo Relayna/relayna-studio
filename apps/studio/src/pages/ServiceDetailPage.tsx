@@ -969,11 +969,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
           ? `Disable '${serviceId}' in the Studio registry. Federated reads for this service will be blocked while it is disabled.`
           : `Mark '${serviceId}' as unavailable in the Studio registry. Operators will see it as unavailable until it is enabled or refreshed.`,
       confirmLabel: nextStatus === "disabled" ? "Disable Service" : "Mark Unavailable",
-      onConfirm: async () => {
-        await runConfirmedAction(async () => {
-          await servicesState.updateStatus(serviceId, nextStatus);
-        });
-      },
+      onConfirm: () => runConfirmedAction(async () => {
+        await servicesState.updateStatus(serviceId, nextStatus);
+      }),
     });
   }
 
@@ -988,12 +986,11 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
       confirmLabel: "Delete Service",
       challengeText: serviceId,
       challengeLabel: `Type ${serviceId} to confirm deletion`,
-      onConfirm: async () => {
-        await runConfirmedAction(async () => {
-          await servicesState.remove(serviceId);
-          navigate("/services");
-        });
-      },
+      onConfirm: () => runConfirmedAction(async () => {
+        await servicesState.remove(serviceId);
+        const environment = new URLSearchParams(location.search).get("environment");
+        navigate(environment ? `/services?environment=${encodeURIComponent(environment)}` : "/services");
+      }),
     });
   }
 
@@ -1032,6 +1029,7 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
   }
 
   if (!service) {
+    if (servicesState.loading) return <p role="status">Loading service registry…</p>;
     return <NoticeBanner tone="error">Service `{serviceId}` is not present in the Studio registry.</NoticeBanner>;
   }
 
@@ -1098,7 +1096,9 @@ function ServiceDetail({ serviceId }: { serviceId: string }) {
           <details className="studio-action-menu">
             <summary>Lifecycle actions</summary>
             <div>
-              <button type="button" onClick={() => void servicesState.updateStatus(service.service_id, "registered")} style={secondaryButtonStyle}>
+              <button type="button" onClick={() => void servicesState.updateStatus(service.service_id, "registered").catch(() => {
+                // The services context displays the mutation error.
+              })} style={secondaryButtonStyle}>
                 <StudioIcon name="enable" />
                 Enable
               </button>
