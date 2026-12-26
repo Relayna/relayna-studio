@@ -426,9 +426,12 @@ class RedisStudioEventStore:
         ids = await cast(Awaitable[list[str | bytes]], client.lrange(key, 0, max(0, self.history_maxlen - 1)))
         if not ids:
             return []
-        event_keys = [
-            self.event_key(item_id.decode() if isinstance(item_id, bytes) else str(item_id)) for item_id in ids
-        ]
+        # Replaying an expired payload can leave the same cursor twice in a live history list.
+        event_keys = list(
+            dict.fromkeys(
+                self.event_key(item_id.decode() if isinstance(item_id, bytes) else item_id) for item_id in ids
+            )
+        )
         payloads = await cast(Awaitable[list[str | bytes | None]], client.mget(event_keys))
         items: list[StudioControlPlaneEvent] = []
         for payload in payloads:
@@ -678,25 +681,27 @@ class StudioEventStream:
         self._event_store = event_store
         self._keepalive_interval_seconds = keepalive_interval_seconds
 
-    async def stream_service(self, service_id: str) -> AsyncIterator[bytes]:
-        yield b"event: ready\ndata: {}\n\n"
-        async for chunk in self._stream(self._event_store.service_channel(service_id), service_id=service_id):
-            yield chunk
+    def stream_service(self, service_id: str) -> AsyncIterator[bytes]:
+        return self._stream(self._event_store.service_channel(service_id), service_id=service_id)
 
-    async def stream_task(self, service_id: str, task_id: str) -> AsyncIterator[bytes]:
-        yield b"event: ready\ndata: {}\n\n"
+    def stream_task(self, service_id: str, task_id: str) -> AsyncIterator[bytes]:
         channels = [self._event_store.task_channel(service_id, task_id)]
         if ":" in service_id or ":" in task_id:
             # Rolling upgrades and previously queued PostgreSQL outbox rows.
             channels.append(f"{self._event_store.prefix}:channel:task:{service_id}:{task_id}")
-        async for chunk in self._stream(*channels, service_id=service_id, task_id=task_id):
-            yield chunk
+        return self._stream(*channels, service_id=service_id, task_id=task_id)
 
     async def _stream(self, *channels: str, service_id: str, task_id: str | None = None) -> AsyncIterator[bytes]:
         pubsub = self._event_store.redis.pubsub()
         try:
             await pubsub.subscribe(*channels)
             iterator = pubsub.listen().__aiter__()
+            # subscribe() sends one command. Redis acknowledges each channel in order.
+            for channel in channels:
+                reply = await anext(iterator)
+                if reply.get("type") != "subscribe" or _decode_optional(reply.get("channel")) != channel:
+                    raise RuntimeError("Redis did not confirm the event subscription")
+            yield b"event: ready\ndata: {}\n\n"
             while True:
                 message = await self._next_message(pubsub, iterator)
                 if message is None:

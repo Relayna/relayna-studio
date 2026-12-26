@@ -1516,5 +1516,6 @@ async def test_service_event_stream_keepalive_and_invalid_message_edges() -> Non
     )
     store.redis.pubsub = lambda: pubsub
     chunk_generator = stream._stream("channel", service_id="svc")
+    assert b"ready" in await anext(chunk_generator)
     assert b"status.completed" in await anext(chunk_generator)
     await chunk_generator.aclose()

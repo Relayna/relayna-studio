@@ -23,6 +23,7 @@ class FakePubSub:
         self.closed = False
 
     async def subscribe(self, *channels: str) -> None:
+        self._messages[:0] = [{"type": "subscribe", "channel": channel.encode()} for channel in channels]
         self._channels.update(channels)
         self._redis.pubsubs.append(self)
 
@@ -637,7 +638,8 @@ async def test_pull_sync_worker_logs_and_continues_after_sync_failure(caplog: py
 
 
 @pytest.mark.asyncio
-async def test_studio_event_stream_emits_live_inserted_items() -> None:
+@pytest.mark.parametrize("task", [True, False])
+async def test_studio_event_stream_emits_live_inserted_items(task: bool) -> None:
     store = RedisStudioEventStore(FakeRedis(), prefix="studio-events", ttl_seconds=60, history_maxlen=10)
     stream = StudioEventStream(event_store=store, keepalive_interval_seconds=None)
     envelope = StudioEventEnvelope(
@@ -655,17 +657,68 @@ async def test_studio_event_stream_emits_live_inserted_items() -> None:
         ),
     )
 
-    generator = stream.stream_task("payments-api", "task-123")
+    generator = stream.stream_task("payments-api", "task-123") if task else stream.stream_service("payments-api")
     ready = await anext(generator)
     assert ready == b"event: ready\ndata: {}\n\n"
 
-    next_chunk = asyncio.create_task(anext(generator))
-    await asyncio.sleep(0)
+    # The subscriber may pause after ready while a publisher writes the next event.
+    assert not store.redis.pubsubs[0]._messages
     await store.insert_event(envelope)
-    chunk = await asyncio.wait_for(next_chunk, timeout=1.0)
+    chunk = await asyncio.wait_for(anext(generator), timeout=1.0)
+    await generator.aclose()
+    assert store.redis.pubsubs[0].closed
 
     assert b"status.completed" in chunk
     assert b"task-123" in chunk
+
+
+@pytest.mark.asyncio
+async def test_stream_requires_acknowledgement_of_legacy_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RedisStudioEventStore(FakeRedis())
+    pubsub = store.redis.pubsub()
+    subscribe = pubsub.subscribe
+
+    async def wrong_confirmation(*channels: str) -> None:
+        await subscribe(*channels)
+        pubsub._messages[-1]["channel"] = "wrong"
+
+    monkeypatch.setattr(store.redis, "pubsub", lambda: pubsub)
+    monkeypatch.setattr(pubsub, "subscribe", wrong_confirmation)
+    stream = StudioEventStream(event_store=store).stream_task("team:svc", "task")
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        await anext(stream)
+    assert pubsub.closed
+
+
+@pytest.mark.asyncio
+async def test_replayed_event_after_payload_expiry_does_not_repeat_service_cursor() -> None:
+    redis = FakeRedis()
+    store = RedisStudioEventStore(redis, ttl_seconds=60)
+    latest = StudioEventEnvelope(
+        service_id="svc",
+        ingest_method="push",
+        event=RelaynaServiceEvent(
+            cursor="a",
+            event_id="a",
+            task_id="task",
+            event_type="status.changed",
+            source_kind="status",
+            timestamp="2026-04-10T01:00:00Z",
+        ),
+    )
+    older = latest.model_copy(deep=True)
+    older.event.event_id = "b"
+    older.event.timestamp = "2026-04-10T00:00:00Z"
+    assert await store.insert_event(latest)
+    assert await store.insert_event(older)
+    await redis.delete(store.event_key("svc:status:a"))
+    assert await store.insert_event(latest)
+
+    first = await store.list_service_events("svc", limit=1)
+    assert first.next_cursor == "svc:status:a"
+    second = await store.list_service_events("svc", limit=1, before=first.next_cursor)
+    assert [item.event_id for item in second.items] == ["b"]
+    assert second.next_cursor is None
 
 
 @pytest.mark.asyncio

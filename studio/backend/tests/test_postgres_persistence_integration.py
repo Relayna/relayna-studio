@@ -403,6 +403,32 @@ async def test_event_transactional_projection_dedupe_queries_retention_and_outbo
 
 
 @pytest.mark.asyncio
+async def test_redis_late_commit_rechecks_task_and_service_timestamps(redis: Redis) -> None:
+    store = RedisStudioEventStore(redis)
+    earlier = event_envelope(event_id="earlier", timestamp="2026-08-19T11:00:00Z")
+    earlier.ingest_method = StudioEventIngestMethod.PULL
+    newer = event_envelope()
+    execute = Pipeline.execute
+    first_attempt = True
+
+    async def commit_newer_first(pipe):
+        # Force a concurrent push after the pull read its snapshot but before EXEC.
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            assert await store.insert_event(newer)
+        return await execute(pipe)
+
+    with patch.object(Pipeline, "execute", commit_newer_first):
+        assert await store.insert_event(earlier)
+    snapshot = await store.get_service_activity_snapshot("payments-api")
+    assert snapshot.latest_status_event_at == newer.event.timestamp
+    assert await redis.get(store.task_latest_timestamp_key("payments-api", "task-1")) == newer.event.timestamp.encode()
+    items = (await store.list_task_events("payments-api", "task-1")).items
+    assert [(item.event_id, item.out_of_order) for item in items] == [("event-1", False), ("earlier", True)]
+
+
+@pytest.mark.asyncio
 async def test_redis_event_interrupted_before_exec_is_retryable_once(redis: Redis) -> None:
     store = RedisStudioEventStore(redis, ttl_seconds=60)
     indexer = AsyncMock()
