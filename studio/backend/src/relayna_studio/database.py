@@ -81,6 +81,7 @@ from .events import (
 )
 from .failed_task_notifications import FailedTaskEmailRuntimeSettings, _normalize_batch_wait_seconds
 from .health import StudioServiceHealthDocument
+from .identity import _task_detail_path
 from .registry import DuplicateServiceError, ServiceNotFoundError, ServiceRecord
 from .search import StudioServiceSearchDocument, StudioTaskSearchDocument, StudioTaskSearchQuery, _project_task_field
 
@@ -826,7 +827,7 @@ async def _upsert_task_projection(
         "latest_ingested_at": max(row["latest_ingested_at"], ingested_at)
         if row and row["latest_ingested_at"]
         else ingested_at,
-        "detail_path": f"/studio/tasks/{event.service_id}/{event.task_id}",
+        "detail_path": _task_detail_path(event.service_id, event.task_id),
         "expires_at": _utcnow() + timedelta(seconds=ttl_seconds),
         "source": row["source"] if row else None,
     }

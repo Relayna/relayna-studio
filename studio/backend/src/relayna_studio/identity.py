@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from enum import StrEnum
 from typing import Literal
+from urllib.parse import quote, urlencode
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -51,6 +52,13 @@ class StudioJoinWarning(BaseModel):
     detail: str = Field(min_length=1)
     join_kind: JoinKind | None = None
     matched_value: str | None = None
+
+
+def _task_detail_path(service_id: str, task_id: str) -> str:
+    # ASGI decodes %2F before routing, where it can become a subroute like /actions.
+    if any("/" in part or part in {".", ".."} for part in (service_id, task_id)):
+        return "/studio/tasks/detail?" + urlencode({"service_id": service_id, "task_id": task_id})
+    return f"/studio/tasks/{quote(service_id, safe='')}/{quote(task_id, safe='')}"
 
 
 def build_task_ref(

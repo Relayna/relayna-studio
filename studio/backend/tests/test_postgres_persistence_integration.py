@@ -418,7 +418,7 @@ async def test_event_ordering_and_long_task_identifiers_preserve_redis_contract(
     next_page = await store.list_task_events("payments-api", "task-1", before=page.next_cursor, limit=1)
     assert [item.event_id for item in next_page.items] == ["missing"]
 
-    long_task_id = "task-" + "x" * 300
+    long_task_id = "task#?" + "x" * 300
     long_parent_id = "parent-" + "y" * 300
     long_task = event_envelope(cursor="long", event_id="long", task_id=long_task_id)
     long_task.event.parent_task_id = long_parent_id
@@ -428,6 +428,7 @@ async def test_event_ordering_and_long_task_identifiers_preserve_redis_contract(
     assert len(document_ids) == 1
     document = await search.get_task_document(next(iter(document_ids)))
     assert document is not None and document.task_id == long_task_id
+    assert document.detail_path == "/studio/tasks/payments-api/task%23%3F" + "x" * 300
     async with database.sessions() as session:
         parent_task_id = await session.scalar(select(events.c.parent_task_id).where(events.c.event_id == "long"))
     assert parent_task_id == long_parent_id
