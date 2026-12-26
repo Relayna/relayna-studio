@@ -62,7 +62,7 @@ describe("observability profiles", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
     await screen.findByText("Observability profile saved.");
     const created = calls.find(c => c.init?.method === "POST")!;
-    expect(JSON.parse(created.init!.body as string).token).toBe("synthetic-private");
+    expect(JSON.parse(created.init!.body as string)).toMatchObject({ token: "synthetic-private", tenant_id: "tenant" });
     expect(screen.queryByLabelText("Bearer token")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Test Production logs" }));
     await screen.findByText("Production logs: Connection verified.");
@@ -85,6 +85,18 @@ describe("observability profiles", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete Renamed" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete profile" }));
     await screen.findByText("Profile deleted.");
+  });
+
+  it("omits a hidden tenant when switching a new profile to Prometheus", async () => {
+    render(<Harness />); open();
+    await screen.findByText("No saved profiles yet. Create your first connection below.");
+    change("Profile name", "Metrics"); change("Profile endpoint", "http://metrics.internal");
+    change("Profile tenant ID", "loki-only"); change("Profile provider", "prometheus");
+    expect(screen.queryByLabelText("Profile tenant ID")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+    await screen.findByText("Observability profile saved.");
+    const created = calls.find(c => c.init?.method === "POST")!;
+    expect(JSON.parse(created.init!.body as string)).not.toHaveProperty("tenant_id");
   });
 
   it("selects only matching providers and environments, applies defaults, detaches, and keeps selectors", async () => {
@@ -136,7 +148,9 @@ describe("observability profiles", () => {
     expect(screen.queryByLabelText("Profile tenant ID")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
     await screen.findByText("Observability profile saved.");
-    expect(JSON.parse(calls.find(c => c.init?.method === "PUT")!.init!.body as string)).not.toHaveProperty("token");
+    const updated = JSON.parse(calls.find(c => c.init?.method === "PUT")!.init!.body as string);
+    expect(updated).not.toHaveProperty("token");
+    expect(updated.tenant_id).toBe("tenant");
   });
 
   it("handles non-Error failures and recovers", async () => {
