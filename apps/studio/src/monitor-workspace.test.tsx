@@ -193,6 +193,50 @@ it("retains task, filters and scroll across layouts and focuses logs around an e
   );
 });
 
+it("skips log clocks while typing and updates inspected rows on refresh", async () => {
+  vi.mocked(api.fetchServiceLogs).mockResolvedValueOnce(logs("Failure\nFirst trace"));
+  mount("/?layout=logs");
+  const summary = await screen.findByRole("button", { name: "Failure" });
+  fireEvent.click(summary);
+  expect(summary).toHaveAttribute("aria-expanded", "true");
+
+  const clock = vi.spyOn(Date.prototype, "toLocaleTimeString");
+  try {
+    fireEvent.change(screen.getByLabelText("Search monitor logs"), {
+      target: { value: "draft" },
+    });
+    expect(clock).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+  }
+  expect(api.fetchServiceLogs).toHaveBeenCalledTimes(1);
+  expect(screen.getByLabelText("Selected log details")).toHaveTextContent("First trace");
+
+  vi.mocked(api.fetchServiceLogs).mockResolvedValueOnce(logs("Failure\nNew trace"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  const refreshed = await screen.findByRole("button", { name: "Failure", expanded: false });
+  fireEvent.click(refreshed);
+  expect(screen.getByLabelText("Selected log details")).toHaveTextContent("New trace");
+  fireEvent.click(refreshed);
+  expect(screen.queryByLabelText("Selected log details")).not.toBeInTheDocument();
+});
+
+it("clears rows and selection when a submitted log search is denied", async () => {
+  vi.mocked(api.fetchServiceLogs)
+    .mockResolvedValueOnce(logs("Failure\nFirst trace"))
+    .mockRejectedValueOnce(Object.assign(new Error("Access denied"), { status: 403 }));
+  mount("/?layout=logs");
+  fireEvent.click(await screen.findByRole("button", { name: "Failure" }));
+  fireEvent.change(screen.getByLabelText("Search monitor logs"), {
+    target: { value: "restricted" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  await screen.findByText(/Access denied/);
+  expect(screen.queryByText("Failure")).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Selected log details")).not.toBeInTheDocument();
+  expect(screen.queryByText(/No logs matched/)).not.toBeInTheDocument();
+});
+
 it("pages service tasks and switches scope without losing selected task", async () => {
   vi.mocked(api.searchTasks).mockImplementation(async (query) => ({
     count: 1,
