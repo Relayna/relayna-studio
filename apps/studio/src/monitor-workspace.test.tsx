@@ -518,6 +518,69 @@ it("handles corrupt preferences and terminal/active/rolling window boundaries", 
   expect(validCustomWindow("", "2026-10-02T08:00:00Z")).toBe(true);
 });
 
+const withMetrics: Partial<ServiceRecord> = {
+  metrics_config: {
+    provider: "prometheus",
+    base_url: "https://prom.test",
+    namespace: "prod",
+    service_selector_labels: {},
+    namespace_label: "namespace",
+    pod_label: "pod",
+    container_label: "container",
+    step_seconds: 30,
+    task_window_padding_seconds: 120,
+  },
+};
+
+it("displays zoned run bounds as local times and applies edits with sub-minute precision", async () => {
+  const from = "2026-10-02T09:31:08.123+02:00";
+  const to = "2026-10-02T07:32:44.456Z";
+  mount("/?" + new URLSearchParams({ monitor_window: "custom", monitor_from: from, monitor_to: to }));
+  await screen.findByText("Service log");
+  const start = screen.getByLabelText<HTMLInputElement>("Monitor from");
+  const end = screen.getByLabelText<HTMLInputElement>("Monitor to");
+  expect(new Date(start.value).getTime()).toBe(Date.parse(from));
+  expect(new Date(end.value).getTime()).toBe(Date.parse(to));
+  expect(start.validity.valid && end.validity.valid).toBe(true);
+  expect(api.fetchServiceLogs).toHaveBeenCalledWith("orders", expect.objectContaining({
+    from: new Date(from).toISOString(), to,
+  }));
+  const edited = end.value.replace("44.456", "54.789");
+  fireEvent.change(end, { target: { value: edited } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply range" }));
+  await waitFor(() => expect(api.fetchServiceLogs).toHaveBeenLastCalledWith("orders", expect.objectContaining({
+    from: new Date(from).toISOString(), to: "2026-10-02T07:32:54.789Z",
+  })));
+});
+
+it("leaves invalid custom range errors behind when switching to a rolling window", async () => {
+  mount("/?monitor_window=custom");
+  fireEvent.click(screen.getByRole("button", { name: "Apply range" }));
+  expect(screen.getByText(/Enter a valid range/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Monitor time window"), { target: { value: "1h" } });
+  await screen.findByText("Service log");
+  expect(screen.queryByText(/Enter a valid range/)).toBeNull();
+});
+
+it.each(["from", "to"])("plots reported metric bounds for a custom window with only %s", async bound => {
+  const from = "2026-10-02T07:31:00Z";
+  const to = "2026-10-02T07:33:00Z";
+  vi.mocked(api.fetchTaskMetrics).mockResolvedValue({
+    service_id: "orders", from, to, step_seconds: 30, approximate: true, warnings: [],
+    series: [{ metric: "cpu_usage", unit: "cores", labels: {}, points: [{ timestamp: event.timestamp!, value: 1 }] }],
+  });
+  mount(`/?layout=investigation&monitor_task=order-7842&monitor_window=custom&monitor_${bound}=${bound === "from" ? from : to}`, withMetrics);
+  expect(await screen.findByRole("img", { name: "Pod CPU in cores" })).toBeVisible();
+  expect(screen.getByText(/No memory samples/)).toBeVisible();
+});
+
+it("does not claim zero samples before a valid metrics read", async () => {
+  mount("/?layout=investigation&monitor_task=order-7842&monitor_window=custom", withMetrics);
+  await screen.findByRole("button", { name: /task failed/ });
+  expect(api.fetchTaskMetrics).not.toHaveBeenCalled();
+  expect(screen.queryByText(/No CPU samples/)).toBeNull();
+});
+
 it("renders CPU and memory in the selected event window, expands log details and handles clipboard feedback", async () => {
   vi.mocked(api.fetchTaskMetrics).mockResolvedValue({
     service_id: "orders",
@@ -555,19 +618,7 @@ it("renders CPU and memory in the selected event window, expands log details and
     configurable: true,
     value: { writeText: clipboard },
   });
-  mount("/?layout=investigation&monitor_task=order-7842", {
-    metrics_config: {
-      provider: "prometheus",
-      base_url: "https://prom.test",
-      namespace: "prod",
-      service_selector_labels: {},
-      namespace_label: "namespace",
-      pod_label: "pod",
-      container_label: "container",
-      step_seconds: 30,
-      task_window_padding_seconds: 120,
-    },
-  });
+  mount("/?layout=investigation&monitor_task=order-7842", withMetrics);
   fireEvent.click(await screen.findByRole("button", { name: /task failed/ }));
   expect(
     await screen.findByRole("img", {

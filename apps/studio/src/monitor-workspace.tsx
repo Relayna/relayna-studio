@@ -95,6 +95,14 @@ export function WorkspaceNavigation({
   );
 }
 
+function localDraft(value: string) {
+  if (!/(?:Z|[+-]\d\d:\d\d)$/i.test(value)) return value;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+    .toISOString().slice(0, -1);
+}
+
 export function MonitorWorkspace({
   service,
   initialTaskId = "",
@@ -154,8 +162,8 @@ export function MonitorWorkspace({
   const selectedTime = taskScope && Number.isFinite(Date.parse(eventParam)) ? eventParam : "";
   const customFrom = params.get("monitor_from") || "";
   const customTo = params.get("monitor_to") || "";
-  const [fromDraft, setFromDraft] = useState(customFrom);
-  const [toDraft, setToDraft] = useState(customTo);
+  const [fromDraft, setFromDraft] = useState(() => localDraft(customFrom));
+  const [toDraft, setToDraft] = useState(() => localDraft(customTo));
   const [rangeError, setRangeError] = useState("");
 
   function updateParams(values: Record<string, string | null>, replace = true) {
@@ -188,9 +196,14 @@ export function MonitorWorkspace({
     setQueryDraft(keyword);
   }, [keyword]);
   useEffect(() => {
-    setFromDraft(customFrom);
-    setToDraft(customTo);
-  }, [customFrom, customTo]);
+    setFromDraft(localDraft(customFrom));
+  }, [customFrom]);
+  useEffect(() => {
+    setToDraft(localDraft(customTo));
+  }, [customTo]);
+  useEffect(() => {
+    setRangeError("");
+  }, [windowMode, customFrom, customTo]);
   useEffect(() => {
     if (!active || !preferences.refresh) return;
     const timer = window.setInterval(() => {
@@ -364,6 +377,8 @@ export function MonitorWorkspace({
       }),
     JSON.stringify([service.service_id, "metrics", service.metrics_config]),
   );
+  const metricFrom = windowBounds.from || metrics.data?.from || "";
+  const metricTo = windowBounds.to || metrics.data?.to || "";
   // Slow providers must finish before the next automatic refresh starts.
   readsPending.current =
     (Boolean(selectedTaskId) && details.loading) ||
@@ -451,14 +466,17 @@ export function MonitorWorkspace({
   }
   function applyRange(event: FormEvent) {
     event.preventDefault();
-    if (!validCustomWindow(fromDraft, toDraft)) {
+    // Keep unchanged instants exact, including ambiguous local times at DST fallback.
+    const from = fromDraft && fromDraft === localDraft(customFrom) ? customFrom : fromDraft;
+    const to = toDraft && toDraft === localDraft(customTo) ? customTo : toDraft;
+    if (!validCustomWindow(from, to)) {
       setRangeError("Enter a valid range with From before To.");
       return;
     }
     setRangeError("");
     updateParams({
-      monitor_from: fromDraft,
-      monitor_to: toDraft,
+      monitor_from: from,
+      monitor_to: to,
       monitor_event: null,
     });
   }
@@ -614,6 +632,7 @@ export function MonitorWorkspace({
             From
             <input
               type="datetime-local"
+              step="0.001"
               aria-label="Monitor from"
               value={fromDraft}
               onChange={(event) => setFromDraft(event.target.value)}
@@ -623,6 +642,7 @@ export function MonitorWorkspace({
             To
             <input
               type="datetime-local"
+              step="0.001"
               aria-label="Monitor to"
               value={toDraft}
               onChange={(event) => setToDraft(event.target.value)}
@@ -632,7 +652,7 @@ export function MonitorWorkspace({
           <span>{timeZone}</span>
         </form>
       )}
-      {(rangeError || !customValid) && (
+      {windowMode === "custom" && (rangeError || !customValid) && (
         <NoticeBanner tone="error">
           {rangeError || "Choose and apply a valid custom range."}
         </NoticeBanner>
@@ -967,10 +987,9 @@ export function MonitorWorkspace({
               <section className="monitor-metrics" key={metric}>
                 <header>
                   <h2>Pod {metric === "cpu_usage" ? "CPU" : "memory"}</h2>
-                  <span>
-                    {formatTimestamp(windowBounds.from)} –{" "}
-                    {formatTimestamp(windowBounds.to)}
-                  </span>
+                  {metricFrom && metricTo && (
+                    <span>{formatTimestamp(metricFrom)} – {formatTimestamp(metricTo)}</span>
+                  )}
                 </header>
                 {!service.metrics_config ? (
                   <p>No metrics provider configured.</p>
@@ -980,12 +999,12 @@ export function MonitorWorkspace({
                   </NoticeBanner>
                 ) : metrics.loading ? (
                   <p role="status">Loading metrics…</p>
-                ) : (
+                ) : metrics.data && (
                   <MonitorResourceChart
                     metric={metric}
-                    series={metrics.data?.series || []}
-                    from={windowBounds.from}
-                    to={windowBounds.to}
+                    series={metrics.data.series}
+                    from={metricFrom}
+                    to={metricTo}
                     selectedTime={selectedTime}
                   />
                 )}
