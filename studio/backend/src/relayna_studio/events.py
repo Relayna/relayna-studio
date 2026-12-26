@@ -445,10 +445,10 @@ class StudioEventIngestService:
         for envelope in events:
             try:
                 service = await self.registry_service.get_service(envelope.service_id)
+                inserted = await self.event_store.insert_event(envelope)
             except ServiceNotFoundError:
                 response.invalid += 1
                 continue
-            inserted = await self.event_store.insert_event(envelope)
             if inserted:
                 if self.search_indexer is not None:
                     await self.search_indexer.upsert_task_document(

@@ -314,6 +314,30 @@ async def test_spooltail_evidence_survives_projection_restart(database: StudioDa
 
 
 @pytest.mark.asyncio
+async def test_ingest_rejects_service_deleted_after_lookup(database, redis, monkeypatch):
+    from relayna_studio.events import StudioEventIngestService
+
+    registry = PostgresServiceRegistryStore(database)
+    await registry.create(service_record())
+    service = ServiceRegistryService(store=registry)
+    store = PostgresStudioEventStore(database, redis)
+    lookup = service.get_service
+
+    async def delete_after_lookup(service_id):
+        record = await lookup(service_id)
+        await registry.delete(service_id)
+        return record
+
+    monkeypatch.setattr(service, "get_service", delete_after_lookup)
+    async with AsyncClient() as client:
+        result = await StudioEventIngestService(service, store, client).ingest_events([event_envelope()])
+    assert (result.invalid, result.inserted, result.duplicate) == (1, 0, 0)
+    async with database.sessions() as session:
+        for table in (events, task_projections, outbox):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
+
+
+@pytest.mark.asyncio
 async def test_event_transactional_projection_dedupe_queries_retention_and_outbox(
     database: StudioDatabase, redis: Redis
 ) -> None:

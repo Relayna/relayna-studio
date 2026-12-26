@@ -960,11 +960,15 @@ class PostgresStudioEventStore:
                 )
                 service_row = (
                     await session.execute(
-                        select(services.c.name, services.c.environment).where(
-                            services.c.service_id == envelope.service_id
-                        )
+                        # The FK lock permits a soft delete. Keep the active binding
+                        # stable until its task projection and outbox commit.
+                        select(services.c.name, services.c.environment)
+                        .where(services.c.service_id == envelope.service_id, services.c.deleted_at.is_(None))
+                        .with_for_update(read=True)
                     )
-                ).one()
+                ).one_or_none()
+                if service_row is None:
+                    raise ServiceNotFoundError(f"Service '{envelope.service_id}' was not found.")
                 await _upsert_task_projection(
                     session,
                     normalized,
