@@ -101,6 +101,53 @@ describe("Recovery Center", () => {
     await screen.findByText(/This plan is pinned to staging/);
     expect(screen.queryByRole("button", { name: "Review next batch" })).toBeNull();
   });
+  it("pauses hidden list polls and refreshes the same scope immediately on return", async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      const view = mount("/recovery?environment=staging");
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(api.fetchRecoveryPlans).not.toHaveBeenCalled();
+
+      hidden.mockReturnValue(false);
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(api.fetchRecoveryPlans).toHaveBeenCalledExactlyOnceWith("staging", 0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(api.fetchRecoveryPlans).toHaveBeenCalledTimes(2);
+
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(api.fetchRecoveryPlans).toHaveBeenCalledTimes(2);
+      view.unmount();
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(api.fetchRecoveryPlans).toHaveBeenCalledTimes(2);
+    } finally { hidden.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it("keeps one slow plan read in flight and reports a failed refresh on return", async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      let finish!: (value: RecoveryPlan) => void;
+      vi.mocked(api.fetchRecoveryPlan).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      mount("/recovery/plan-1");
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+      expect(api.fetchRecoveryPlan).toHaveBeenCalledTimes(1);
+      await act(async () => { finish(plan); });
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(api.fetchRecoveryPlan).toHaveBeenCalledTimes(1);
+      vi.mocked(api.fetchRecoveryPlan).mockRejectedValueOnce(new Error("Offline"));
+      hidden.mockReturnValue(false);
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(screen.getByText(/Displayed progress may be stale/)).toBeInTheDocument();
+      expect(api.controlRecoveryPlan).not.toHaveBeenCalled();
+    } finally { hidden.mockRestore(); vi.useRealTimers(); }
+  });
+
   it("holds the reviewed version across a concurrent operator update", async () => {
     vi.useFakeTimers();
     try {
