@@ -18,7 +18,7 @@ from relayna.observability import (
     normalize_status_feed_event,
 )
 
-from .events import StudioEventEnvelope, StudioEventStore
+from .events import RedisStudioEventStore, StudioEventEnvelope, StudioEventStore
 from .registry import OutboundUrlPolicyError, ServiceRecord, StudioOutboundUrlPolicy
 
 _LOG = logging.getLogger(__name__)
@@ -195,12 +195,15 @@ class _SpooltailEvidence:
             event = _observation(task_id, "gateway", "usage", row.request_id, row.created_at.isoformat(), usage)
             current_gateway_events[event.event_id] = event.payload
             evidence.append(event)
-        for event in evidence:
-            await self.event_store.insert_event(
-                StudioEventEnvelope(
-                    service_id=service.service_id, ingest_method=StudioEventIngestMethod.PULL, event=event
-                )
-            )
+        envelopes = (
+            StudioEventEnvelope(service_id=service.service_id, ingest_method=StudioEventIngestMethod.PULL, event=event)
+            for event in evidence
+        )
+        if len(evidence) > 1 and isinstance(self.event_store, RedisStudioEventStore):
+            await self.event_store._replay_task_evidence(envelopes)
+        else:
+            for envelope in envelopes:
+                await self.event_store.insert_event(envelope)
         saved = await self.event_store.list_task_events(service.service_id, task_id, limit=400)
         components = [
             event.model_dump(mode="json") for event in reversed(saved.items) if event.component in {"gateway", "cell"}
