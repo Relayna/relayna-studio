@@ -379,16 +379,21 @@ def _gateway_service_name_fingerprint(value: str) -> str:
 
 
 def _gateway_unique_service_names(records: list[ServiceRecord]) -> dict[str, str]:
-    base_names = {record.service_id: _gateway_safe_service_name(record.service_id) or "service" for record in records}
-    name_counts = Counter(base_names.values())
-    return {
-        service_id: (
-            base_name
-            if name_counts[base_name] == 1 and _gateway_safe_service_name(service_id)
-            else f"{base_name}-{_gateway_service_name_fingerprint(service_id)}"
-        )
-        for service_id, base_name in base_names.items()
-    }
+    slugs = {record.service_id: _gateway_safe_service_name(record.service_id) for record in records}
+    counts = Counter(slug or "service" for slug in slugs.values())
+    # Reserve unambiguous slugs first, even when they look like generated names.
+    names = {key: slug for key, slug in slugs.items() if slug and counts[slug] == 1}
+    used = set(names.values())
+    for service_id in sorted(slugs.keys() - names.keys()):
+        candidate = f"{slugs[service_id] or 'service'}-{_gateway_service_name_fingerprint(service_id)}"
+        name = candidate
+        suffix = 2
+        while name in used:
+            name = f"{candidate}-{suffix}"
+            suffix += 1
+        names[service_id] = name
+        used.add(name)
+    return names
 
 
 def _gateway_service_status(record: ServiceRecord) -> str:
