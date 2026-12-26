@@ -12,12 +12,13 @@ const api = vi.hoisted(() => ({
   retryFailedTask: vi.fn(),
 }));
 vi.mock("../api", () => api);
+const auth = { isAdmin: true, user: { email: "admin@example.test" } };
 vi.mock("../auth-context", () => ({
-  useStudioAuth: () => ({ isAdmin: true, user: { email: "admin@example.test" } }),
+  useStudioAuth: () => auth,
 }));
 vi.mock("../services-context", () => ({
   useStudioServices: () => ({
-    services: [],
+    services: [{ service_id: "payments", environment: "prod", status: "healthy" }],
     servicesById: new Map([["payments", {
       environment: "prod",
       capabilities: { supported_routes: ["failed_tasks.investigate", "failed_tasks.retry", "failed_tasks.delete"] },
@@ -32,15 +33,16 @@ function failure(id: string) {
   };
 }
 
-function mount() {
+function mount(path = "/failed-tasks") {
   vi.spyOn(window, "confirm").mockReturnValue(true);
-  render(<MemoryRouter><FailedTasksPage /></MemoryRouter>);
+  return render(<MemoryRouter initialEntries={[path]}><FailedTasksPage /></MemoryRouter>);
 }
 
 const view = () => screen.findAllByRole("button", { name: /^View/ });
 const apply = () => fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
 
 afterEach(() => {
+  auth.isAdmin = true;
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -78,6 +80,40 @@ describe("Failed task identity", () => {
       expect(second).toHaveFocus();
       expect(second).toHaveAttribute("aria-pressed", "false");
     }
+  });
+
+  it("skips email settings for readonly users and distinguishes previews from complete payloads", async () => {
+    auth.isAdmin = false;
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A")] });
+    api.fetchFailedTaskDetail.mockResolvedValueOnce({ ...failure("A"), input_preview: { truncated: true } });
+    mount();
+    fireEvent.click((await view())[0]);
+    await screen.findByRole("heading", { name: "Payload preview" });
+    expect(screen.getByRole("button", { name: "Copy Payload" })).toBeDisabled();
+    expect(screen.queryByLabelText("Recover A")).not.toBeInTheDocument();
+    expect(api.fetchFailedTaskEmailSettings).not.toHaveBeenCalled();
+  });
+
+  it("caps global reads at the server limit", async () => {
+    api.fetchFailedTasks.mockResolvedValue({ items: [failure("A")] });
+    mount();
+    await view();
+    fireEvent.change(screen.getByLabelText("Page size"), { target: { value: "9999" } });
+    apply();
+    await view();
+    expect(api.fetchFailedTasks).toHaveBeenLastCalledWith(expect.objectContaining({ limit: "200" }));
+  });
+
+  it("advances scoped pagination by one row for a negative page size", async () => {
+    api.fetchFailedTasks.mockResolvedValue({ items: [failure("A"), failure("B")] });
+    mount("/failed-tasks?environment=prod");
+    await view();
+    fireEvent.change(screen.getByLabelText("Page size"), { target: { value: "-1" } });
+    apply();
+    await screen.findByLabelText("Select A");
+    expect(screen.queryByLabelText("Select B")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load Next Page" }));
+    await screen.findByLabelText("Select B");
   });
 
   it("counts collapsed criteria and only offers bulk actions for a selection", async () => {

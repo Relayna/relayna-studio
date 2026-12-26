@@ -25,6 +25,7 @@ import {
   formatTimestamp,
   inputStyle,
   mutedTextStyle,
+  parseLimit,
   primaryButtonStyle,
   secondaryButtonStyle,
 } from "../ui";
@@ -111,9 +112,12 @@ function FailedTaskList({ environment }: { environment: string }) {
   useEffect(() => {
     if (environment && services.loading) return;
     void load(appliedQuery.current);
-    void loadEmailSettings();
     return () => { listVersion.current++; detailVersion.current++; };
   }, [environment, environment ? services.loading : false]);
+
+  useEffect(() => {
+    if (isAdmin) void loadEmailSettings();
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!selected) return;
@@ -173,11 +177,12 @@ function FailedTaskList({ environment }: { environment: string }) {
     setLoading(true);
     setError(null);
     try {
+      const limit = parseLimit(nextQuery.limit, 50);
       const ids = services.services.filter((service) => service.status !== "disabled" && service.environment === environment && (!nextQuery.service_id || service.service_id === nextQuery.service_id)).map((service) => service.service_id);
-      const payload = environment ? await scopedResults(ids, nextQuery.cursor, Number(nextQuery.limit) || 50, (serviceId, cursor) => {
+      const payload = environment ? await scopedResults(ids, nextQuery.cursor, limit, (serviceId, cursor) => {
         if (version !== listVersion.current) return Promise.resolve({ items: [] });
         return fetchFailedTasks({ ...nextQuery, service_id: serviceId, cursor, limit: "50" });
-      }, (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks(nextQuery);
+      }, (item) => `${item.failed_at || ""}|${item.failure_id}`) : await fetchFailedTasks({ ...nextQuery, limit: String(limit) });
       if (version !== listVersion.current) return;
       const visible = payload.items.filter((item) => !environment || services.servicesById.get(item.service_id)?.environment === environment);
       setReadErrors((payload.errors || []).map((item) => `${item.service_id || "Service"}: ${item.detail}`));
@@ -285,7 +290,6 @@ function FailedTaskList({ environment }: { environment: string }) {
     if (!window.confirm(`Retry ${selected.failure_id} on ${selected.service_name || selected.service_id} (${services.servicesById.get(selected.service_id)?.environment || "unknown environment"})? Target queue: ${retryTargetQueue || selected.queue_name}. ${parsedOverride === undefined ? "Use retained payload." : "Replace payload with the JSON override."}`)) {
       return;
     }
-    setError(null);
     try {
       await retryFailedTask(selected.service_id, selected.failure_id, {
         target_queue: retryTargetQueue || selected.queue_name,
@@ -348,9 +352,8 @@ function FailedTaskList({ environment }: { environment: string }) {
     }
   }
 
-  function submitEmailBatchWait(event: FormEvent<HTMLFormElement>) {
+  function submitEmailBatchWait(event: FormEvent<HTMLFormElement>, max: number) {
     event.preventDefault();
-    const max = emailSettings?.max_batch_wait_seconds ?? 604800;
     const parsed = Number.parseInt(emailBatchWaitSeconds || "0", 10);
     const nextValue = Math.max(0, Math.min(max, Number.isFinite(parsed) ? parsed : 0));
     setEmailBatchWaitSeconds(String(nextValue));
@@ -478,7 +481,7 @@ function FailedTaskList({ environment }: { environment: string }) {
               }
             >
               <div className="studio-action-row">
-                <button type="button" style={secondaryButtonStyle} onClick={() => void copySelected(selected.body)}>
+                <button type="button" style={secondaryButtonStyle} disabled={selected.body == null} onClick={() => void copySelected(selected.body)}>
                   <StudioIcon name="copy" />
                   Copy Payload
                 </button>
@@ -520,7 +523,12 @@ function FailedTaskList({ environment }: { environment: string }) {
                 </p>
               ) : null}
               <div className="studio-detail-grid">
-                <section><h3>Payload</h3><InlineCodeBox label="Payload" value={JSON.stringify(selected.input_preview ?? selected.body ?? null, null, 2)} minHeight={160} /></section>
+                <section>
+                  <h3>{selected.input_preview != null ? "Payload preview" : "Payload"}</h3>
+                  {selected.input_preview != null || selected.body != null ? (
+                    <InlineCodeBox label={selected.input_preview != null ? "Payload preview" : "Payload"} value={JSON.stringify(selected.input_preview ?? selected.body, null, 2)} minHeight={160} />
+                  ) : <p>Payload unavailable.</p>}
+                </section>
                 <section><h3>Error and traceback</h3><InlineCodeBox label="Error and traceback" value={selected.traceback || selected.error_message || ""} minHeight={160} /></section>
                 <section><h3>Captured logs</h3><InlineCodeBox label="Captured logs" value={JSON.stringify(selected.last_logs || [], null, 2)} minHeight={160} /></section>
                 <section><h3>Metadata</h3><InlineCodeBox label="Metadata" value={JSON.stringify(selected.metadata || {}, null, 2)} minHeight={160} /></section>
@@ -548,7 +556,7 @@ function FailedTaskList({ environment }: { environment: string }) {
               </span>
               <span className="studio-inline-meta">Wait: {formatBatchWait(emailSettings.batch_wait_seconds)}</span>
             </div>
-            <form onSubmit={submitEmailBatchWait} className="studio-form-grid studio-form-grid--triple">
+            <form onSubmit={(event) => submitEmailBatchWait(event, emailSettings.max_batch_wait_seconds)} className="studio-form-grid studio-form-grid--triple">
               <input
                 type="range"
                 min={0}
