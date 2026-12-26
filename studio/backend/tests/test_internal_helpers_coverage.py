@@ -1432,8 +1432,9 @@ def test_trace_span_matching_parent_edge_and_federation_alias_edges() -> None:
         kind="SPAN_KIND_PRODUCER",
         attributes={"task_id": "task"},
     )
-    assert traces._best_node_for_span(nodes, consumer, fallback_task_id="task").id == "attempt"
-    assert traces._best_node_for_span(nodes, producer, fallback_task_id="task").id == "message"
+    index = traces._SpanNodeIndex(nodes)
+    assert index.match(consumer, fallback_task_id="task").id == "attempt"
+    assert index.match(producer, fallback_task_id="task").id == "message"
     edges = [traces.StudioTracePathEdge(id="existing", source="attempt", target="message", kind="span_child")]
     child = producer.model_copy(update={"parent_span_id": "missing"})
     traces._attach_spans(

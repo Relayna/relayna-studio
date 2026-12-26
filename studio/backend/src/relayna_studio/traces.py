@@ -733,6 +733,10 @@ def _attach_spans(
     spans: list[StudioTraceSpan],
     task_id: str,
 ) -> None:
+    if not spans:
+        return
+
+    index = _SpanNodeIndex(nodes)
     span_node_ids: dict[tuple[str, str], str] = {}
     for span in spans:
         evidence = StudioTracePathEvidence(
@@ -742,7 +746,7 @@ def _attach_spans(
             timestamp=span.start_time,
             payload=span.model_dump(mode="json"),
         )
-        target = _best_node_for_span(nodes, span, fallback_task_id=task_id)
+        target = index.match(span, fallback_task_id=task_id)
         if target is None:
             node_id = f"span:{span.trace_id}:{span.span_id}"
             target = StudioTracePathNode(
@@ -760,6 +764,7 @@ def _attach_spans(
                 duration_ms=span.duration_ms,
             )
             nodes.append(target)
+            index.add(target)
             nodes_by_id[node_id] = target
         target.evidence.append(evidence)
         target.trace_id = target.trace_id or span.trace_id
@@ -843,37 +848,50 @@ def _best_node_for_dlq(nodes: list[StudioTracePathNode], item: Mapping[str, Any]
     return candidates[0] if candidates else None
 
 
-def _best_node_for_span(
-    nodes: list[StudioTracePathNode],
-    span: StudioTraceSpan,
-    *,
-    fallback_task_id: str,
-) -> StudioTracePathNode | None:
-    span_task_id = _span_task_id(span) or fallback_task_id
-    queue_name = _span_queue_name(span)
-    stage = _span_stage(span)
-    candidates = [node for node in nodes if node.task_id == span_task_id]
-    if stage:
-        if "consumer" in span.name.lower() or span.kind == "SPAN_KIND_CONSUMER":
-            stage_node = _first_node(candidates, kind="stage_attempt", stage=stage)
-            if stage_node is not None:
-                return stage_node
-        stage_node = _first_node(candidates, stage=stage)
-        if stage_node is not None:
-            return stage_node
-    if queue_name:
-        queue_node = _first_node(candidates, queue_name=queue_name)
-        if queue_node is not None:
-            return queue_node
-    if "consumer" in span.name.lower() or span.kind == "SPAN_KIND_CONSUMER":
-        attempt = _first_node(candidates, kind="task_attempt") or _first_node(candidates, kind="stage_attempt")
-        if attempt is not None:
-            return attempt
-    if "publish" in span.name.lower() or span.kind == "SPAN_KIND_PRODUCER":
-        message = _first_node(candidates, kind="workflow_message")
-        if message is not None:
-            return message
-    return None
+class _SpanNodeIndex:
+    """Keep the first matching node in encounter order, including nodes created by earlier spans."""
+
+    def __init__(self, nodes: list[StudioTracePathNode]) -> None:
+        self.by_stage: dict[tuple[str, str], StudioTracePathNode] = {}
+        self.stage_attempts: dict[tuple[str, str], StudioTracePathNode] = {}
+        self.by_queue: dict[tuple[str, str], StudioTracePathNode] = {}
+        self.by_kind: dict[tuple[str, str], StudioTracePathNode] = {}
+        for node in nodes:
+            self.add(node)
+
+    def add(self, node: StudioTracePathNode) -> None:
+        task_id = node.task_id
+        if task_id is None:
+            return
+        if node.stage:
+            self.by_stage.setdefault((task_id, node.stage), node)
+            if node.kind == "stage_attempt":
+                self.stage_attempts.setdefault((task_id, node.stage), node)
+        if node.queue_name:
+            self.by_queue.setdefault((task_id, node.queue_name), node)
+        if node.kind in ("task_attempt", "stage_attempt", "workflow_message"):
+            self.by_kind.setdefault((task_id, node.kind), node)
+
+    def match(self, span: StudioTraceSpan, *, fallback_task_id: str) -> StudioTracePathNode | None:
+        task_id = _span_task_id(span) or fallback_task_id
+        stage = _span_stage(span)
+        queue_name = _span_queue_name(span)
+        name = span.name.lower()
+        consumer = "consumer" in name or span.kind == "SPAN_KIND_CONSUMER"
+        if stage:
+            if consumer and (attempt := self.stage_attempts.get((task_id, stage))) is not None:
+                return attempt
+            if (node := self.by_stage.get((task_id, stage))) is not None:
+                return node
+        if queue_name and (node := self.by_queue.get((task_id, queue_name))) is not None:
+            return node
+        if consumer:
+            attempt = self.by_kind.get((task_id, "task_attempt")) or self.by_kind.get((task_id, "stage_attempt"))
+            if attempt is not None:
+                return attempt
+        if "publish" in name or span.kind == "SPAN_KIND_PRODUCER":
+            return self.by_kind.get((task_id, "workflow_message"))
+        return None
 
 
 def _trace_path_summary(

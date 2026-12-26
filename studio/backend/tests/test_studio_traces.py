@@ -427,6 +427,68 @@ def test_trace_path_builder_covers_workflow_stage_span() -> None:
     assert any(item.source == "span" for item in stage_node.evidence)
 
 
+def test_span_matches_preserve_first_node_and_consumer_precedence() -> None:
+    stage = {"stage": "work", "queue_name": "jobs"}
+    nodes = [
+        {"id": "other", "task_id": "other", "kind": "stage_attempt", "annotations": stage},
+        {"id": "message", "kind": "workflow_message", "annotations": stage},
+        {"id": "z-first", "kind": "stage_attempt", "annotations": stage},
+        {"id": "a-next", "kind": "stage_attempt", "annotations": stage},
+        {"id": "attempt", "kind": "task_attempt"},
+    ]
+    spans = [
+        StudioTraceSpan(trace_id="t", span_id="1", name="work", attributes=stage),
+        StudioTraceSpan(trace_id="t", span_id="2", name="job.Consumer", attributes=stage),
+        StudioTraceSpan(trace_id="t", span_id="3", name="run", kind="SPAN_KIND_CONSUMER", attributes=stage),
+        StudioTraceSpan(trace_id="t", span_id="4", name="consumer", attributes={"queue_name": "jobs"}),
+        StudioTraceSpan(trace_id="t", span_id="5", name="consumer"),
+        StudioTraceSpan(trace_id="t", span_id="6", name="job.Publish"),
+        StudioTraceSpan(trace_id="t", span_id="7", name="send", kind="SPAN_KIND_PRODUCER"),
+    ]
+    response = _build_trace_path_response(
+        service=make_record(),
+        task_id="task",
+        detail_payload={"execution_graph": {"nodes": nodes}},
+        trace_response=StudioTraceResponse(service_id="payments-api", task_id="task", spans=spans),
+        event_items=[],
+        warnings=[],
+    )
+    assert {node.id: [e.source_id for e in node.evidence if e.source == "span"] for node in response.nodes} == {
+        "other": [],
+        "message": ["1", "4", "6", "7"],
+        "z-first": ["2", "3"],
+        "a-next": [],
+        "attempt": ["5"],
+    }
+
+
+def test_later_spans_match_appended_nodes_only_within_their_task_without_a_graph() -> None:
+    spans = [
+        StudioTraceSpan(trace_id="t", span_id="1", name="fetch", attributes={"stage": "work", "queue_name": "jobs"}),
+        StudioTraceSpan(trace_id="t", span_id="2", name="fetch", attributes={"task_id": "other", "queue_name": "jobs"}),
+        StudioTraceSpan(trace_id="t", span_id="3", name="run", attributes={"stage": "work"}),
+        StudioTraceSpan(trace_id="t", span_id="4", name="run", attributes={"queue_name": "jobs"}),
+        StudioTraceSpan(trace_id="t", span_id="5", name="child", parent_span_id="4"),
+    ]
+    response = _build_trace_path_response(
+        service=make_record(),
+        task_id="task",
+        detail_payload={},
+        trace_response=StudioTraceResponse(service_id="payments-api", task_id="task", spans=spans),
+        event_items=[],
+        warnings=[],
+    )
+    assert {node.id: [e.source_id for e in node.evidence] for node in response.nodes} == {
+        "task:task": ["task"],
+        "span:t:1": ["1", "3", "4"],
+        "span:t:2": ["2"],
+        "span:t:5": ["5"],
+    }
+    assert [(edge.source, edge.target, edge.kind) for edge in response.edges] == [
+        ("span:t:1", "span:t:5", "span_child")
+    ]
+
+
 def test_trace_path_builder_attaches_dead_letter_event_to_created_dlq_node() -> None:
     response = _build_trace_path_response(
         service=make_record(trace_config=None),
