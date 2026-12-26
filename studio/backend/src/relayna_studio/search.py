@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from .identity import _task_detail_path
 from .logs import (
     StudioLogConfigError,
     StudioLogListResponse,
@@ -490,6 +491,7 @@ class StudioSearchService(StudioSearchIndexer):
     async def upsert_task_document(self, service: ServiceRecord, event: StudioControlPlaneEvent) -> None:
         document_id = _task_document_id(service.service_id, event.task_id)
         existing = await self.store.get_task_document(document_id)
+        detail_path = _task_detail_path(service.service_id, event.task_id)
         current = existing or StudioTaskSearchDocument(
             service_id=service.service_id,
             service_name=service.name,
@@ -503,7 +505,7 @@ class StudioSearchService(StudioSearchIndexer):
             latest_event_type=event.event_type,
             latest_event_at=event.timestamp,
             latest_ingested_at=event.ingested_at,
-            detail_path=f"/studio/tasks/{service.service_id}/{event.task_id}",
+            detail_path=detail_path,
         )
         status_value = _normalize_optional_string(event.payload.get("status"))
         stage_value = _normalize_optional_string(event.payload.get("stage"))
@@ -528,7 +530,7 @@ class StudioSearchService(StudioSearchIndexer):
                 "latest_event_type": latest_event_type,
                 "latest_event_at": latest_event_at,
                 "latest_ingested_at": _later_iso(current.latest_ingested_at, event.ingested_at),
-                "detail_path": f"/studio/tasks/{service.service_id}/{event.task_id}",
+                "detail_path": detail_path,
                 "expires_at": _isoformat(_utcnow() + timedelta(seconds=max(60, self.task_index_ttl_seconds))),
             }
         )
@@ -587,6 +589,9 @@ class StudioSearchService(StudioSearchIndexer):
             fallback_items = await self._search_task_logs(query)
             if fallback_items:
                 page, next_cursor = _paginate_task_documents(fallback_items, limit=query.limit, cursor=query.cursor)
+        # Older projections may still contain unescaped links.
+        for document in page:
+            document.detail_path = _task_detail_path(document.service_id, document.task_id)
         return StudioTaskSearchResponse(count=len(page), items=page, next_cursor=next_cursor)
 
     async def search_services(self, query: StudioServiceSearchQuery) -> StudioServiceSearchResponse:
@@ -725,7 +730,7 @@ class StudioSearchService(StudioSearchIndexer):
                         last_seen_at=timestamp,
                         latest_event_type="loki.log",
                         latest_event_at=timestamp,
-                        detail_path=f"/studio/tasks/{service.service_id}/{task_id}",
+                        detail_path=_task_detail_path(service.service_id, task_id),
                         source="loki_fallback",
                     )
                     continue
@@ -789,7 +794,7 @@ class StudioSearchService(StudioSearchIndexer):
             for document_id, existing in documents.items():
                 if existing.service_id != service.service_id or existing.document_id != document_id:
                     continue
-                detail_path = f"/studio/tasks/{service.service_id}/{existing.task_id}"
+                detail_path = _task_detail_path(service.service_id, existing.task_id)
                 if (
                     existing.service_name == service.name
                     and existing.environment == service.environment

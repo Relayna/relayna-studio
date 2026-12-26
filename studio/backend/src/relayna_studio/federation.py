@@ -41,6 +41,7 @@ from .identity import (
     StudioTaskJoin,
     StudioTaskPointer,
     StudioTaskRef,
+    _task_detail_path,
     build_task_pointer,
     build_task_ref,
 )
@@ -637,7 +638,7 @@ class StudioFederationService:
                             service_name=service.name,
                             environment=service.environment,
                             latest_status=latest_status,
-                            detail_path=f"/studio/tasks/{service.service_id}/{resolved_task_id}",
+                            detail_path=_task_detail_path(service.service_id, resolved_task_id),
                         ),
                     ),
                     None,
@@ -1786,6 +1787,7 @@ def create_federation_router(
             return exc.to_response()
         return JSONResponse(payload)
 
+    @router.get(f"{prefix}/tasks/detail", response_model=StudioTaskDetailResponse)
     @router.get(f"{prefix}/tasks/{{service_id}}/{{task_id}}", response_model=StudioTaskDetailResponse)
     async def task_detail(
         service_id: str,
@@ -1812,7 +1814,8 @@ def _latest_history_event(events: list[Any]) -> dict[str, Any]:
 
 
 def _quote_path_segment(value: str) -> str:
-    return quote(value.strip(), safe="")
+    segment = quote(value.strip(), safe="")
+    return segment.replace(".", "%2E") if segment in {".", ".."} else segment
 
 
 def _normalize_string(value: Any) -> str | None:
