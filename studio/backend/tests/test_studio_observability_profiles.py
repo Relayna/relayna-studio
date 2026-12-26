@@ -13,6 +13,7 @@ import pytest_asyncio
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from postgres_reset import reset_database
 from pydantic import ValidationError
 from relayna_studio._observability_profiles import (
     _PREFIX,
@@ -24,7 +25,7 @@ from relayna_studio._observability_profiles import (
     _url,
 )
 from relayna_studio._provider_availability import _provider_key
-from relayna_studio.database import PostgresServiceRegistryStore, StudioDatabase, audit_log, metadata, operator_settings
+from relayna_studio.database import PostgresServiceRegistryStore, StudioDatabase, audit_log, operator_settings
 from relayna_studio.logs import LokiLogProvider, StudioLogProviderError, StudioLogQuery, StudioLogQueryService
 from relayna_studio.metrics import (
     PrometheusMetricsProvider,
@@ -48,7 +49,7 @@ from relayna_studio.traces import (
     TempoTraceProvider,
     create_studio_traces_router,
 )
-from sqlalchemy import event, select, text
+from sqlalchemy import event, select
 
 POLICY = StudioOutboundUrlPolicy(allowed_hosts=[".internal"])
 MODELS = {"loki": LokiLogConfig, "prometheus": PrometheusMetricsConfig, "tempo": TempoTraceConfig}
@@ -303,14 +304,7 @@ async def profile_database():
         pytest.skip("Requires disposable PostgreSQL via RELAYNA_STUDIO_TEST_DATABASE_URL")
     database = StudioDatabase(url, pool_size=4, pool_max_overflow=4)
     await database.check_schema()
-    async with database.engine.begin() as connection:
-        await connection.execute(
-            text(
-                "TRUNCATE "
-                + ", ".join('"' + t.name + '"' for t in reversed(metadata.sorted_tables))
-                + " RESTART IDENTITY CASCADE"
-            )
-        )
+    await reset_database(database)
     yield database
     await database.dispose()
 
