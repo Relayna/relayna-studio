@@ -1,10 +1,11 @@
 /// <reference lib="es2022.intl" />
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type { interactionHistory } from "./task-history";
 import { inputStyle } from "./ui";
 
 type ComparisonProps = Pick<ReturnType<typeof interactionHistory>, "snapshots" | "versions">;
+type Snapshot = ComparisonProps["snapshots"][number];
 
 function lineage(id: number, versions: Map<number, ComparisonProps["versions"][number]>) {
   const path = [];
@@ -92,6 +93,25 @@ function differences(before: string, after: string) {
   return { removed, added, coarse };
 }
 
+function RevisionDiff({ before, after }: { before: Snapshot; after: Snapshot }) {
+  const diff = useMemo(() => differences(before.text, after.text), [before.text, after.text]);
+  return (
+    <>
+      {diff.coarse && <p className="studio-inline-meta">Large edit. Highlighted from the first difference to the last.</p>}
+      <div className="conversation-compare">
+        <div>
+          <strong>Content {before.id}</strong>
+          <div className="conversation-text" dir="auto">{diff.removed}</div>
+        </div>
+        <div>
+          <strong>Content {after.id}</strong>
+          <div className="conversation-text" dir="auto">{diff.added}</div>
+        </div>
+      </div>
+    </>
+  );
+}
+
 export function ContentComparison({ snapshots, versions }: ComparisonProps) {
   const [from, setFrom] = useState<number>();
   const [to, setTo] = useState<number>();
@@ -109,7 +129,6 @@ export function ContentComparison({ snapshots, versions }: ComparisonProps) {
   const after = snapshots.find((item) => item.id === to) ?? latest;
   const before = snapshots.find((item) => item.id === (from ?? after.parent) && item !== after) ??
     snapshots.find((item) => item !== after)!;
-  const diff = before.text === after.text ? null : differences(before.text, after.text);
   return (
     <details>
       <summary>Compare content revisions ({snapshots.length})</summary>
@@ -135,21 +154,9 @@ export function ContentComparison({ snapshots, versions }: ComparisonProps) {
           <div className="studio-inline-meta">Lineage · {lineage(after.id, byId)}</div>
         </div>
       </div>
-      {diff ? (
-        <>
-          {diff.coarse && <p className="studio-inline-meta">Large edit. Highlighted from the first difference to the last.</p>}
-          <div className="conversation-compare">
-            <div>
-              <strong>Content {before.id}</strong>
-              <div className="conversation-text" dir="auto">{diff.removed}</div>
-            </div>
-            <div>
-              <strong>Content {after.id}</strong>
-              <div className="conversation-text" dir="auto">{diff.added}</div>
-            </div>
-          </div>
-        </>
-      ) : <><p>Identical text</p><div className="conversation-text" dir="auto">{after.text}</div></>}
+      {before.text === after.text ? (
+        <><p>Identical text</p><div className="conversation-text" dir="auto">{after.text}</div></>
+      ) : <RevisionDiff before={before} after={after} />}
     </details>
   );
 }
