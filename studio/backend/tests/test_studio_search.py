@@ -18,6 +18,7 @@ from relayna_studio import (
     LokiLogProvider,
     RedisServiceRegistryStore,
     RedisStudioEventStore,
+    ServiceRecord,
     ServiceRegistryService,
     StudioLogEntry,
     StudioLogListResponse,
@@ -38,6 +39,7 @@ from relayna_studio.search import (
     _later_iso,
     create_studio_search_router,
 )
+from test_studio_logs import make_log_config as _make_log_config
 
 from relayna.observability import RelaynaServiceEvent, ServiceEventSourceKind, StudioEventIngestMethod
 
@@ -58,10 +60,6 @@ class FakeTaskLogQueryService:
         if error is not None:
             raise error
         return self.responses.get(service_id, StudioLogListResponse(count=0, items=[]))
-
-
-class TrackingAsyncClient(httpx.AsyncClient):
-    pass
 
 
 class FakePipeline:
@@ -165,40 +163,14 @@ class FakeRedis:
         return None
 
 
-def _make_log_config() -> LokiLogConfig:
-    return LokiLogConfig(
-        provider="loki",
-        base_url="https://loki.example.test",
-        service_selector_labels={"app": "payments-api", "namespace": "prod"},
-        source_label="component",
-        task_id_label="task_id",
-        correlation_id_label="correlation_id",
-        level_label="level",
-    )
-
-
-def _make_body_task_log_config() -> LokiLogConfig:
+def _make_body_task_log_config(*, correlation_id_label: str | None = "correlation_id") -> LokiLogConfig:
     return LokiLogConfig(
         provider="loki",
         base_url="https://loki.example.test",
         service_selector_labels={"service": "payments-api", "namespace": "prod"},
         source_label="app",
         task_id_label=None,
-        correlation_id_label="correlation_id",
-        level_label="level",
-        task_match_mode="contains",
-        task_match_template="{task_id}",
-    )
-
-
-def _make_body_only_task_log_config() -> LokiLogConfig:
-    return LokiLogConfig(
-        provider="loki",
-        base_url="https://loki.example.test",
-        service_selector_labels={"service": "payments-api", "namespace": "prod"},
-        source_label="app",
-        task_id_label=None,
-        correlation_id_label=None,
+        correlation_id_label=correlation_id_label,
         level_label="level",
         task_match_mode="contains",
         task_match_template="{task_id}",
@@ -237,150 +209,109 @@ async def _create_service(
     )
 
 
-def _install_service(app, service_id: str, *, name: str = "Payments API") -> None:
-    runtime = get_studio_runtime(app)
-    asyncio.run(_create_service(runtime.registry_service, service_id, name=name))
+@pytest.mark.asyncio
+async def test_loki_fallback_text_filter_matches_task_id_without_task_label() -> None:
+    observed_query: dict[str, str] = {}
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed_query["query"] = request.url.params["query"]
+        return httpx.Response(200, json={"status": "success", "data": {"resultType": "streams", "result": []}})
 
-def test_loki_fallback_text_filter_matches_task_id_without_task_label() -> None:
-    async def scenario() -> None:
-        observed_query: dict[str, str] = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            observed_query["query"] = request.url.params["query"]
-            return httpx.Response(
-                200,
-                json={
-                    "status": "success",
-                    "data": {
-                        "resultType": "streams",
-                        "result": [
-                            {
-                                "stream": {"namespace": "prod", "service": "payments-api", "app": "worker"},
-                                "values": [
-                                    [
-                                        "1712797201000000000",
-                                        '{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}',
-                                    ]
-                                ],
-                            }
-                        ],
-                    },
-                },
-            )
-
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        await _create_service(registry, "payments-api", log_config=_make_unlabeled_default_task_log_config())
-        service = await registry.get_service("payments-api")
-        assert service.log_config is not None
-        provider = LokiLogProvider(http_client=TrackingAsyncClient(transport=httpx.MockTransport(handler), timeout=5.0))
-
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    await _create_service(registry, "payments-api", log_config=_make_unlabeled_default_task_log_config())
+    service = await registry.get_service("payments-api")
+    assert service.log_config is not None
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=5.0) as client:
+        provider = LokiLogProvider(http_client=client)
         await provider.query_logs(
             service=service,
             config=service.log_config,
             query=StudioLogQuery(task_id="task-123", query="task-123", limit=10),
         )
 
-        assert observed_query["query"] == '{namespace="prod",service="payments-api"} |= "task-123"'
-
-    asyncio.run(scenario())
+    assert observed_query["query"] == '{namespace="prod",service="payments-api"} |= "task-123"'
 
 
-def test_search_service_indexes_events_and_filters_tasks() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        event_store = RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20)
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=event_store,
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-        )
-        registry.set_search_indexer(search_service)
-        ingest_service = StudioEventIngestService(
-            registry_service=registry,
-            event_store=event_store,
-            http_client=httpx.AsyncClient(),
-            search_indexer=search_service,
-        )
-        await _create_service(registry, "payments-api")
-        await _create_service(registry, "billing-api", name="Billing API")
+@pytest.mark.asyncio
+async def test_search_service_indexes_events_and_filters_tasks() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    event_store = RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20)
+    search_service = StudioSearchService(
+        registry_service=registry,
+        event_store=event_store,
+        store=RedisStudioSearchStore(redis, prefix="studio:search"),
+        task_index_ttl_seconds=600,
+    )
+    registry.set_search_indexer(search_service)
+    ingest_service = StudioEventIngestService(
+        registry_service=registry,
+        event_store=event_store,
+        http_client=httpx.AsyncClient(),
+        search_indexer=search_service,
+    )
+    await _create_service(registry, "payments-api")
+    await _create_service(registry, "billing-api", name="Billing API")
 
-        response = await ingest_service.ingest_events(
-            [
-                StudioEventEnvelope(
-                    service_id="payments-api",
-                    ingest_method=StudioEventIngestMethod.PULL,
-                    event=RelaynaServiceEvent(
-                        cursor="evt-1",
-                        task_id="task-123",
-                        event_type="status.processing",
-                        source_kind=ServiceEventSourceKind.STATUS,
-                        component="status",
-                        timestamp="2026-04-10T02:00:00Z",
-                        event_id="evt-1",
-                        correlation_id="corr-123",
-                        payload={"status": "processing", "stage": "authorize"},
-                    ),
+    response = await ingest_service.ingest_events(
+        [
+            StudioEventEnvelope(
+                service_id="payments-api",
+                ingest_method=StudioEventIngestMethod.PULL,
+                event=RelaynaServiceEvent(
+                    cursor="evt-1",
+                    task_id="task-123",
+                    event_type="status.processing",
+                    source_kind=ServiceEventSourceKind.STATUS,
+                    component="status",
+                    timestamp="2026-04-10T02:00:00Z",
+                    event_id="evt-1",
+                    correlation_id="corr-123",
+                    payload={"status": "processing", "stage": "authorize"},
                 ),
-                StudioEventEnvelope(
-                    service_id="billing-api",
-                    ingest_method=StudioEventIngestMethod.PULL,
-                    event=RelaynaServiceEvent(
-                        cursor="evt-2",
-                        task_id="task-999",
-                        event_type="status.completed",
-                        source_kind=ServiceEventSourceKind.STATUS,
-                        component="status",
-                        timestamp="2026-04-10T03:00:00Z",
-                        event_id="evt-2",
-                        payload={"status": "completed"},
-                    ),
+            ),
+            StudioEventEnvelope(
+                service_id="billing-api",
+                ingest_method=StudioEventIngestMethod.PULL,
+                event=RelaynaServiceEvent(
+                    cursor="evt-2",
+                    task_id="task-999",
+                    event_type="status.completed",
+                    source_kind=ServiceEventSourceKind.STATUS,
+                    component="status",
+                    timestamp="2026-04-10T03:00:00Z",
+                    event_id="evt-2",
+                    payload={"status": "completed"},
                 ),
-            ]
-        )
+            ),
+        ]
+    )
 
-        assert response.model_dump() == {"inserted": 2, "duplicate": 0, "invalid": 0}
+    assert response.model_dump() == {"inserted": 2, "duplicate": 0, "invalid": 0}
 
-        redis.get_calls = 0
-        redis.mget_calls.clear()
-        task_results = await search_service.search_tasks(
-            StudioTaskSearchQuery(task_id="task-123", status="processing", stage="authorize")
-        )
-        assert task_results.count == 1
-        assert task_results.items[0].service_id == "payments-api"
-        assert task_results.items[0].correlation_id == "corr-123"
+    redis.get_calls = 0
+    redis.mget_calls.clear()
+    task_results = await search_service.search_tasks(
+        StudioTaskSearchQuery(task_id="task-123", status="processing", stage="authorize")
+    )
+    assert task_results.count == 1
+    assert task_results.items[0].service_id == "payments-api"
+    assert task_results.items[0].correlation_id == "corr-123"
 
-        service_results = await search_service.search_services(StudioServiceSearchQuery(query="pay"))
-        assert service_results.count == 1
-        assert service_results.items[0].service_id == "payments-api"
-        assert "name" in service_results.items[0].matched_fields
-        assert redis.get_calls == 0
-        assert len(redis.mget_calls) == 2
-        assert sorted(len(keys) for keys in redis.mget_calls) == [1, 1]
+    service_results = await search_service.search_services(StudioServiceSearchQuery(query="pay"))
+    assert service_results.count == 1
+    assert service_results.items[0].service_id == "payments-api"
+    assert "name" in service_results.items[0].matched_fields
+    assert redis.get_calls == 0
+    assert sorted(len(keys) for keys in redis.mget_calls) == [1, 1]
 
-        class StoreProxy:
-            def __init__(self, target: RedisStudioSearchStore) -> None:
-                self.target = target
+    loaded_tasks = await search_service._load_task_documents({task_results.items[0].document_id, "missing"})
+    loaded_services = await search_service.store.get_service_documents(["payments-api", "missing"])
+    assert [document.task_id for document in loaded_tasks] == ["task-123"]
+    assert list(loaded_services) == ["payments-api"]
 
-            def __getattr__(self, name: str) -> object:
-                return getattr(self.target, name)
-
-        fallback_search = StudioSearchService(
-            registry_service=registry,
-            event_store=event_store,
-            store=StoreProxy(search_service.store),  # type: ignore[arg-type]
-        )
-        fallback_tasks = await fallback_search._load_task_documents({task_results.items[0].document_id, "missing"})
-        fallback_services = await fallback_search.store.get_service_documents(["payments-api", "missing"])
-        assert [document.task_id for document in fallback_tasks] == ["task-123"]
-        assert list(fallback_services) == ["payments-api"]
-
-        await ingest_service.http_client.aclose()
-
-    asyncio.run(scenario())
+    await ingest_service.http_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -436,252 +367,228 @@ async def test_refresh_only_repairs_stale_tasks_owned_by_the_service_with_a_basi
     store.set_task_document.assert_awaited_once_with(latest.model_copy(update={"environment": record.environment}))
 
 
-def test_search_service_prunes_expired_tasks_and_cascades_service_delete() -> None:
-    async def scenario() -> None:
-        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        search_store = RedisStudioSearchStore(redis, prefix="studio:search")
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=search_store,
-            task_index_ttl_seconds=600,
-        )
-        registry.set_search_indexer(search_service)
-        await _create_service(registry, "payments-api")
+async def _upsert_completed_task(
+    search: StudioSearchService,
+    service: ServiceRecord,
+    *,
+    task_id: str,
+    event_id: str,
+    timestamp: str,
+) -> None:
+    await search.upsert_task_document(
+        service,
+        StudioControlPlaneEvent(
+            service_id=service.service_id,
+            ingest_method=StudioEventIngestMethod.PULL,
+            ingested_at=timestamp,
+            dedupe_key=event_id,
+            task_id=task_id,
+            event_type="status.completed",
+            source_kind=ServiceEventSourceKind.STATUS,
+            component="status",
+            timestamp=timestamp,
+            event_id=event_id,
+            payload={"status": "completed"},
+        ),
+    )
 
-        service = await registry.get_service("payments-api")
-        await search_service.upsert_task_document(
-            service,
-            StudioControlPlaneEvent(
-                service_id="payments-api",
-                ingest_method=StudioEventIngestMethod.PULL,
-                ingested_at="2026-04-10T01:00:00Z",
-                dedupe_key="evt-1",
+
+@pytest.mark.asyncio
+async def test_search_service_prunes_expired_tasks_and_cascades_service_delete() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    search_store = RedisStudioSearchStore(redis, prefix="studio:search")
+    search_service = StudioSearchService(
+        registry_service=registry,
+        event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
+        store=search_store,
+        task_index_ttl_seconds=600,
+    )
+    registry.set_search_indexer(search_service)
+    await _create_service(registry, "payments-api")
+
+    service = await registry.get_service("payments-api")
+    await _upsert_completed_task(
+        search_service, service, task_id="task-123", event_id="evt-1", timestamp="2026-04-10T01:00:00Z"
+    )
+    document_ids = await search_store.list_task_document_ids()
+    assert len(document_ids) == 1
+    document = await search_store.get_task_document(next(iter(document_ids)))
+    assert document is not None
+    await search_store.set_task_document(document.model_copy(update={"expires_at": "2026-04-10T01:00:01Z"}))
+    assert await search_service.prune_expired_task_documents() == 1
+    assert (await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))).count == 0
+
+    await _upsert_completed_task(
+        search_service, service, task_id="task-456", event_id="evt-2", timestamp="2026-04-10T02:00:00Z"
+    )
+    await registry.delete_service("payments-api")
+    assert (await search_service.search_services(StudioServiceSearchQuery(query="pay"))).count == 0
+    assert (await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-456"))).count == 0
+
+
+@pytest.mark.asyncio
+async def test_search_service_backfills_from_retained_events_when_index_is_empty() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    event_store = RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20)
+    await _create_service(registry, "payments-api")
+    inserted = await event_store.insert_event(
+        StudioEventEnvelope(
+            service_id="payments-api",
+            ingest_method=StudioEventIngestMethod.PULL,
+            event=RelaynaServiceEvent(
+                cursor="evt-1",
                 task_id="task-123",
                 event_type="status.completed",
                 source_kind=ServiceEventSourceKind.STATUS,
                 component="status",
-                timestamp="2026-04-10T01:00:00Z",
-                event_id="evt-1",
-                payload={"status": "completed"},
-            ),
-        )
-        document_ids = await search_store.list_task_document_ids()
-        assert len(document_ids) == 1
-        document = await search_store.get_task_document(next(iter(document_ids)))
-        assert document is not None
-        await search_store.set_task_document(document.model_copy(update={"expires_at": "2026-04-10T01:00:01Z"}))
-        assert await search_service.prune_expired_task_documents() == 1
-        assert (await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))).count == 0
-
-        await search_service.upsert_task_document(
-            service,
-            StudioControlPlaneEvent(
-                service_id="payments-api",
-                ingest_method=StudioEventIngestMethod.PULL,
-                ingested_at="2026-04-10T02:00:00Z",
-                dedupe_key="evt-2",
-                task_id="task-456",
-                event_type="status.completed",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
                 timestamp="2026-04-10T02:00:00Z",
-                event_id="evt-2",
-                payload={"status": "completed"},
+                event_id="evt-1",
+                correlation_id="corr-123",
+                payload={"status": "completed", "stage": "settled"},
             ),
         )
-        await registry.delete_service("payments-api")
-        assert (await search_service.search_services(StudioServiceSearchQuery(query="pay"))).count == 0
-        assert (await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-456"))).count == 0
+    )
+    assert inserted is True
 
-    asyncio.run(scenario())
+    search_service = StudioSearchService(
+        registry_service=registry,
+        event_store=event_store,
+        store=RedisStudioSearchStore(redis, prefix="studio:search"),
+        task_index_ttl_seconds=600,
+    )
+    await search_service.initialize()
+
+    results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+    assert results.count == 1
+    assert results.items[0].correlation_id == "corr-123"
+    assert results.items[0].stage == "settled"
 
 
-def test_search_service_backfills_from_retained_events_when_index_is_empty() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        event_store = RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20)
-        await _create_service(registry, "payments-api")
-        inserted = await event_store.insert_event(
-            StudioEventEnvelope(
-                service_id="payments-api",
-                ingest_method=StudioEventIngestMethod.PULL,
-                event=RelaynaServiceEvent(
-                    cursor="evt-1",
-                    task_id="task-123",
-                    event_type="status.completed",
-                    source_kind=ServiceEventSourceKind.STATUS,
-                    component="status",
-                    timestamp="2026-04-10T02:00:00Z",
-                    event_id="evt-1",
-                    correlation_id="corr-123",
-                    payload={"status": "completed", "stage": "settled"},
-                ),
+def _payment_log_entry(
+    message: str, *, task_id: str | None = None, correlation_id: str | None = None
+) -> StudioLogEntry:
+    return StudioLogEntry(
+        service_id="payments-api",
+        task_id=task_id,
+        correlation_id=correlation_id,
+        timestamp="2026-04-09T11:00:00Z",
+        level="info",
+        source="worker",
+        message=message,
+    )
+
+
+def _make_loki_search_service(
+    redis: FakeRedis,
+    registry: ServiceRegistryService,
+    log_query_service: FakeTaskLogQueryService,
+    *,
+    store: RedisStudioSearchStore | None = None,
+) -> StudioSearchService:
+    return StudioSearchService(
+        registry_service=registry,
+        event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
+        store=store if store is not None else RedisStudioSearchStore(redis, prefix="studio:search"),
+        task_index_ttl_seconds=600,
+        log_query_service=log_query_service,
+    )
+
+
+@pytest.mark.asyncio
+async def test_task_search_falls_back_to_loki_metadata_for_task_id_when_index_is_empty() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    search_store = RedisStudioSearchStore(redis, prefix="studio:search")
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "payments-api": StudioLogListResponse(
+                count=2,
+                items=[
+                    _payment_log_entry("task running", task_id="task-123", correlation_id="corr-123"),
+                    StudioLogEntry(
+                        service_id="payments-api",
+                        task_id="task-123",
+                        correlation_id="corr-123",
+                        timestamp="2026-04-09T10:00:00Z",
+                        level="info",
+                        source="worker",
+                        message="task accepted",
+                    ),
+                ],
             )
-        )
-        assert inserted is True
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service, store=search_store)
+    await _create_service(registry, "payments-api", log_config=_make_log_config())
 
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=event_store,
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-        )
-        await search_service.initialize()
+    results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
-        assert results.count == 1
-        assert results.items[0].correlation_id == "corr-123"
-        assert results.items[0].stage == "settled"
-
-    asyncio.run(scenario())
-
-
-def test_task_search_falls_back_to_loki_metadata_for_task_id_when_index_is_empty() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        search_store = RedisStudioSearchStore(redis, prefix="studio:search")
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=2,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            task_id="task-123",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task running",
-                        ),
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            task_id="task-123",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T10:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task accepted",
-                        ),
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=search_store,
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_log_config())
-
-        results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
-
-        assert results.count == 1
-        item = results.items[0]
-        assert item.service_id == "payments-api"
-        assert item.service_name == "Payments API"
-        assert item.task_id == "task-123"
-        assert item.correlation_id == "corr-123"
-        assert item.first_seen_at == "2026-04-09T10:00:00Z"
-        assert item.last_seen_at == "2026-04-09T11:00:00Z"
-        assert item.latest_event_type == "loki.log"
-        assert item.latest_event_at == "2026-04-09T11:00:00Z"
-        assert item.detail_path == "/studio/tasks/payments-api/task-123"
-        assert item.source == "loki_fallback"
-        assert await search_store.list_task_document_ids() == set()
-        assert log_query_service.calls[0][0] == "payments-api"
-        assert log_query_service.calls[0][1].task_id == "task-123"
-
-    asyncio.run(scenario())
+    assert results.count == 1
+    item = results.items[0]
+    assert item.service_id == "payments-api"
+    assert item.service_name == "Payments API"
+    assert item.task_id == "task-123"
+    assert item.correlation_id == "corr-123"
+    assert item.first_seen_at == "2026-04-09T10:00:00Z"
+    assert item.last_seen_at == "2026-04-09T11:00:00Z"
+    assert item.latest_event_type == "loki.log"
+    assert item.latest_event_at == "2026-04-09T11:00:00Z"
+    assert item.detail_path == "/studio/tasks/payments-api/task-123"
+    assert item.source == "loki_fallback"
+    assert await search_store.list_task_document_ids() == set()
+    assert log_query_service.calls[0][0] == "payments-api"
+    assert log_query_service.calls[0][1].task_id == "task-123"
 
 
-def test_task_search_falls_back_to_loki_metadata_for_correlation_id_when_task_label_is_available() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            task_id="task-123",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task running",
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_log_config())
+@pytest.mark.asyncio
+async def test_task_search_falls_back_to_loki_metadata_for_correlation_id_when_task_label_is_available() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "payments-api": StudioLogListResponse(
+                count=1,
+                items=[_payment_log_entry("task running", task_id="task-123", correlation_id="corr-123")],
+            )
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_log_config())
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123"))
+    results = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123"))
 
-        assert results.count == 1
-        assert results.items[0].task_id == "task-123"
-        assert results.items[0].correlation_id == "corr-123"
-        assert results.items[0].source == "loki_fallback"
-        assert log_query_service.calls[0][1].task_id is None
-        assert log_query_service.calls[0][1].correlation_id == "corr-123"
-
-    asyncio.run(scenario())
+    assert results.count == 1
+    assert results.items[0].task_id == "task-123"
+    assert results.items[0].correlation_id == "corr-123"
+    assert results.items[0].source == "loki_fallback"
+    assert log_query_service.calls[0][1].task_id is None
+    assert log_query_service.calls[0][1].correlation_id == "corr-123"
 
 
-def test_task_search_falls_back_to_loki_json_body_for_task_id_when_task_label_is_absent() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message='{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}',
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_body_task_log_config())
+@pytest.mark.asyncio
+async def test_task_search_falls_back_to_loki_json_body_for_task_id_when_task_label_is_absent() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "payments-api": StudioLogListResponse(
+                count=1,
+                items=[_payment_log_entry('{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}')],
+            )
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_body_task_log_config())
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+    results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
 
-        assert results.count == 1
-        assert results.items[0].task_id == "task-123"
-        assert results.items[0].correlation_id == "corr-123"
-        assert results.items[0].source == "loki_fallback"
-        assert log_query_service.calls[0][1].task_id == "task-123"
-
-    asyncio.run(scenario())
+    assert results.count == 1
+    assert results.items[0].task_id == "task-123"
+    assert results.items[0].correlation_id == "corr-123"
+    assert results.items[0].source == "loki_fallback"
+    assert log_query_service.calls[0][1].task_id == "task-123"
 
 
 @pytest.mark.asyncio
@@ -713,243 +620,145 @@ async def test_loki_task_fallback_requires_consistent_structured_ids(label, mess
     assert [item.task_id for item in results.items] == (["task-123"] if matches else [])
 
 
-def test_task_search_adds_text_filter_when_task_label_is_absent_and_match_mode_is_default() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message='{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}',
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_unlabeled_default_task_log_config())
+@pytest.mark.asyncio
+async def test_task_search_adds_text_filter_when_task_label_is_absent_and_match_mode_is_default() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "payments-api": StudioLogListResponse(
+                count=1,
+                items=[_payment_log_entry('{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}')],
+            )
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_unlabeled_default_task_log_config())
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+    results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
 
-        assert results.count == 1
-        assert results.items[0].task_id == "task-123"
-        assert results.items[0].correlation_id == "corr-123"
-        assert results.items[0].source == "loki_fallback"
-        assert log_query_service.calls[0][1].task_id == "task-123"
-        assert log_query_service.calls[0][1].query == "task-123"
-
-    asyncio.run(scenario())
+    assert results.count == 1
+    assert results.items[0].task_id == "task-123"
+    assert results.items[0].correlation_id == "corr-123"
+    assert results.items[0].source == "loki_fallback"
+    assert log_query_service.calls[0][1].task_id == "task-123"
+    assert log_query_service.calls[0][1].query == "task-123"
 
 
-def test_task_search_falls_back_to_loki_json_body_for_correlation_id_when_task_label_is_absent() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message='{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}',
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_body_task_log_config())
+@pytest.mark.asyncio
+async def test_task_search_falls_back_to_loki_json_body_for_correlation_id_when_task_label_is_absent() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "payments-api": StudioLogListResponse(
+                count=1,
+                items=[
+                    _payment_log_entry(
+                        '{"event":"task running","task_id":"task-123","correlation_id":"corr-123"}',
+                        correlation_id="corr-123",
+                    )
+                ],
+            )
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_body_task_log_config())
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123"))
+    results = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123"))
 
-        assert results.count == 1
-        assert results.items[0].task_id == "task-123"
-        assert results.items[0].correlation_id == "corr-123"
-        assert results.items[0].source == "loki_fallback"
-        assert log_query_service.calls[0][1].task_id is None
-        assert log_query_service.calls[0][1].correlation_id == "corr-123"
-
-    asyncio.run(scenario())
+    assert results.count == 1
+    assert results.items[0].task_id == "task-123"
+    assert results.items[0].correlation_id == "corr-123"
+    assert results.items[0].source == "loki_fallback"
+    assert log_query_service.calls[0][1].task_id is None
+    assert log_query_service.calls[0][1].correlation_id == "corr-123"
 
 
-def test_task_search_loki_json_body_rejects_correlation_mismatch_when_label_is_absent() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message='{"event":"task running","task_id":"task-123","correlation_id":"other-corr"}',
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_body_only_task_log_config())
+@pytest.mark.asyncio
+async def test_task_search_loki_json_body_rejects_correlation_mismatch_when_label_is_absent() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "payments-api": StudioLogListResponse(
+                count=1,
+                items=[
+                    _payment_log_entry('{"event":"task running","task_id":"task-123","correlation_id":"other-corr"}')
+                ],
+            )
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_body_task_log_config(correlation_id_label=None))
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123"))
+    results = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123"))
 
-        assert results.count == 0
-        assert log_query_service.calls[0][1].correlation_id == "corr-123"
-
-    asyncio.run(scenario())
+    assert results.count == 0
+    assert log_query_service.calls[0][1].correlation_id == "corr-123"
 
 
-def test_task_search_loki_fallback_paginates_with_next_cursor() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "billing-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="billing-api",
-                            task_id="task-456",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T12:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task completed",
-                        )
-                    ],
-                ),
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            task_id="task-123",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task running",
-                        )
-                    ],
-                ),
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "billing-api", name="Billing API", log_config=_make_log_config())
-        await _create_service(registry, "payments-api", log_config=_make_log_config())
-
-        first_page = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123", limit=1))
-        second_page = await search_service.search_tasks(
-            StudioTaskSearchQuery(correlation_id="corr-123", limit=1, cursor=first_page.next_cursor)
-        )
-
-        assert [item.service_id for item in first_page.items] == ["billing-api"]
-        assert first_page.next_cursor is not None
-        assert [item.service_id for item in second_page.items] == ["payments-api"]
-        assert second_page.next_cursor is None
-        assert len(log_query_service.calls) == 4
-
-    asyncio.run(scenario())
-
-
-def test_task_search_skips_loki_fallback_when_redis_returns_a_match() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        search_store = RedisStudioSearchStore(redis, prefix="studio:search")
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            task_id="task-123",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task running",
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=search_store,
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        registry.set_search_indexer(search_service)
-        await _create_service(registry, "payments-api", log_config=_make_log_config())
-        service = await registry.get_service("payments-api")
-        await search_service.upsert_task_document(
-            service,
-            StudioControlPlaneEvent(
-                service_id="payments-api",
-                ingest_method=StudioEventIngestMethod.PULL,
-                ingested_at="2026-04-10T01:00:00Z",
-                dedupe_key="evt-1",
-                task_id="task-123",
-                event_type="status.completed",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-10T01:00:00Z",
-                event_id="evt-1",
-                payload={"status": "completed"},
+@pytest.mark.asyncio
+async def test_task_search_loki_fallback_paginates_with_next_cursor() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(
+        responses={
+            "billing-api": StudioLogListResponse(
+                count=1,
+                items=[
+                    StudioLogEntry(
+                        service_id="billing-api",
+                        task_id="task-456",
+                        correlation_id="corr-123",
+                        timestamp="2026-04-09T12:00:00Z",
+                        level="info",
+                        source="worker",
+                        message="task completed",
+                    )
+                ],
             ),
-        )
+            "payments-api": StudioLogListResponse(
+                count=1,
+                items=[_payment_log_entry("task running", task_id="task-123", correlation_id="corr-123")],
+            ),
+        }
+    )
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "billing-api", name="Billing API", log_config=_make_log_config())
+    await _create_service(registry, "payments-api", log_config=_make_log_config())
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+    first_page = await search_service.search_tasks(StudioTaskSearchQuery(correlation_id="corr-123", limit=1))
+    second_page = await search_service.search_tasks(
+        StudioTaskSearchQuery(correlation_id="corr-123", limit=1, cursor=first_page.next_cursor)
+    )
 
-        assert results.count == 1
-        assert results.items[0].source is None
-        assert log_query_service.calls == []
+    assert [item.service_id for item in first_page.items] == ["billing-api"]
+    assert first_page.next_cursor is not None
+    assert [item.service_id for item in second_page.items] == ["payments-api"]
+    assert second_page.next_cursor is None
+    assert len(log_query_service.calls) == 4
 
-    asyncio.run(scenario())
+
+@pytest.mark.asyncio
+async def test_task_search_skips_loki_fallback_when_redis_returns_a_match() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    search_store = RedisStudioSearchStore(redis, prefix="studio:search")
+    log_query_service = FakeTaskLogQueryService()
+    search_service = _make_loki_search_service(redis, registry, log_query_service, store=search_store)
+    registry.set_search_indexer(search_service)
+    await _create_service(registry, "payments-api", log_config=_make_log_config())
+    service = await registry.get_service("payments-api")
+    await _upsert_completed_task(
+        search_service, service, task_id="task-123", event_id="evt-1", timestamp="2026-04-10T01:00:00Z"
+    )
+
+    results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+
+    assert results.count == 1
+    assert results.items[0].source is None
+    assert log_query_service.calls == []
 
 
 @pytest.mark.parametrize(
@@ -960,43 +769,18 @@ def test_task_search_skips_loki_fallback_when_redis_returns_a_match() -> None:
         StudioTaskSearchQuery(task_id="task-123", stage="authorize"),
     ],
 )
-def test_task_search_only_uses_loki_fallback_for_single_identifier_searches(query: StudioTaskSearchQuery) -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            responses={
-                "payments-api": StudioLogListResponse(
-                    count=1,
-                    items=[
-                        StudioLogEntry(
-                            service_id="payments-api",
-                            task_id="task-123",
-                            correlation_id="corr-123",
-                            timestamp="2026-04-09T11:00:00Z",
-                            level="info",
-                            source="worker",
-                            message="task running",
-                        )
-                    ],
-                )
-            }
-        )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
-        )
-        await _create_service(registry, "payments-api", log_config=_make_log_config())
+@pytest.mark.asyncio
+async def test_task_search_only_uses_loki_fallback_for_single_identifier_searches(query: StudioTaskSearchQuery) -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService()
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_log_config())
 
-        results = await search_service.search_tasks(query)
+    results = await search_service.search_tasks(query)
 
-        assert results.count == 0
-        assert log_query_service.calls == []
-
-    asyncio.run(scenario())
+    assert results.count == 0
+    assert log_query_service.calls == []
 
 
 @pytest.mark.asyncio
@@ -1020,133 +804,115 @@ async def test_scoped_loki_fallback_reads_only_requested_service_and_ignores_mis
     assert not any("studio:services" in key for batch in redis.mget_calls for key in batch)
 
 
-def test_task_search_loki_fallback_ignores_log_provider_errors() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        log_query_service = FakeTaskLogQueryService(
-            errors={"payments-api": StudioLogProviderError("Loki is unavailable.")}
+@pytest.mark.asyncio
+async def test_task_search_loki_fallback_ignores_log_provider_errors() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    log_query_service = FakeTaskLogQueryService(errors={"payments-api": StudioLogProviderError("Loki is unavailable.")})
+    search_service = _make_loki_search_service(redis, registry, log_query_service)
+    await _create_service(registry, "payments-api", log_config=_make_log_config())
+
+    results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+
+    assert results.count == 0
+    assert len(log_query_service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_task_search_document_ids_do_not_collide_on_colon_delimited_inputs() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    event_store = RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20)
+    search_store = RedisStudioSearchStore(redis, prefix="studio:search")
+    search_service = StudioSearchService(
+        registry_service=registry,
+        event_store=event_store,
+        store=search_store,
+        task_index_ttl_seconds=600,
+    )
+    registry.set_search_indexer(search_service)
+
+    await registry.create_service(
+        CreateServiceRequest(
+            service_id="svc:a",
+            name="Service A",
+            base_url="https://service-a.example.test",
+            environment="prod",
+            tags=["core", "billing"],
+            auth_mode="internal_network",
         )
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-            log_query_service=log_query_service,
+    )
+    await registry.create_service(
+        CreateServiceRequest(
+            service_id="svc",
+            name="Service B",
+            base_url="https://service-b.example.test",
+            environment="prod",
+            tags=["core", "billing"],
+            auth_mode="internal_network",
         )
-        await _create_service(registry, "payments-api", log_config=_make_log_config())
+    )
 
-        results = await search_service.search_tasks(StudioTaskSearchQuery(task_id="task-123"))
+    svc_a = await registry.get_service("svc:a")
+    svc_b = await registry.get_service("svc")
 
-        assert results.count == 0
-        assert len(log_query_service.calls) == 1
+    await search_service.upsert_task_document(
+        svc_a,
+        StudioControlPlaneEvent(
+            service_id="svc:a",
+            ingest_method=StudioEventIngestMethod.PULL,
+            ingested_at="2026-04-10T01:00:00Z",
+            dedupe_key="evt-1",
+            task_id="1",
+            event_type="status.processing",
+            source_kind=ServiceEventSourceKind.STATUS,
+            component="status",
+            timestamp="2026-04-10T01:00:00Z",
+            event_id="evt-1",
+            payload={"status": "processing"},
+        ),
+    )
+    await search_service.upsert_task_document(
+        svc_b,
+        StudioControlPlaneEvent(
+            service_id="svc",
+            ingest_method=StudioEventIngestMethod.PULL,
+            ingested_at="2026-04-10T02:00:00Z",
+            dedupe_key="evt-2",
+            task_id="a:1",
+            event_type="status.completed",
+            source_kind=ServiceEventSourceKind.STATUS,
+            component="status",
+            timestamp="2026-04-10T02:00:00Z",
+            event_id="evt-2",
+            payload={"status": "completed"},
+        ),
+    )
 
-    asyncio.run(scenario())
+    svc_a_results = await search_service.search_tasks(StudioTaskSearchQuery(service_id="svc:a"))
+    svc_b_results = await search_service.search_tasks(StudioTaskSearchQuery(service_id="svc"))
 
-
-def test_task_search_document_ids_do_not_collide_on_colon_delimited_inputs() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        event_store = RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20)
-        search_store = RedisStudioSearchStore(redis, prefix="studio:search")
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=event_store,
-            store=search_store,
-            task_index_ttl_seconds=600,
-        )
-        registry.set_search_indexer(search_service)
-
-        await registry.create_service(
-            CreateServiceRequest(
-                service_id="svc:a",
-                name="Service A",
-                base_url="https://service-a.example.test",
-                environment="prod",
-                tags=["core", "billing"],
-                auth_mode="internal_network",
-            )
-        )
-        await registry.create_service(
-            CreateServiceRequest(
-                service_id="svc",
-                name="Service B",
-                base_url="https://service-b.example.test",
-                environment="prod",
-                tags=["core", "billing"],
-                auth_mode="internal_network",
-            )
-        )
-
-        svc_a = await registry.get_service("svc:a")
-        svc_b = await registry.get_service("svc")
-
-        await search_service.upsert_task_document(
-            svc_a,
-            StudioControlPlaneEvent(
-                service_id="svc:a",
-                ingest_method=StudioEventIngestMethod.PULL,
-                ingested_at="2026-04-10T01:00:00Z",
-                dedupe_key="evt-1",
-                task_id="1",
-                event_type="status.processing",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-10T01:00:00Z",
-                event_id="evt-1",
-                payload={"status": "processing"},
-            ),
-        )
-        await search_service.upsert_task_document(
-            svc_b,
-            StudioControlPlaneEvent(
-                service_id="svc",
-                ingest_method=StudioEventIngestMethod.PULL,
-                ingested_at="2026-04-10T02:00:00Z",
-                dedupe_key="evt-2",
-                task_id="a:1",
-                event_type="status.completed",
-                source_kind=ServiceEventSourceKind.STATUS,
-                component="status",
-                timestamp="2026-04-10T02:00:00Z",
-                event_id="evt-2",
-                payload={"status": "completed"},
-            ),
-        )
-
-        svc_a_results = await search_service.search_tasks(StudioTaskSearchQuery(service_id="svc:a"))
-        svc_b_results = await search_service.search_tasks(StudioTaskSearchQuery(service_id="svc"))
-
-        assert svc_a_results.count == 1
-        assert svc_a_results.items[0].service_id == "svc:a"
-        assert svc_a_results.items[0].task_id == "1"
-        assert svc_b_results.count == 1
-        assert svc_b_results.items[0].service_id == "svc"
-        assert svc_b_results.items[0].task_id == "a:1"
-        assert len(await search_store.list_task_document_ids()) == 2
-
-    asyncio.run(scenario())
+    assert svc_a_results.count == 1
+    assert svc_a_results.items[0].service_id == "svc:a"
+    assert svc_a_results.items[0].task_id == "1"
+    assert svc_b_results.count == 1
+    assert svc_b_results.items[0].service_id == "svc"
+    assert svc_b_results.items[0].task_id == "a:1"
+    assert len(await search_store.list_task_document_ids()) == 2
 
 
-def test_task_search_requires_a_filter_or_time_range() -> None:
-    async def scenario() -> None:
-        redis = FakeRedis()
-        registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
-        search_service = StudioSearchService(
-            registry_service=registry,
-            event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
-            store=RedisStudioSearchStore(redis, prefix="studio:search"),
-            task_index_ttl_seconds=600,
-        )
-        try:
-            await search_service.search_tasks(StudioTaskSearchQuery())
-        except ValueError as exc:
-            assert "Provide at least one task search filter" in str(exc)
-        else:
-            raise AssertionError("Expected task search without filters to fail.")
-
-    asyncio.run(scenario())
+@pytest.mark.asyncio
+async def test_task_search_requires_a_filter_or_time_range() -> None:
+    redis = FakeRedis()
+    registry = ServiceRegistryService(store=RedisServiceRegistryStore(redis))
+    search_service = StudioSearchService(
+        registry_service=registry,
+        event_store=RedisStudioEventStore(redis, prefix="studio:events", ttl_seconds=60, history_maxlen=20),
+        store=RedisStudioSearchStore(redis, prefix="studio:search"),
+        task_index_ttl_seconds=600,
+    )
+    with pytest.raises(ValueError, match="Provide at least one task search filter"):
+        await search_service.search_tasks(StudioTaskSearchQuery())
 
 
 def test_create_studio_app_exposes_services_search_before_service_id_route(monkeypatch) -> None:
@@ -1162,7 +928,7 @@ def test_create_studio_app_exposes_services_search_before_service_id_route(monke
     )
 
     with TestClient(app) as client:
-        _install_service(app, "payments-api")
+        asyncio.run(_create_service(get_studio_runtime(app).registry_service, "payments-api"))
 
         response = client.get("/studio/services/search", params={"query": "pay"})
 
