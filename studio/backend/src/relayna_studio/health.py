@@ -310,11 +310,7 @@ class StudioHealthRefreshService:
                 worker_payload = await self._fetch_worker_health(service)
                 current.worker_health = WorkerHealthSummary(
                     reported_at=worker_payload.reported_at,
-                    latest_heartbeat_at=_latest_datetime(
-                        *[_parse_datetime(worker.last_heartbeat_at) for worker in worker_payload.workers]
-                    ),
                     workers=worker_payload.workers,
-                    detail=None,
                 )
             except Exception as exc:
                 current.worker_health.detail = str(exc)
@@ -486,21 +482,20 @@ class StudioHealthRefreshService:
                 workers=status.workers,
                 detail=status.detail,
             )
-        latest_heartbeat_at = _parse_datetime(status.latest_heartbeat_at)
+        heartbeats = [_parse_datetime(worker.last_heartbeat_at) for worker in status.workers]
+        cutoff = now - timedelta(seconds=self.worker_heartbeat_stale_after_seconds)
         if any(not worker.running for worker in status.workers):
             state = WorkerHealthState.UNHEALTHY
         elif any(lease.expired for worker in status.workers for lease in worker.active_leases):
             state = WorkerHealthState.STALE
-        elif latest_heartbeat_at is None:
-            state = WorkerHealthState.STALE
-        elif now - latest_heartbeat_at > timedelta(seconds=self.worker_heartbeat_stale_after_seconds):
+        elif any(heartbeat is None or heartbeat < cutoff for heartbeat in heartbeats):
             state = WorkerHealthState.STALE
         else:
             state = WorkerHealthState.HEALTHY
         return WorkerHealthSummary(
             state=state,
             reported_at=status.reported_at,
-            latest_heartbeat_at=latest_heartbeat_at,
+            latest_heartbeat_at=_latest_datetime(*heartbeats),
             workers=status.workers,
             detail=status.detail,
         )

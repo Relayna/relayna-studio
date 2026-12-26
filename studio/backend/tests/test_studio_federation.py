@@ -1152,6 +1152,57 @@ async def test_federated_joins_only_probe_other_services(with_peers: bool) -> No
     )
 
 
+@pytest.mark.asyncio
+async def test_lineage_joins_preserve_status_and_graph_parents_without_correlation() -> None:
+    records = [
+        make_record(service_id=sid, base_url=f"https://{sid}.example.test") for sid in ("source", "peer", "denied")
+    ]
+    registry = AsyncMock()
+    registry.get_service.return_value = records[0]
+    registry.list_services.return_value = records
+    parents = ["status-parent", "graph-parent"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host == "denied.example.test":
+            return httpx.Response(403)
+        if request.url.host == "peer.example.test":
+            task_id = path.removeprefix("/status/")
+            if task_id in parents:
+                return httpx.Response(200, json={"task_id": task_id, "event": {"status": "completed"}})
+            return httpx.Response(404, json={"detail": "No status found for task_id."})
+        if path == "/status/root":
+            return httpx.Response(200, json={"task_id": "root", "event": {"meta": {"parent_task_id": parents[0]}}})
+        if path == "/history":
+            return httpx.Response(200, json={"events": []})
+        if path == "/dlq/messages":
+            return httpx.Response(200, json={"items": []})
+        assert path == "/executions/root/graph"
+        nodes = [
+            {"task_id": "root", "annotations": {"parent_task_id": parents[1]}},
+            {"task_id": "other", "annotations": {"parent_task_id": "unrelated"}},
+        ]
+        return httpx.Response(200, json={"task_id": "root", "nodes": nodes})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        service = StudioFederationService(registry, client)
+        detail = await service.get_task_detail("source", "root", join=JoinMode.LINEAGE)
+        search = await service.search_tasks("root", join=JoinMode.ALL)
+        correlation = await service.get_task_detail("source", "root", join=JoinMode.CORRELATION)
+
+    assert detail.task_ref.correlation_id is None
+    assert [ref.task_id for ref in detail.task_ref.parent_refs] == parents
+    for payload in (detail.latest_status, detail.history, detail.execution_graph):
+        assert payload["task_ref"] == detail.task_ref.model_dump(mode="json")
+    for matches in (detail.joined_refs, search.joined_items):
+        assert [(m.task_ref.service_id, m.join_kind, m.matched_value) for m in matches] == [
+            ("peer", "parent_task_id", parent) for parent in parents
+        ]
+    assert correlation.joined_refs == []
+    assert detail.join_warnings == search.join_warnings == []
+    assert [(e.service_id, e.code) for e in search.errors] == [("denied", "upstream_auth_failure")]
+
+
 def test_task_detail_join_all_adds_cross_service_identity_refs(monkeypatch) -> None:
     monkeypatch.setattr(studio_app, "Redis", FakeRedis)
 
