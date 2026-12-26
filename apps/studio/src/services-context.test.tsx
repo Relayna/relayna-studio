@@ -77,7 +77,7 @@ describe("StudioServicesProvider", () => {
     vi.mocked(api.refreshService).mockResolvedValue(service());
     vi.mocked(api.runHealthCheck).mockResolvedValue({} as never);
     vi.mocked(api.updateServiceStatus).mockResolvedValue(service({ status: "disabled" }));
-    vi.mocked(api.deleteService).mockResolvedValue({});
+    vi.mocked(api.deleteService).mockResolvedValue(undefined);
   });
 
   it("requires the provider", () => {

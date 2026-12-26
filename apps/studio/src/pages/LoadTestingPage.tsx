@@ -91,9 +91,13 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     if (!selected) return;
+    const controller = new AbortController();
     async function poll() {
       try {
-        const result = await requestJson<LoadRun>(`${base}/${encodeURIComponent(selected)}`);
+        // A post-action refresh must never join a poll from before Start or Cancel.
+        const result = await requestJson<LoadRun>(`${base}/${encodeURIComponent(selected)}`, {
+          cache: "no-store", signal: controller.signal,
+        });
         if (!alive) return;
         setRun(result); setError("");
         setHistory((old) => [result, ...old.filter((item) => item.id !== result.id)].slice(0, 20));
@@ -105,7 +109,7 @@ function ServiceLoadTesting({ serviceId }: { serviceId: string }) {
       }
     }
     void poll();
-    return () => { alive = false; clearTimeout(timer); };
+    return () => { alive = false; controller.abort(); clearTimeout(timer); };
   }, [base, selected, revision, visible, tab]);
 
   function chooseProfile(next: LoadProfile) {

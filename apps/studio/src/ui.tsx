@@ -23,7 +23,7 @@ import type {
   WorkflowTopologyGraph,
 } from "./types";
 import { useStudioServices } from "./services-context";
-import { useStudioAuth } from "./auth-context";
+import { SignOutButton, useStudioAuth } from "./auth-context";
 
 export const frameStyle = {
   border: "1px solid var(--studio-border)",
@@ -1065,7 +1065,7 @@ export function AppHeader() {
         <div className="studio-user-menu">
           <span><strong>{auth.user.display_name}</strong><small>{auth.user.role === "admin" ? "Admin" : "Read-only"}</small></span>
           <StudioThemeToggle />
-          <button type="button" onClick={() => void auth.signOut()}>Sign out</button>
+          <SignOutButton signOut={auth.signOut} />
         </div>
       </header>
       <nav

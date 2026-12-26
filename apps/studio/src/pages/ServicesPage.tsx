@@ -27,6 +27,7 @@ import {
 import type { ServiceDraft, ServiceRecord, StudioServiceSearchItem } from "../types";
 
 const REGISTRY_PAGE_SIZE = 25;
+const listHint = "Separate entries with commas. Use \\, for a literal comma and \\\\ for a backslash.";
 
 type DraftTextKey = {
   [K in keyof ServiceDraft]-?: string extends ServiceDraft[K] ? K : never;
@@ -441,6 +442,7 @@ export function ServicesPage() {
               Tags
               <input
                 value={draft.tags}
+                title={listHint}
                 onChange={(event) => setDraft((current) => ({ ...current, tags: event.target.value }))}
                 placeholder="core, edge, latency-sensitive"
                 style={inputStyle}
@@ -475,6 +477,7 @@ export function ServicesPage() {
                   Additional selector labels
                   <input
                     value={draft.log_service_selector_labels}
+                    title={listHint}
                     onChange={(event) =>
                       setDraft((current) => ({ ...current, log_service_selector_labels: event.target.value }))
                     }
@@ -557,6 +560,7 @@ export function ServicesPage() {
                   Additional selector labels
                   <input
                     value={draft.metrics_service_selector_labels}
+                    title={listHint}
                     onChange={(event) =>
                       setDraft((current) => ({ ...current, metrics_service_selector_labels: event.target.value }))
                     }

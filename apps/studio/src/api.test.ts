@@ -127,6 +127,26 @@ describe("Studio API helpers", () => {
     await expect(requestJson("/generic-error")).rejects.toThrow("Request failed with status 502.");
   });
 
+  it("reports validation messages without echoing invalid inputs or unrelated detail", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ detail: [
+        { loc: ["query", "step"], msg: "Must be positive", input: "private input" },
+        { loc: [], msg: "Invalid time range" }, null, { msg: 42 },
+      ] }, 422))
+      .mockResolvedValueOnce(jsonResponse({ detail: { input: "private input" } }, 422));
+    vi.stubGlobal("fetch", fetchMock);
+    const listener = vi.fn();
+    window.addEventListener("relayna:api-error", listener);
+    try {
+      const message = "query.step: Must be positive\nInvalid time range";
+      await expect(fetchServiceMetrics("orders")).rejects.toMatchObject({ message, status: 422 });
+      expect(listener.mock.calls[0][0].detail.message).toBe(message);
+      await expect(fetchServiceLogs("orders", {})).rejects.toThrow("Request failed with status 422.");
+    } finally {
+      window.removeEventListener("relayna:api-error", listener);
+    }
+  });
+
   it("rejects unreadable telemetry responses but accepts a no-content service deletion", async () => {
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response("<html>Bad gateway</html>"))
@@ -138,7 +158,7 @@ describe("Studio API helpers", () => {
     await expect(fetchServiceMetrics("orders")).rejects.toThrow("Studio returned invalid JSON.");
     await expect(fetchServiceMetrics("orders")).rejects.toThrow("Studio returned invalid JSON.");
     await expect(fetchServiceMetrics("orders")).resolves.toEqual({ series: [] });
-    await expect(deleteService("orders")).resolves.toBeNull();
+    await expect(deleteService("orders")).resolves.toBeUndefined();
   });
 
   it("propagates an abort while reading a successful response body", async () => {
@@ -155,6 +175,29 @@ describe("Studio API helpers", () => {
     vi.stubGlobal("fetch", fetchMock);
     const request = requestJson("/slow", { signal: controller.signal });
     await expect(request).rejects.toBe(reason);
+  });
+
+  it("keeps individual tags and both providers' selectors intact on an unrelated edit", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+    const tags = ["ops,eu", "finance", "path\\", "both\\,characters"];
+    const logs = { service: "payments", zone: "a,b=west", region: "a\\b" };
+    const metrics = { service: "payments", zone: "a,b", region: "east" };
+    const draft = serviceToDraft({
+      service_id: "payments", name: "Payments", base_url: "https://payments.example.test",
+      environment: "prod", tags, auth_mode: "internal_network", status: "healthy",
+      log_config: { provider: "loki", base_url: "https://logs.example.test", service_selector_labels: logs },
+      metrics_config: {
+        provider: "prometheus", base_url: "https://metrics.example.test", service_selector_labels: metrics,
+        namespace: "prod", namespace_label: "namespace", pod_label: "pod", container_label: "container",
+        step_seconds: 30, task_window_padding_seconds: 120,
+      },
+    });
+    await updateService("payments", { ...draft, name: "Payments API" });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      tags, log_config: { service_selector_labels: logs }, metrics_config: { service_selector_labels: metrics },
+    });
+    expect(parseLabelPairs(" , zone=west\\,east, , pattern=foo\\d, ")).toEqual({ zone: "west,east", pattern: "foo\\d" });
   });
 
   it("parses, formats, and maps service configuration with configured and default values", () => {
@@ -388,6 +431,7 @@ describe("Studio API helpers", () => {
     await updateServiceStatus("service/id", "disabled");
     await refreshService("service/id");
     await runHealthCheck("service/id");
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await deleteService("service/id");
     await fetchTaskEvents("service/id", "task/id", 7);
     await fetchTaskTraces("service/id", "task/id");
@@ -404,6 +448,7 @@ describe("Studio API helpers", () => {
 
     const calls = fetchMock.mock.calls.map(([input, init]) => [String(input), init?.method || "GET"]);
     expect(calls).toContainEqual(["/studio/services/service%2Fid", "PATCH"]);
+    expect(calls).toContainEqual(["/studio/services/service%2Fid", "DELETE"]);
     expect(calls).toContainEqual(["/studio/tasks/service%2Fid/task%2Fid?join=none", "GET"]);
     expect(calls).toContainEqual(["/studio/failed-tasks/service%2Fid/failure%2Fid", "DELETE"]);
     expect(calls).toHaveLength(20);
@@ -486,6 +531,15 @@ describe("Studio API helpers", () => {
 
     const urls = fetchMock.mock.calls.map(([input]) => String(input));
     expect(urls).toContain("/studio/services/service%2Fid/events?limit=20");
+    expect(urls).toContain("/studio/services/service%2Fid/events?limit=7&from=2026-01-01&to=2026-01-02");
+    expect(urls).toContain("/studio/services/service%2Fid/metrics");
+    expect(urls).toContain("/studio/tasks/service%2Fid/task%2Fid/metrics");
+    expect(urls).toContain(
+      "/studio/tasks/service%2Fid/task%2Fid/logs?limit=7&query=timeout&level=error&source=worker&pod=pod-1&correlation_id=corr%2Fid&from=2026-01-01&to=2026-01-02",
+    );
+    expect(urls).toContain(
+      "/studio/services/service%2Fid/dlq/messages?limit=7&queue_name=dlq&task_id=task%2Fid&reason=timeout&source_queue_name=source&state=dead_lettered&cursor=next+token",
+    );
     expect(urls).toContain(
       "/studio/services/service%2Fid/metrics?from=2026-01-01&to=2026-01-02&step=15&pod=pod-1&split_by_pod=true&group=cpu_usage&group=memory_usage",
     );
