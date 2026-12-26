@@ -142,7 +142,8 @@ export function ServicesPage() {
         : await servicesState.create(draft);
       setEditingServiceId(saved.service_id);
       setDraft(servicesState.serviceToDraft(saved));
-      navigate(`/services/${encodeURIComponent(saved.service_id)}`);
+      const scope = environment ? `?environment=${encodeURIComponent(saved.environment)}` : "";
+      navigate(`/services/${encodeURIComponent(saved.service_id)}${scope}`);
     } catch {
       // Shared services context populates the error banner for failed mutations.
     } finally {

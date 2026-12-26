@@ -492,6 +492,11 @@ function customPodLabelMetricsResponse() {
           { timestamp: "2026-04-08T10:05:00Z", value: 0.5 },
         ],
       },
+      ...Array.from({ length: 7 }, (_, index) => ({
+        metric: "pod_phase", unit: "boolean",
+        labels: { kubernetes_pod_name: `worker-${index}`, phase: "Running" },
+        points: [{ timestamp: "2026-04-08T10:05:00Z", value: 1 }],
+      })),
     ],
   };
 }
@@ -2220,6 +2225,7 @@ describe("App", () => {
     // Explicit null and an omitted step both break the line. Zero remains a visible sample.
     expect(path?.getAttribute("d")).toBe("M46.0,28.0l0,0 M160.0,158.0l0,0 M502.0,93.0l0,0 L616.0,28.0");
     expect(await screen.findByText("payments-worker-prometheus")).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Pod Phase legend")).getByText("worker-6 · Running")).toBeInTheDocument();
     const cpuLegend = screen.getByLabelText("Cpu Usage legend");
     expect(within(cpuLegend).getByText("payments-worker-prometheus")).toBeInTheDocument();
     expect(within(cpuLegend).queryByText("payments-worker-prometheus · Running")).not.toBeInTheDocument();
@@ -2252,6 +2258,37 @@ describe("App", () => {
       });
       expect(matchingCall).toBeTruthy();
     });
+  });
+
+  it.each(["service", "task"])("preserves scoped live %s arrivals across a delayed snapshot", async (scope) => {
+    const task = scope === "task";
+    const path = task ? "/tasks/payments-api/task-123" : "/services/payments-api";
+    window.history.replaceState({}, "", path);
+    render(<App />);
+    await screen.findByText(task ? /status · task.running/ : "No Studio-ingested events for this service yet.", {}, { timeout: 5000 });
+    const stream = MockEventSource.instances.find(item => item.url === `/studio${path}/events/stream`)!;
+    const arrival = {
+      service_id: "payments-api", task_id: "task-123", dedupe_key: "arrival", source_kind: "status",
+      event_type: "task.arrived", ingested_at: new Date().toISOString(), payload: { status: "live-arrival" },
+    };
+    act(() => stream.emit("event", { ...arrival, dedupe_key: "before", payload: { status: "before-read" } }));
+    await screen.findByText("before-read");
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    if (task) fireEvent.click(screen.getByRole("button", { name: "Reload Timeline" }));
+    else fireEvent.change(screen.getByLabelText("Service event window mode"), { target: { value: "15m" } });
+    act(() => {
+      stream.emit("event", arrival);
+      stream.emit("event", { ...arrival, dedupe_key: "foreign", service_id: "other", payload: { status: "wrong-service" } });
+      stream.emit("event", { ...arrival, dedupe_key: "other", task_id: "other", ingested_at: "2000-01-01T00:00:00Z", payload: { status: "out-of-scope" } });
+    });
+    await screen.findByText("live-arrival");
+    const duplicate = { ...arrival, dedupe_key: "both", payload: { status: "snapshot-and-live" } };
+    act(() => stream.emit("event", duplicate));
+    await act(async () => finish(jsonResponse({ count: 1, items: [duplicate] })));
+    expect(screen.getByText("live-arrival")).toBeInTheDocument();
+    expect(screen.getAllByText("snapshot-and-live")).toHaveLength(1);
+    expect(screen.queryByText(/before-read|wrong-service|out-of-scope/)).not.toBeInTheDocument();
   });
 
   it("applies quick service activity windows immediately", async () => {
@@ -2396,7 +2433,7 @@ describe("App", () => {
   });
 
   it("operates every service observe filter, reload, health, SSE, and delete control", async () => {
-    window.history.replaceState({}, "", "/services/payments-api");
+    window.history.replaceState({}, "", "/services/payments-api?environment=prod&view=overview");
     services[0] = {
       ...services[0],
       metrics_config: {
@@ -2456,6 +2493,29 @@ describe("App", () => {
     fireEvent.change(within(dialog).getByLabelText("Type payments-api to confirm deletion"), { target: { value: "payments-api" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete Service" }));
     await waitFor(() => expect(window.location.pathname).toBe("/services"));
+    expect(window.location.search).toBe("?environment=prod");
+  });
+
+  it("waits for the registry before reporting a missing service", async () => {
+    window.history.replaceState({}, "", "/services/payments-api");
+    const original = fetchMock.getMockImplementation()!;
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementation((input, init) => String(input) === "/studio/services"
+      ? new Promise<Response>(resolve => { finish = resolve; }) : original(input, init));
+    render(<App />);
+    await screen.findByText("Loading service registry…", {}, { timeout: 5000 });
+    expect(screen.queryByText(/not present in the Studio registry/)).not.toBeInTheDocument();
+    await act(async () => finish(serviceListResponse([])));
+    expect(screen.getByText(/not present in the Studio registry/)).toBeInTheDocument();
+  });
+
+  it("reports denied enablement through the registry banner", async () => {
+    window.history.replaceState({}, "", "/services/payments-api");
+    render(<App />);
+    fireEvent.click(await screen.findByText("Lifecycle actions"));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "Cannot enable this service" }, 403));
+    fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+    expect(await screen.findByText("Cannot enable this service")).toBeInTheDocument();
   });
 
   it("keeps lifecycle enablement inside the labelled service action menu", async () => {
@@ -4242,6 +4302,45 @@ describe("App", () => {
     await screen.findAllByText("Task access denied");
     expect(screen.queryByRole("dialog", { name: "Span Details" })).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue(/tempo-public/)).not.toBeInTheDocument();
+  });
+
+  it("replaces pending first task reads when the shared window changes", async () => {
+    services[0].metrics_config = { provider: "prometheus", base_url: "https://metrics.example.test" };
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    const original = fetchMock.getMockImplementation()!;
+    const pending: Array<() => void> = [];
+    const queries: URL[] = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "https://studio.test");
+      if (!/task-123\/(logs|metrics)$/.test(url.pathname)) return original(input, init);
+      queries.push(url);
+      if (queries.length <= 2) {
+        return new Promise<Response>(resolve => pending.push(() => resolve(jsonResponse({ detail: "Old range failed" }, 503))));
+      }
+      return url.pathname.endsWith("/logs")
+        ? jsonResponse({ count: 1, items: [{ timestamp: new Date().toISOString(), message: "fresh range", fields: {} }] })
+        : jsonResponse({ ...metricsResponse("task-123"), warnings: ["Updated metrics range"] });
+    });
+    render(<App />);
+    const shared = await screen.findByLabelText(/Shared telemetry window/, {}, { timeout: 5000 });
+    fireEvent.change(shared, { target: { value: "15m" } });
+    expect(queries).toHaveLength(0);
+    await openTaskTelemetry();
+    expect(pending).toHaveLength(2);
+    fireEvent.change(shared, { target: { value: "1h" } });
+    expect(queries).toHaveLength(4);
+    for (const { searchParams } of queries.slice(2)) {
+      expect(Date.parse(searchParams.get("to")!) - Date.parse(searchParams.get("from")!)).toBe(3600000);
+    }
+    await act(async () => pending.forEach(finish => finish()));
+    expect(screen.getByText("fresh range")).toBeInTheDocument();
+    expect(screen.getByText("Updated metrics range")).toBeInTheDocument();
+    expect(screen.queryByText("Old range failed")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Task log window mode"), { target: { value: "auto" } });
+    expect(shared).toHaveValue("");
+    fireEvent.change(shared, { target: { value: "1h" } });
+    await flushRenderPromises();
+    expect(screen.getByLabelText("Task log window mode")).toHaveValue("1h");
   });
 
   it("reloads task investigations, joins and filters while sharing telemetry windows", async () => {

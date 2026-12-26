@@ -24,6 +24,9 @@ function mount(services: ReturnType<typeof workers>, role = "readonly") {
     if (url === "/studio/auth/session") return Response.json({ user: { display_name: "Test", status: "active", role } });
     if (url === "/studio/services") return Response.json({ services });
     if (url === "/studio/admin/observability-profiles") return Response.json({ profiles: [] });
+    if (init?.method === "PATCH" && url === "/studio/services/worker-0") {
+      return Response.json({ ...services[0], ...JSON.parse(String(init.body)) });
+    }
     if (init?.method === "DELETE" && url === "/studio/services/worker-50") services.splice(50, 1);
     return Response.json({ items: [] });
   });
@@ -91,6 +94,17 @@ it("leaves server search independent and resets the page on Clear or environment
   fireEvent.click(screen.getByText("More filters"));
   fireEvent.change(screen.getByLabelText("Environment"), { target: { value: "" } });
   await screen.findByText(/1–25 of 27/);
+});
+
+it.each(["dev", "qa & ops"])("keeps scoped edits in the saved environment %s", async (environment) => {
+  mount(workers(1), "admin");
+  fireEvent.click(await screen.findByLabelText("Edit worker-0"));
+  const editor = screen.getByLabelText("Service id").closest("form")!;
+  fireEvent.change(within(editor).getByLabelText("Environment"), { target: { value: environment } });
+  fireEvent.click(screen.getByText("Save Service"));
+  await screen.findByText("Updated service 'worker-0'.");
+  expect(window.location.pathname).toBe("/services/worker-0");
+  expect(new URLSearchParams(window.location.search).get("environment")).toBe(environment);
 });
 
 it("clamps the page after deletion and keeps the admin editor tied to its service", async () => {
