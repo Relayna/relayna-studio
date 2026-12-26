@@ -69,6 +69,7 @@ export function ReliabilityPage() {
   async function inspect(id: string, action: "preview" | "export") {
     const current = version.current; setBusy(true); setError(null);
     if (action === "preview") setPreviews((previous) => { const next = { ...previous }; delete next[id]; return next; });
+    else setExported(null);
     try {
       if (action === "preview") {
         const result = await previewReliabilityGoal(id);
@@ -103,7 +104,7 @@ export function ReliabilityPage() {
       <label>Recipient emails, comma separated<input required style={inputStyle} value={receivers} onChange={(event) => setReceivers(event.target.value)} /></label>
       <div className="reliability-form__wide"><button disabled={busy} style={primaryButtonStyle}>Save goal</button></div>
     </form></SectionCard>}
-    {data?.items.length === 0 && <EmptyState title="No goals in this scope" body="Create a service goal, verify its evidence, then deploy the exported rules through your existing monitoring workflow." />}
+    {data?.configured && data.items.length === 0 && <EmptyState title="No goals in this scope" body="Create a service goal, verify its evidence, then deploy the exported rules through your existing monitoring workflow." />}
     <div className="reliability-goals">{data?.items.map(({ goal, delivery }) => {
       const preview = previews[goal.id];
       return <SectionCard key={goal.id} title={goal.name} subtitle={`${goal.service_id} · ${goal.environment} · Owner: ${goal.owner}`}>
