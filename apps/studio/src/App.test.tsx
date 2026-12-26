@@ -2973,10 +2973,12 @@ describe("App", () => {
     fireEvent.change(screen.getByPlaceholderText("Reason"), { target: { value: "timeout" } });
     fireEvent.change(screen.getByPlaceholderText("Source queue"), { target: { value: "payments.stage" } });
     fireEvent.change(screen.getByPlaceholderText("State"), { target: { value: "dead_lettered" } });
-    fireEvent.change(screen.getByPlaceholderText("50"), { target: { value: "7" } });
+    fireEvent.change(screen.getByLabelText("Page size"), { target: { value: "7" } });
+    expect(screen.getByRole("button", { name: "Load Next Page" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Apply Filters" }));
     expect(await screen.findByText("No DLQ messages matched the current filters.")).toBeInTheDocument();
     expect(window.location.search).toContain("queue_name=payments.dlq");
+    expect(window.location.search).not.toContain("cursor=");
 
     fireEvent.click(screen.getByRole("button", { name: "Broker Mode" }));
     expect(await screen.findByText(/Live broker inspection mode is active/)).toBeInTheDocument();

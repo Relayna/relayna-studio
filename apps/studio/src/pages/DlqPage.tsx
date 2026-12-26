@@ -19,16 +19,6 @@ import {
 } from "../ui";
 import type { BrokerDlqMessageListResponse, DlqMessageListResponse, DlqMode, DlqQueryState } from "../types";
 
-const emptyState: DlqQueryState = {
-  queue_name: "",
-  task_id: "",
-  reason: "",
-  source_queue_name: "",
-  state: "",
-  limit: "50",
-  cursor: null,
-};
-
 export function DlqPage() {
   const { serviceId = "" } = useParams();
   return <ServiceDlq key={serviceId} serviceId={serviceId} />;
@@ -42,7 +32,8 @@ function ServiceDlq({ serviceId }: { serviceId: string }) {
   const requestVersion = useRef(0);
   useEffect(() => () => { requestVersion.current++; }, [serviceId]);
   const [mode, setMode] = useState<DlqMode>("indexed");
-  const [query, setQuery] = useState<DlqQueryState>(emptyState);
+  const [query, setQuery] = useState(() => buildQueryState(searchParams));
+  const [appliedQuery, setAppliedQuery] = useState(query);
   const [indexedPayload, setIndexedPayload] = useState<DlqMessageListResponse | null>(null);
   const [brokerPayload, setBrokerPayload] = useState<BrokerDlqMessageListResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -53,7 +44,7 @@ function ServiceDlq({ serviceId }: { serviceId: string }) {
     if (!serviceId) {
       return;
     }
-    const nextMode = parseDlqMode(searchParams.get("mode"));
+    const nextMode: DlqMode = searchParams.get("mode") === "broker" ? "broker" : "indexed";
     const nextQuery = buildQueryState(searchParams);
     setMode(nextMode);
     setQuery(nextQuery);
@@ -110,6 +101,7 @@ function ServiceDlq({ serviceId }: { serviceId: string }) {
       }
       setMode(nextMode);
       setQuery(sanitized);
+      setAppliedQuery(sanitized);
       if (syncUrl) {
         syncSearch(sanitized, nextMode);
       }
@@ -210,7 +202,7 @@ function ServiceDlq({ serviceId }: { serviceId: string }) {
             style={inputStyle}
             disabled={mode === "broker"}
           /></label>
-          <label className="studio-filter-field"><span>50</span><input
+          <label className="studio-filter-field"><span>Page size</span><input
             value={query.limit}
             onChange={(event) => setQuery((current) => ({ ...current, limit: event.target.value }))}
             placeholder="50"
@@ -261,7 +253,8 @@ function ServiceDlq({ serviceId }: { serviceId: string }) {
               <button
                 type="button"
                 style={secondaryButtonStyle}
-                onClick={() => void load({ ...query, cursor: indexedPayload.next_cursor || null }, "indexed")}
+                disabled={loading || query !== appliedQuery}
+                onClick={() => void load({ ...appliedQuery, cursor: indexedPayload.next_cursor || null }, "indexed")}
               >
                 <StudioIcon name="next" />
                 Load Next Page
@@ -301,10 +294,6 @@ function ServiceDlq({ serviceId }: { serviceId: string }) {
       </SectionCard>
     </div>
   );
-}
-
-function parseDlqMode(value: string | null): DlqMode {
-  return value === "broker" ? "broker" : "indexed";
 }
 
 function buildQueryState(searchParams: URLSearchParams): DlqQueryState {
