@@ -371,6 +371,9 @@ class _StudioLifespan:
                 registry_service=registry_service,
                 event_store=event_store,
                 http_client=http_client,
+                # The coordinator holds one connection. Share the remaining
+                # capacity with foreground requests and other periodic workers.
+                pull_storage_slots=asyncio.Semaphore(max(1, (database.capacity - 1) // 2) if database else 4),
                 # PostgreSQL event insertion updates the task projection in
                 # the same serialized transaction. Running the generic indexer
                 # again after commit would reintroduce a stale-write race.
