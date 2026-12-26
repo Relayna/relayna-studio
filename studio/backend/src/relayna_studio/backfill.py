@@ -36,7 +36,7 @@ from .database import (
     task_projections,
 )
 from .events import StudioControlPlaneEvent
-from .failed_task_notifications import _normalize_batch_wait_seconds
+from .failed_task_notifications import NOTIFIED_PAIR_NAMESPACE, _normalize_batch_wait_seconds
 from .health import StudioServiceHealthDocument
 from .registry import ServiceRecord
 from .search import StudioServiceSearchDocument, StudioTaskSearchDocument
@@ -59,18 +59,25 @@ def _safe_source_identity(redis_url: str) -> str:
 
 
 def _split_notification_identity(identity: str, known_service_ids: set[str]) -> tuple[str, str] | None:
-    """Resolve the legacy colon-delimited key using known snapshot identities.
-
-    Both service and failure identifiers were historically unconstrained, so a
-    blind split cannot distinguish ``team:payments:failure``. Prefer the
-    longest known service prefix; an unknown identity is reported as invalid
-    rather than silently importing a dedupe record for the wrong service.
-    """
-    for _, service_id in sorted(((len(item), item) for item in known_service_ids), reverse=True):
+    """Only import a legacy marker if exactly one known service could own it."""
+    match = None
+    for service_id in known_service_ids:
         prefix = f"{service_id}:"
         if identity.startswith(prefix) and len(identity) > len(prefix):
-            return service_id, identity.removeprefix(prefix)
-    return None
+            if match is not None:
+                return None
+            match = service_id, identity.removeprefix(prefix)
+    return match
+
+
+def _decode_notification_pair(identity: str) -> tuple[str, str] | None:
+    try:
+        pair = json.loads(identity)
+    except ValueError:
+        return None
+    if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) and s.strip() for s in pair):
+        return None
+    return pair[0], pair[1]
 
 
 @dataclass(slots=True, frozen=True)
@@ -223,6 +230,7 @@ class RedisStudioBackfill:
         settings = await self._json_value(f"{self.prefixes.notifications}:settings", invalid)
         pending = await self._json_value(f"{self.prefixes.notifications}:pending", invalid)
         notified_prefix = f"{self.prefixes.notifications}:notified:"
+        pair_prefix = f"{self.prefixes.notifications}:{NOTIFIED_PAIR_NAMESPACE}:"
         known_service_ids = (
             {item.service_id for item in service_items}
             | {item.service_id for item in event_items}
@@ -231,17 +239,23 @@ class RedisStudioBackfill:
             | {item.service_id for item in task_items}
             | {item.service_id for item in service_projection_items}
         )
-        deliveries: list[tuple[str, str, str]] = []
-        async for raw_key in self.redis.scan_iter(match=f"{notified_prefix}*"):
-            key = _decode(raw_key)
-            identity = key.removeprefix(notified_prefix)
-            parsed_identity = _split_notification_identity(identity, known_service_ids)
-            if parsed_identity is None:
-                invalid.append(key)
-                continue
-            service_id, failure_id = parsed_identity
-            value = await self.redis.get(key)
-            deliveries.append((service_id, failure_id, _decode(value) if value else _utcnow().isoformat()))
+        # Read exact pairs last so a retained legacy marker cannot overwrite them.
+        deliveries: dict[tuple[str, str], str] = {}
+        for prefix in (notified_prefix, pair_prefix):
+            async for raw_key in self.redis.scan_iter(match=f"{prefix}*"):
+                key = _decode(raw_key)
+                identity = key.removeprefix(prefix)
+                pair = (
+                    _decode_notification_pair(identity)
+                    if prefix == pair_prefix
+                    else _split_notification_identity(identity, known_service_ids)
+                )
+                if pair is None:
+                    invalid.append(key)
+                    continue
+                value = await self.redis.get(key)
+                if value is not None:
+                    deliveries[pair] = _decode(value)
 
         return RedisBackfillSnapshot(
             services=service_items,
@@ -253,7 +267,7 @@ class RedisStudioBackfill:
             task_projections=task_items,
             service_projections=service_projection_items,
             notification_settings=settings,
-            notification_deliveries=deliveries,
+            notification_deliveries=[(s, f, at) for (s, f), at in deliveries.items()],
             notification_batch=pending,
             invalid=sorted(invalid),
         )

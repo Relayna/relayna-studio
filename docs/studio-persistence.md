@@ -302,6 +302,27 @@ the Redis source changes after a completed import, a rerun fails rather than
 silently combining snapshots. Backfilled event rows preserve each Redis event
 key's remaining expiry; keys configured without expiry remain unbounded.
 
+### Failed-task email markers
+
+PostgreSQL already stores the service ID and failure ID separately. Upgrading
+from Studio 1.18.1 requires no schema change or rewrite of pending batches.
+
+The Redis-only compatibility worker keeps `notified:<service>:<failure>` when
+neither ID contains a colon. Otherwise it uses `notified-v2:` followed by a
+JSON array of the two IDs under the configured email prefix. The timestamp
+and expiry policy are unchanged. An old marker such as `notified:a:b:c`
+cannot tell the worker whether service `a` or `a:b` received the alert. The
+worker leaves it to expire and may repeat an alert once after upgrade.
+Older workers ignore the new markers, so rollback can also repeat alerts.
+
+Backfill reads both formats. A legacy key must match exactly one service
+prefix in the snapshot. If validation reports an ambiguous key, check the
+delivery log before importing. On a working copy of the snapshot, replace
+the key with an exact marker such as `notified-v2:["a:b","c"]` only if the
+log confirms that pair. Preserve the timestamp and remaining TTL. If the
+owner is unknown, let the marker expire and expect a possible repeat email.
+Validate the revised snapshot again before import.
+
 ## Backup, restore, and rollback
 
 Back up both systems. PostgreSQL contains durable Studio data; Redis contains

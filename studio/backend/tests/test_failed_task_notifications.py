@@ -170,6 +170,44 @@ async def test_failed_task_notification_deduplicates_repeated_scans() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pending_batch_keeps_distinct_pairs_with_the_same_colon_joined_id() -> None:
+    first = {"service_id": "team:payments", "failure_id": "failure:2"}
+    second = {"service_id": "team", "failure_id": "payments:failure:2"}
+    history = AsyncMock()
+    history.load_pending.return_value = {"started_at": "2020-01-01T00:00:00Z", "items": [first]}
+    history.is_notified.return_value = False
+    service = make_notification_service(batch_wait_seconds=30)
+    service.history_store = history
+    service.federation_service = cast(Any, FakeFederationService([first, second, second]))
+
+    assert await service.notify_new_failed_tasks() == 2
+    assert history.mark_notified.await_args_list == [
+        call("team:payments", "failure:2", first),
+        call("team", "payments:failure:2", second),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_redis_markers_preserve_simple_ids_and_never_suppress_a_colliding_pair() -> None:
+    redis = FakeRedis()
+    redis.values["studio:failed_task_email:notified:payments-api:failure-1"] = "retained"
+    redis.values["studio:failed_task_email:notified:a:b:c"] = "ambiguous"
+    service = make_notification_service(redis=redis)
+    first = {"service_id": "a:b", "failure_id": "c"}
+    second = {"service_id": "a", "failure_id": "b:c"}
+    federation = FakeFederationService([failed_task_item(), first])
+    service.federation_service = cast(Any, federation)
+
+    assert await service.notify_new_failed_tasks() == 1
+    federation.items.append(second)
+    assert await service.notify_new_failed_tasks() == 1
+    assert await service.notify_new_failed_tasks() == 0
+    assert redis.values["studio:failed_task_email:notified:a:b:c"] == "ambiguous"
+    assert redis.values['studio:failed_task_email:notified-v2:["a:b","c"]']
+    assert redis.values['studio:failed_task_email:notified-v2:["a","b:c"]']
+
+
+@pytest.mark.asyncio
 async def test_failed_task_notification_indexes_pending_once_and_keeps_first_seen_order() -> None:
     pending = failed_task_item()
     second = {**pending, "failure_id": "failure-2"}

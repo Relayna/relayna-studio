@@ -848,6 +848,44 @@ async def test_upstream_failed_task_mutations_record_requested_and_outcome(datab
 
 
 @pytest.mark.asyncio
+async def test_backfill_distinguishes_notification_pairs_and_rejects_ambiguous_legacy_keys(
+    database: StudioDatabase, redis: Redis
+) -> None:
+    for service_id in ("team", "team:payments"):
+        record = service_record(service_id, base_url=f"https://{service_id.replace(':', '-')}.example.test")
+        await redis.sadd("studio:services:all", service_id)
+        await redis.set(f"studio:services:by-id:{service_id}", record.model_dump_json())
+    backfill = RedisStudioBackfill(redis=redis, database=database, redis_url=REDIS_URL)
+    prefix = "studio:failed_task_email"
+    legacy = f"{prefix}:notified:team:payments:failure:2"
+    malformed = f'{prefix}:notified-v2:["team",42]'
+    delivered = "2026-08-19T12:00:00Z"
+    await redis.set(legacy, delivered)
+    await redis.set(malformed, delivered)
+    pairs = [("team:payments", "failure:2"), ("team", "payments:failure:2")]
+    for pair in pairs:
+        await redis.set(f"{prefix}:notified-v2:{json.dumps(pair, separators=(',', ':'))}", delivered)
+
+    snapshot = await backfill.snapshot()
+    assert snapshot.invalid == sorted([legacy, malformed])
+    assert sorted(snapshot.notification_deliveries) == sorted((s, f, delivered) for s, f in pairs)
+    with pytest.raises(RuntimeError, match="malformed records"):
+        await backfill.run()
+    await redis.delete(legacy, malformed)
+    # A still-retained, uniquely attributable old marker must not replace an exact delivery.
+    await redis.set(f"{prefix}:notified:team:failure:1", "2026-08-18T12:00:00Z")
+    await redis.set(f'{prefix}:notified-v2:["team","failure:1"]', delivered)
+    snapshot = await backfill.snapshot()
+    assert len(snapshot.notification_deliveries) == 3
+    assert ("team", "failure:1", delivered) in snapshot.notification_deliveries
+    assert (await backfill.run())["status"] == "imported"
+    assert (await backfill.run())["status"] == "already_imported"
+    history = PostgresNotificationHistoryStore(database, dedupe_ttl_seconds=3600)
+    for pair in pairs:
+        assert await history.is_notified(*pair)
+
+
+@pytest.mark.asyncio
 async def test_redis_backfill_is_idempotent_validated_and_detects_source_changes(
     database: StudioDatabase, redis: Redis
 ) -> None:

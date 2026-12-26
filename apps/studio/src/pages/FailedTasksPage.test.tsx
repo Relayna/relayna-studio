@@ -46,6 +46,20 @@ afterEach(() => {
 });
 
 describe("Failed task identity", () => {
+  it("reviews only the checked pair when a disabled row has the same colon-joined ID", async () => {
+    const chosen = failure("api:timeout");
+    const denied = { ...failure("timeout"), service_id: "payments:api" };
+    api.fetchFailedTasks.mockResolvedValueOnce({ items: [chosen, denied] }).mockResolvedValueOnce({ items: [] });
+    mount();
+    fireEvent.click(await screen.findByLabelText("Select api:timeout"));
+    expect(screen.getByLabelText("Select timeout")).toBeDisabled();
+    expect(screen.getByLabelText("Select timeout")).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Mark selected investigated (1/20)" }));
+    await screen.findByText("Reviewed 1 failures.");
+    expect(api.markFailedTaskInvestigated).toHaveBeenCalledTimes(1);
+    expect(api.markFailedTaskInvestigated).toHaveBeenCalledWith("payments", "api:timeout", { investigated_by: "admin@example.test" });
+  });
+
   it("moves focus to the matching evidence and restores the exact trigger on dismiss", async () => {
     api.fetchFailedTasks.mockResolvedValueOnce({ items: [failure("A"), failure("B")] });
     api.fetchFailedTaskDetail.mockResolvedValue(failure("B"));
