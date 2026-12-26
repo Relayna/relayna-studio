@@ -125,7 +125,7 @@ describe("scoped task reads", () => {
   });
 
   it("retains a lone failed continuation until a successful retry", async () => {
-    const read = vi.fn(async (_sid: string, cursor: string | null) => {
+    const read = vi.fn(async (_sid: string, cursor: string | null): Promise<{ items: string[]; next_cursor?: string }> => {
       if (!cursor) return { items: ["4"], next_cursor: "resume" };
       throw new Error("Unavailable");
     });
