@@ -259,18 +259,15 @@ class LokiLogProvider:
         next_cursor: str | None = None
         if len(entries) > query.limit:
             last_visible = entries[query.limit - 1]
-            boundary_cursor = cast(str | None, last_visible.fields.get("loki_cursor"))
-            if boundary_cursor is None:
-                next_cursor = None
-            else:
-                boundary_skip_count = 0
-                if entries[query.limit].fields.get("loki_cursor") == boundary_cursor:
-                    boundary_skip_count = sum(
-                        item.fields.get("loki_cursor") == boundary_cursor for item in entries[: query.limit]
-                    )
-                    if boundary_cursor == before_cursor:
-                        boundary_skip_count += skip_boundary_count
-                next_cursor = _encode_page_cursor(cursor=boundary_cursor, skip_count=boundary_skip_count)
+            boundary_cursor = cast(str, last_visible.fields["loki_cursor"])
+            boundary_skip_count = 0
+            if entries[query.limit].fields.get("loki_cursor") == boundary_cursor:
+                boundary_skip_count = sum(
+                    item.fields.get("loki_cursor") == boundary_cursor for item in entries[: query.limit]
+                )
+                if boundary_cursor == before_cursor:
+                    boundary_skip_count += skip_boundary_count
+            next_cursor = _encode_page_cursor(cursor=boundary_cursor, skip_count=boundary_skip_count)
             entries = entries[: query.limit]
 
         return StudioLogListResponse(count=len(entries), items=entries, next_cursor=next_cursor)
@@ -337,11 +334,7 @@ class LokiLogProvider:
         config: LokiLogConfig,
         query: StudioLogQuery,
     ) -> tuple[str, str, str | None] | None:
-        if not query.task_id:
-            return None
-        if config.task_match_mode == "label":
-            if config.task_id_label:
-                return None
+        if not query.task_id or config.task_match_mode == "label":
             return None
         if config.task_match_mode == "structured_metadata":
             return ("|", query.task_id, config.task_id_label or "task_id")
@@ -412,14 +405,12 @@ class LokiLogProvider:
                     )
                 )
 
-        entries_with_cursor.sort(key=lambda item: item[0], reverse=True)
+        entries_with_cursor.sort(key=lambda item: int(item[0]), reverse=True)
         return [entry for _, entry in entries_with_cursor]
 
     def _skip_boundary_entries(
         self, entries: list[StudioLogEntry], *, cursor: str, skip_count: int
     ) -> list[StudioLogEntry]:
-        if skip_count <= 0:
-            return entries
         remaining = skip_count
         filtered: list[StudioLogEntry] = []
         for entry in entries:
