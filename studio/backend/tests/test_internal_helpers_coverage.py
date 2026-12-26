@@ -132,8 +132,7 @@ def test_trace_scalar_collection_timestamp_and_state_helpers() -> None:
     assert traces._first_string(None, "", " value ") == "value"
     assert traces._mapping_or_empty(None) == {}
     assert traces._mapping_or_empty({"a": 1}) == {"a": 1}
-    assert traces._json_object({"a": 1}) == {"a": 1}
-    assert traces._json_object("bad") == {}
+    assert traces._mapping_or_empty("bad") == {}
     assert traces._int_counts({"ok": 2, "bool": True, "bad": "x"}) == {"ok": 2, "bool": 1}
     assert traces._list_of_mappings([{"a": 1}, "bad"]) == [{"a": 1}]
     assert traces._list_of_mappings("bad") == []
@@ -665,16 +664,13 @@ async def test_tempo_provider_and_trace_query_failure_edges() -> None:
     registry_service = AsyncMock()
     registry_service.get_service.return_value = record
     query_service = traces.StudioTraceQueryService(registry_service=registry_service, providers={})
-    empty = await query_service._query_task_traces_for_service(
-        service=record,
-        task_id="task",
-        detail_payload={},
-    )
+    empty = traces.StudioTraceResponse(service_id=record.service_id, task_id="task")
+    await query_service._populate_task_traces(service=record, response=empty, detail_payload={})
     assert "No trace identifiers" in empty.warnings[-1]
     with pytest.raises(traces.StudioTraceConfigError):
-        await query_service._query_task_traces_for_service(
+        await query_service._populate_task_traces(
             service=record,
-            task_id="task",
+            response=traces.StudioTraceResponse(service_id=record.service_id, task_id="task"),
             detail_payload={"trace_id": "a" * 32},
         )
 
@@ -1152,7 +1148,7 @@ async def test_trace_path_integration_failures_and_selection_edges(monkeypatch: 
         del self, kwargs
         raise traces.StudioTraceProviderError("bad provider")
 
-    monkeypatch.setattr(traces.StudioTraceQueryService, "_query_task_traces_for_service", broken_trace_query)
+    monkeypatch.setattr(traces.StudioTraceQueryService, "_populate_task_traces", broken_trace_query)
     path = await service.query_task_trace_path("payments-api", "task")
     assert any("task detail" in warning for warning in path.warnings)
     assert any("provider spans" in warning for warning in path.warnings)
@@ -1428,9 +1424,7 @@ def test_trace_span_matching_parent_edge_and_federation_alias_edges() -> None:
     assert index.match(producer, fallback_task_id="task").id == "message"
     edges = [traces.StudioTracePathEdge(id="existing", source="attempt", target="message", kind="span_child")]
     child = producer.model_copy(update={"parent_span_id": "missing"})
-    traces._attach_spans(
-        nodes=nodes, edges=edges, nodes_by_id={node.id: node for node in nodes}, spans=[child], task_id="task"
-    )
+    traces._attach_spans(nodes=nodes, edges=edges, spans=[child], task_id="task")
     assert len(edges) == 1
 
     capabilities = make_capability_document(supported_routes=[])

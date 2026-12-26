@@ -42,15 +42,7 @@ def test_metrics_router_translates_every_service_error(error: Exception, status_
         if route_name == "service_pods":
             awaitable = endpoint(*args)
         else:
-            awaitable = endpoint(
-                *args,
-                from_time=None,
-                to_time=None,
-                step=None,
-                group=[],
-                pod=None,
-                split_by_pod=False,
-            )
+            awaitable = endpoint(*args, request_query=metrics.StudioMetricsQuery())
         _assert_http_status(awaitable, status_code)
 
 

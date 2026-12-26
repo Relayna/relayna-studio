@@ -230,7 +230,7 @@ def test_prometheus_provider_builds_owned_pod_joins_for_platform_queries() -> No
     assert "increase(kube_pod_container_status_last_terminated_reason" not in observed_queries[7]
     assert observed_queries[8].startswith("sum by (phase) (")
     assert observed_queries[9].startswith("sum(kube_pod_container_status_ready{")
-    assert 'condition="true"' in observed_queries[9]
+    assert "condition=" not in observed_queries[9]
 
 
 def test_prometheus_provider_covers_runtime_queries_and_invalid_payloads() -> None:

@@ -530,6 +530,22 @@ def test_loki_provider_falls_back_to_unknown_source_when_label_missing_from_stre
 
 
 @pytest.mark.asyncio
+async def test_loki_pages_by_numeric_nanoseconds_across_cursor_widths() -> None:
+    streams = [{"stream": {"pod": cursor}, "values": [[cursor, cursor]]} for cursor in ("999", "1000")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "success", "data": {"resultType": "streams", "result": streams}})
+
+    config = make_log_config()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        page = await LokiLogProvider(http_client=client).query_logs(
+            service=make_record(log_config=config), config=config, query=StudioLogQuery(limit=1)
+        )
+    assert [entry.message for entry in page.items] == ["1000"]
+    assert page.next_cursor == "1000"
+
+
+@pytest.mark.asyncio
 async def test_loki_provider_preserves_shared_timestamp_page_boundaries() -> None:
     start = 1712797200000001000
     tied = start + 123

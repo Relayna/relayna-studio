@@ -88,6 +88,14 @@ def test_generated_pod_queries(tmp_path):
     check("ocr", None, color="red")
     check("ocr", None, pod="aggr-0")
 
+    # kube-state-metrics exposes readiness as the value of a per-container gauge.
+    owner("ready", A, "ocr", "blue")
+    add("kube_pod_container_status_ready", "ready", f'uid="{A}",container="worker"')
+    add("kube_pod_container_status_ready", "aggr-1", 'uid="owned",container="worker"', "0+0x5")
+    check("ocr", 1, group="readiness", pod="ready")
+    check("ocr", 0, group="readiness", pod="aggr-1")
+    check("summary", None, group="readiness", pod="ready")
+
     # Discovery uses the same ownership rules. A stale phase of a different UID
     # must not pick up the current owner's labels. Scrape replicas are harmless.
     add("kube_pod_status_phase", "aggr-0", f'uid="{B}",phase="Running"')
