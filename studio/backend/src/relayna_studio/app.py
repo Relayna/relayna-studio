@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -128,6 +128,18 @@ class StudioRuntime:
     coordinator: PostgresAdvisoryCoordinator | None = None
     recovery_service: _RecoveryService | None = None
     recovery_task: asyncio.Task[None] | None = None
+
+
+async def _finish_worker(task: asyncio.Task[None]) -> None:
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise
+    except TimeoutError:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 class _StudioLifespan:
@@ -589,75 +601,43 @@ class _StudioLifespan:
                     runtime.recovery_task = asyncio.create_task(runtime.recovery_service.run(), name="studio-recovery")
                 yield
             finally:
-                if runtime.recovery_task is not None:
-                    runtime.recovery_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await runtime.recovery_task
-                    runtime.recovery_task = None
-                if runtime.pull_sync_worker is not None:
-                    runtime.pull_sync_worker.stop()
-                if runtime.health_refresh_worker is not None:
-                    runtime.health_refresh_worker.stop()
-                if runtime.retention_worker is not None:
-                    runtime.retention_worker.stop()
-                if runtime.failed_task_email_worker is not None:
-                    runtime.failed_task_email_worker.stop()
-                if runtime.outbox_relay is not None:
-                    runtime.outbox_relay.stop()
-                if runtime.pull_sync_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.pull_sync_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.pull_sync_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.pull_sync_task
-                    finally:
-                        runtime.pull_sync_task = None
-                if runtime.health_refresh_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.health_refresh_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.health_refresh_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.health_refresh_task
-                    finally:
-                        runtime.health_refresh_task = None
-                if runtime.retention_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.retention_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.retention_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.retention_task
-                    finally:
-                        runtime.retention_task = None
-                if runtime.failed_task_email_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.failed_task_email_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.failed_task_email_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.failed_task_email_task
-                    finally:
-                        runtime.failed_task_email_task = None
-                if runtime.outbox_relay_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(runtime.outbox_relay_task), timeout=5.0)
-                    except TimeoutError:
-                        runtime.outbox_relay_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await runtime.outbox_relay_task
-                    finally:
-                        runtime.outbox_relay_task = None
-                # A custom factory may return the same client more than once.
-                clients = {id(client): client for client in (runtime.http_client, *runtime._provider_http_clients)}
-                for client in clients.values():
-                    await client.aclose()
-                await runtime.redis.aclose()
-                if runtime.database is not None:
-                    await runtime.database.dispose()
-                if hasattr(app.state, self._app_state_key):
-                    delattr(app.state, self._app_state_key)
+                # Unwind in reverse registration order. A failed worker or client
+                # must not strand other tasks, connections, or application state.
+                async with AsyncExitStack() as cleanup:
+                    if hasattr(app.state, self._app_state_key):
+                        cleanup.callback(delattr, app.state, self._app_state_key)
+                    if runtime.database is not None:
+                        cleanup.push_async_callback(runtime.database.dispose)
+                    cleanup.push_async_callback(runtime.redis.aclose)
+                    # A custom factory may return the same client more than once.
+                    clients = {id(client): client for client in (runtime.http_client, *runtime._provider_http_clients)}
+                    for client in reversed(clients.values()):
+                        cleanup.push_async_callback(client.aclose)
+
+                    for task in (
+                        runtime.outbox_relay_task,
+                        runtime.failed_task_email_task,
+                        runtime.retention_task,
+                        runtime.health_refresh_task,
+                        runtime.pull_sync_task,
+                    ):
+                        if task is not None:
+                            cleanup.push_async_callback(_finish_worker, task)
+                    runtime.pull_sync_task = runtime.health_refresh_task = runtime.retention_task = None
+                    runtime.failed_task_email_task = runtime.outbox_relay_task = None
+                    for worker in (
+                        runtime.outbox_relay,
+                        runtime.failed_task_email_worker,
+                        runtime.retention_worker,
+                        runtime.health_refresh_worker,
+                        runtime.pull_sync_worker,
+                    ):
+                        if worker is not None:
+                            cleanup.callback(worker.stop)
+                    if runtime.recovery_task is not None:
+                        runtime.recovery_task.cancel()
+                        cleanup.push_async_callback(_finish_worker, runtime.recovery_task)
+                        runtime.recovery_task = None
 
         return lifespan()
 

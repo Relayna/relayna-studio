@@ -1234,6 +1234,40 @@ def test_lifespan_cancels_stuck_background_tasks(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_lifespan_closes_remaining_resources_after_shutdown_failure(monkeypatch, close_fails):
+    from contextlib import nullcontext
+
+    app = create_studio_app(
+        redis_url=REDIS_URL,
+        database_url=DATABASE_URL,
+        pull_sync_interval_seconds=None,
+        health_refresh_interval_seconds=None,
+        retention_prune_interval_seconds=None,
+    )
+    with pytest.raises(RuntimeError, match="client close failed") if close_fails else nullcontext():
+        async with app.router.lifespan_context(app):
+            runtime = get_studio_runtime(app)
+            if not close_fails:
+                runtime.pull_sync_task = asyncio.create_task(asyncio.sleep(60))
+                runtime.pull_sync_task.cancel()
+            close_redis = AsyncMock(wraps=runtime.redis.aclose)
+            dispose = AsyncMock(wraps=runtime.database.dispose)
+            monkeypatch.setattr(runtime.redis, "aclose", close_redis)
+            monkeypatch.setattr(runtime.database, "dispose", dispose)
+            if close_fails:
+                await runtime.http_client.aclose()
+                monkeypatch.setattr(
+                    runtime.http_client, "aclose", AsyncMock(side_effect=RuntimeError("client close failed"))
+                )
+    assert runtime.pull_sync_task is runtime.outbox_relay_task is None
+    assert all(client.is_closed for client in runtime._provider_http_clients)
+    close_redis.assert_awaited_once()
+    dispose.assert_awaited_once()
+    assert not hasattr(app.state, "studio")
+
+
+@pytest.mark.asyncio
 async def test_schema_has_required_constraints_indexes_and_audit_trigger(database: StudioDatabase) -> None:
     async with database.engine.connect() as connection:
         indexes = set(
