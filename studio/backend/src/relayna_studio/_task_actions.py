@@ -35,6 +35,7 @@ class _Confirmation(BaseModel):
     confirm_task_id: str
     event_id: str = Field(min_length=1, max_length=512)
     question_id: str | None = None
+    question_prompt: str | None = None
     revision: StrictInt | None = None
 
 
@@ -83,7 +84,7 @@ def _approval(document: _PortableCapabilities, event: dict[str, Any]) -> tuple[s
 
 
 async def _available(
-    federation: StudioFederationService, access: _Access, service_id: str, task_id: str
+    federation: StudioFederationService, access: _Access, service_id: str, task_id: str, *, include_prompt: bool = False
 ) -> dict[str, Any]:
     try:
         service = await federation._get_proxyable_service(service_id)
@@ -116,6 +117,8 @@ async def _available(
         allowed.add("cancel")
     if status == "waiting_for_approval" and (approval := _approval(document, event)):
         options["question_id"], options["revision"] = approval
+        if include_prompt and access.actions.intersection({"approve", "deny"}):
+            options["question_prompt"] = event["meta"]["interaction"]["question"]["prompt"]
         allowed.update(("approve", "deny"))
     return options | {"actions": sorted(access.actions & allowed)}
 
@@ -195,7 +198,9 @@ def _task_action_router(federation: StudioFederationService, database: StudioDat
         raise ValueError("Invalid RELAYNA_STUDIO_TASK_ACTIONS configuration") from None
 
     @router.get("/studio/tasks/{service_id}/{task_id}/actions")
-    async def options(request: Request, response: Response, service_id: str, task_id: str):
+    async def options(
+        request: Request, response: Response, service_id: str, task_id: str, include_prompt: bool = False
+    ):
         _admin(request)
         response.headers["Cache-Control"] = "no-store"
         access = grants.get(service_id)
@@ -204,7 +209,7 @@ def _task_action_router(federation: StudioFederationService, database: StudioDat
         async with database.sessions() as session:
             if await session.scalar(_reserved(json.dumps([service_id, task_id]))):
                 return {"attempted": True}
-        return await _available(federation, access, service_id, task_id)
+        return await _available(federation, access, service_id, task_id, include_prompt=include_prompt)
 
     @router.post("/studio/tasks/{service_id}/{task_id}/actions", status_code=202)
     async def submit(request: Request, service_id: str, task_id: str, command: _Confirmation):
@@ -218,12 +223,15 @@ def _task_action_router(federation: StudioFederationService, database: StudioDat
             access = grants.get(service_id)
             if not access or command.action not in access.actions:
                 raise HTTPException(403, "Action not delegated for this service.")
-            options = await _available(federation, access, service_id, task_id)
+            options = await _available(
+                federation, access, service_id, task_id, include_prompt=command.question_prompt is not None
+            )
             if (
                 command.confirm_task_id != task_id
                 or command.event_id != options.get("event_id")
                 or command.action not in options.get("actions", [])
                 or command.question_id != options.get("question_id")
+                or command.question_prompt != options.get("question_prompt")
                 or command.revision != options.get("revision")
             ):
                 raise HTTPException(409, _STALE)

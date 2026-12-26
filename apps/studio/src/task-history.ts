@@ -83,6 +83,7 @@ function readInteraction(event: Record<string, unknown>) {
     parentService: text(data.parent_service),
     parentRevision: nonnegativeInteger(data.parent_revision),
     actions: strings(data.allowed_actions),
+    allowsApproval: Array.isArray(data.allowed_actions) && data.allowed_actions.length === 1 && data.allowed_actions[0] === "approve",
     question: question && {
       id: text(question.id),
       prompt: text(question.prompt),
@@ -167,7 +168,6 @@ function isNewSnapshot(snapshot: Status, events: Status[]) {
   const last = events[events.length - 1];
   if (!last) return true;
   if (last.status && last.status !== snapshot.status && TASK_TERMINAL_STATUSES.has(last.status)) return false;
-  if (snapshot.eventId && events.some((item) => item.eventId === snapshot.eventId)) return false;
   if (last.timestamp && snapshot.timestamp && Date.parse(snapshot.timestamp) < Date.parse(last.timestamp)) return false;
   const next = snapshot.interaction;
   const previous = last.interaction;
@@ -236,12 +236,16 @@ export function interactionHistory(detail: StudioTaskDetail) {
   const events = history.map((event) => readStatus(event, gated));
   const snapshot = current && readStatus(current, gated);
 
-  // Studio reads latest status and retained history independently. Include a newer
-  // snapshot once, without collapsing distinct feedback events at the same revision.
-  if (snapshot && isNewSnapshot(snapshot, events)) events.push(snapshot);
-
   const rows = [];
   const revisions = new Map<number, Publication>();
+  // The two reads can disagree even when they share a cursor. Reconcile a
+  // duplicate publication without replaying its lifecycle or feedback twice.
+  const duplicate = snapshot?.eventId ? events.find((event) => event.eventId === snapshot.eventId) : undefined;
+  if (snapshot && !duplicate && isNewSnapshot(snapshot, events)) events.push(snapshot);
+  const copy = snapshot?.conversation;
+  if (copy?.published && copy.content && duplicate?.conversation?.published && duplicate.conversation.content === copy.content) {
+    retainPublication(revisions, copy.content, copy);
+  }
   let open: Status["interaction"] = null;
   let partial: Status | null = null;
   let revision = -1;
@@ -277,8 +281,10 @@ export function interactionHistory(detail: StudioTaskDetail) {
     if (!feedback || open?.revision !== next) open = null;
     if (!interaction && !conversation) continue;
     const request = status === "waiting_for_approval" ? "approve" : status === "waiting_for_input" ? "answer" : null;
-    if (interaction && request && (!interaction.actions || interaction.actions.includes(request))) open = interaction;
-    rows.push({ ...event, request });
+    const conflict = event === duplicate && (status !== snapshot?.status ||
+      JSON.stringify(interaction) !== JSON.stringify(snapshot?.interaction));
+    if (!conflict && interaction && request && (!interaction.actions || interaction.actions.includes(request))) open = interaction;
+    rows.push({ ...event, request, conflict });
   }
   const start = events.find((event) => event.status === "queued")?.timestamp;
   const delay = start && firstOutput ? Date.parse(firstOutput) - Date.parse(start) : -1;
