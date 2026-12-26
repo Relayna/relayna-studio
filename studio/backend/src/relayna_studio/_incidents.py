@@ -13,7 +13,7 @@ from ._incident_groups import _dimensions, _group_id, _resolve, _summarize, _tim
 from ._incident_store import _IncidentStore
 from .database import StudioDatabase
 from .federation import StudioFederationError, StudioFederationService
-from .registry import ServiceStatus
+from .registry import ServiceNotFoundError, ServiceStatus
 
 _TRIAGE_FIELDS = ("task_id", "queue_name", "source_queue_name", "stage", "error_type", "error_message", "failed_at")
 
@@ -48,11 +48,22 @@ class _IncidentService:
         self.page_budget = page_budget
 
     async def scan(self, environment: str | None = None, service_id: str | None = None) -> dict[str, Any]:
+        registry = self.federation.registry_service
+        if service_id:
+            try:
+                candidates = [await registry.get_service(service_id)]
+            except ServiceNotFoundError:
+                # A retained incident can outlive its service registration.
+                candidates = []
+        else:
+            candidates = await registry.list_services()
+
         services = [
             service
-            for service in await self.federation.registry_service.list_services()
+            for service in candidates
             if service.status != ServiceStatus.DISABLED
             and (not environment or service.environment == environment)
+            # get_service trims whitespace, but incident scopes must match exactly.
             and (not service_id or service.service_id == service_id)
         ]
         semaphore = asyncio.Semaphore(min(8, max(1, self.federation.search_max_concurrency)))

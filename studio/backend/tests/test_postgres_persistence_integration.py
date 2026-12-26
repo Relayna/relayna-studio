@@ -2066,7 +2066,7 @@ async def test_incident_inbox_live_counts_durable_triage_split_merge_and_conflic
         }
 
     federation = SimpleNamespace(
-        registry_service=SimpleNamespace(list_services=registry.list_records),
+        registry_service=ServiceRegistryService(store=registry),
         list_failed_tasks=AsyncMock(side_effect=read),
         search_max_concurrency=2,
     )
@@ -2130,9 +2130,13 @@ async def test_incident_inbox_live_counts_durable_triage_split_merge_and_conflic
             )
             assert sorted(response.status_code for response in edits) == [200, 409]
             await registry.delete("payments-api")
+            federation.list_failed_tasks.reset_mock()
             absent = (await client.get(path)).json()
             assert absent["failure_count"] == 0 and absent["history"]
+            assert absent["coverage"] == []
             assert absent["owner"] in {"A", "B"}
+            assert (await client.post(f"{path}/split", json={"revision": 6, "failure_ids": ["0"]})).status_code == 409
+            federation.list_failed_tasks.assert_not_awaited()
     finally:
         reset_actor_user_id(actor)
     async with database.sessions() as session:

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from relayna_studio._incident_groups import _dimensions, _group_id, _summarize
 from relayna_studio._incidents import _create_incident_router, _IncidentService
 from relayna_studio.federation import StudioFederationError
+from relayna_studio.registry import ServiceNotFoundError
 
 
 def _failure(fid: str, **values):
@@ -31,7 +32,7 @@ def _service(sid="payments", env="prod", status="healthy"):
 
 def _handler(services, reader, budget=20):
     federation = SimpleNamespace(
-        registry_service=SimpleNamespace(list_services=AsyncMock(return_value=services)),
+        registry_service=SimpleNamespace(list_services=AsyncMock(return_value=services), get_service=AsyncMock()),
         list_failed_tasks=AsyncMock(side_effect=reader),
         search_max_concurrency=2,
     )
@@ -73,11 +74,62 @@ async def test_scan_uses_every_page_dedupes_and_scopes_before_reads():
 
     handler = _handler([_service(), _service("staging", "stage"), _service("off", status="disabled")], read)
     result = await handler.scan("prod")
+    handler.federation.registry_service.list_services.assert_awaited_once_with()
+    handler.federation.registry_service.get_service.assert_not_awaited()
     assert result["complete"] is True
     assert result["observed_failures"] == 2
     assert result["coverage"][0]["pages"] == 3
     assert handler.federation.list_failed_tasks.await_count == 3
     assert "body" not in result["evidence"][0]
+
+
+@pytest.mark.asyncio
+async def test_scoped_scan_reads_only_the_requested_service_and_preserves_partial_evidence():
+    handler = _handler([], [{"items": [_failure("1")], "next_cursor": "more"}, TimeoutError()])
+    registry = handler.federation.registry_service
+    registry.get_service.return_value = _service()
+
+    result = await handler.scan("prod", "payments")
+
+    registry.get_service.assert_awaited_once_with("payments")
+    registry.list_services.assert_not_awaited()
+    assert [item["failure_id"] for item in result["evidence"]] == ["1"]
+    assert result["complete"] is False
+    assert result["coverage"][0]["status"] == "unavailable"
+    assert result["coverage"][0]["observed_failures"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "record"),
+    [
+        ("payments", None),
+        ("payments", _service(status="disabled")),
+        ("payments", _service(env="stage")),
+        (" payments ", _service()),  # Registry lookups strip whitespace.
+    ],
+)
+async def test_scoped_scan_skips_missing_disabled_or_mismatched_services(requested, record):
+    handler = _handler([_service("other")], lambda **_: {"items": []})
+    registry = handler.federation.registry_service
+    if record is None:
+        registry.get_service.side_effect = ServiceNotFoundError()
+    else:
+        registry.get_service.return_value = record
+
+    result = await handler.scan("prod", requested)
+
+    registry.list_services.assert_not_awaited()
+    handler.federation.list_failed_tasks.assert_not_awaited()
+    assert result["coverage"] == result["evidence"] == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_scan_propagates_registry_outages():
+    handler = _handler([], None)
+    handler.federation.registry_service.get_service.side_effect = ConnectionError("registry unavailable")
+    with pytest.raises(ConnectionError, match="registry unavailable"):
+        await handler.scan("prod", "payments")
 
 
 @pytest.mark.asyncio
