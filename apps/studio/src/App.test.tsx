@@ -496,6 +496,13 @@ function customPodLabelMetricsResponse() {
   };
 }
 
+function navigateTo(path: string) {
+  act(() => {
+    window.history.pushState({}, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+}
+
 async function openTaskTelemetry() {
   const summary = await screen.findByText("Task Logs", { selector: "summary" });
   await act(async () => {
@@ -1344,6 +1351,42 @@ describe("App", () => {
     } = observedPayload;
     expect(capturedPayload.log_config?.source_label).toBeNull();
     expect(capturedPayload.log_config?.service_selector_labels).toEqual({ app: "payments-api" });
+  });
+
+  it("isolates activity, logs and a pending connection test when switching services", async () => {
+    services.push({ ...buildMockService(), service_id: "orders-api", name: "Orders API" });
+    window.history.replaceState({}, "", "/services/payments-api");
+    const original = fetchMock.getMockImplementation()!;
+    let finishProbe!: (response: Response) => void;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/studio/services/payments-api/events?")) {
+        return original("/studio/tasks/payments-api/task-123/events?limit=50", init);
+      }
+      if (url === "/studio/services/payments-api/logs?limit=1") {
+        return new Promise<Response>((resolve) => { finishProbe = resolve; });
+      }
+      if (url.startsWith("/studio/services/orders-api/events?")) return jsonResponse({ detail: "Activity unavailable" }, 503);
+      if (url.startsWith("/studio/services/orders-api/logs?")) return jsonResponse({ detail: "Logs unavailable" }, 503);
+      return original(input, init);
+    });
+
+    render(<App />);
+    await screen.findByText("service log line");
+    await screen.findByRole("link", { name: "task-123" });
+    fireEvent.click(screen.getByRole("button", { name: "Test telemetry connections" }));
+    await waitFor(() => expect(finishProbe).toBeDefined());
+
+    navigateTo("/services/orders-api");
+    await screen.findByRole("heading", { name: "Orders API" });
+    await screen.findByText("Activity unavailable");
+    await screen.findByText("Logs unavailable");
+    await act(async () => finishProbe(jsonResponse({ count: 0, items: [] })));
+    expect(screen.queryByText("Logs: query succeeded")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "task-123" })).not.toBeInTheDocument();
+    expect(screen.queryByText("service log line")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Test telemetry connections" }));
+    await screen.findByText("Logs: Logs unavailable");
   });
 
   it("navigates from the service list to the routed service detail page", async () => {
@@ -2849,6 +2892,26 @@ describe("App", () => {
     await waitFor(() => expect(attempts).toBe(2));
   });
 
+  it.each([
+    ["indexed", "", "upstream_timeout"],
+    ["broker", "?mode=broker&task_id=task-123", "broker_rejected"],
+  ])("drops %s DLQ rows when the next service denies access", async (_, query, reason) => {
+    services.push({ ...buildMockService(), service_id: "orders-api", name: "Orders API" });
+    window.history.replaceState({}, "", "/services/payments-api/dlq" + query);
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).startsWith("/studio/services/orders-api/")
+      ? jsonResponse({ detail: "DLQ access denied" }, 403) : original(input, init));
+    render(<App />);
+    await screen.findByText(reason);
+
+    navigateTo("/services/orders-api/dlq" + query);
+    await screen.findAllByText("DLQ access denied");
+    expect(screen.getByText("Orders API")).toBeInTheDocument();
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No .*DLQ messages matched/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load Next Page" })).not.toBeInTheDocument();
+  });
+
   it("renders the DLQ explorer, applies pagination, and links back to task detail", async () => {
     window.history.replaceState({}, "", "/services/payments-api/dlq");
 
@@ -4163,6 +4226,24 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test telemetry connections" })); await screen.findByText("Logs: query succeeded · Metrics: query failed");
   });
 
+  it.each(["navigation", "reload", "trace reload"])("closes span details after denied %s", async (action) => {
+    window.history.replaceState({}, "", "/tasks/payments-api/task-123");
+    render(<App />);
+    await openTaskTelemetry();
+    fireEvent.click(await screen.findByRole("button", { name: "View Span" }));
+    const dialog = screen.getByRole("dialog", { name: "Span Details" });
+    expect(within(dialog).getByDisplayValue(/tempo-public/)).toBeInTheDocument();
+
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).startsWith("/studio/tasks/payments-api/")
+      ? jsonResponse({ detail: "Task access denied" }, 403) : original(input, init));
+    if (action === "navigation") navigateTo("/tasks/payments-api/restricted");
+    else fireEvent.click(screen.getByRole("button", { name: action === "reload" ? "Reload" : "Reload Trace" }));
+    await screen.findAllByText("Task access denied");
+    expect(screen.queryByRole("dialog", { name: "Span Details" })).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue(/tempo-public/)).not.toBeInTheDocument();
+  });
+
   it("reloads task investigations, joins and filters while sharing telemetry windows", async () => {
     services[0] = { ...services[0], metrics_config: { provider: "prometheus", base_url: "https://prometheus.example.test", service_selector_labels: { app: "payments-api" } } };
     window.history.replaceState({}, "", "/tasks/payments-api/task-123"); render(<App />); await openTaskTelemetry();
@@ -4292,6 +4373,23 @@ describe("App", () => {
     });
     render(<App />); await waitFor(() => expect(release).toBeDefined()); fireEvent.change(screen.getByPlaceholderText("task_id"), { target: { value: "new" } }); fireEvent.click(screen.getByRole("button", { name: "Search" })); await screen.findByText("Matches:");
     await act(async () => release()); expect(screen.queryByText("Late old search")).not.toBeInTheDocument(); expect(screen.queryByRole("link", { name: "old" })).not.toBeInTheDocument(); expect(screen.getByText("Matches:")).toBeInTheDocument();
+  });
+
+  it("reports a total scoped search failure without stale matches or a false zero", async () => {
+    window.history.replaceState({}, "", "/tasks/search?environment=prod&task_id=task-123");
+    render(<App />);
+    await screen.findByText("Matches:");
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).startsWith("/studio/tasks/search?")
+      ? jsonResponse({ detail: "Index unavailable" }, 503) : original(input, init));
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Search unavailable: payments-api: Index unavailable");
+    expect(screen.queryByText("Matches:")).not.toBeInTheDocument();
+    expect(screen.queryByText("No retained task matches found.")).not.toBeInTheDocument();
+    fetchMock.mockImplementation(original);
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await screen.findByText("Matches:");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("reports partial scoped task searches and unavailable browser storage", async () => {
