@@ -380,6 +380,26 @@ export function MonitorWorkspace({
         .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)),
     [logs.data],
   );
+  // Row clocks use the browser defaults. Keep them in sync with the footer
+  // even if the operator changes locale or time zone with the workspace open.
+  const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  const logRows = useMemo(
+    () => (
+      <tbody>
+        {items.map((item, index) => (
+          <MonitorLogRow
+            key={`${item.timestamp}:${item.source}:${index}`}
+            item={item}
+            expanded={sameLog(inspectedLog, item)}
+            onInspect={() =>
+              setInspectedLog((old) => (sameLog(old, item) ? null : item))
+            }
+          />
+        ))}
+      </tbody>
+    ),
+    [items, inspectedLog, locale, timeZone],
+  );
   const timeline = useMemo(
     () =>
       [...(events.data?.items || [])].sort(
@@ -609,7 +629,7 @@ export function MonitorWorkspace({
             />
           </label>
           <button type="submit">Apply range</button>
-          <span>{Intl.DateTimeFormat().resolvedOptions().timeZone}</span>
+          <span>{timeZone}</span>
         </form>
       )}
       {(rangeError || !customValid) && (
@@ -915,28 +935,7 @@ export function MonitorWorkspace({
                   <th scope="col">Message</th>
                 </tr>
               </thead>
-              <tbody>
-                {items.map((item, index) => (
-                  <MonitorLogRow
-                    key={`${item.timestamp}:${item.source}:${index}`}
-                    item={item}
-                    expanded={
-                      inspectedLog?.timestamp === item.timestamp &&
-                      inspectedLog?.message === item.message &&
-                      inspectedLog?.source === item.source
-                    }
-                    onInspect={() =>
-                      setInspectedLog((old) =>
-                        old?.timestamp === item.timestamp &&
-                        old?.message === item.message &&
-                        old?.source === item.source
-                          ? null
-                          : item,
-                      )
-                    }
-                  />
-                ))}
-              </tbody>
+              {logRows}
             </table>
             {service.log_config &&
               !logs.loading &&
@@ -957,7 +956,7 @@ export function MonitorWorkspace({
           )}
           <footer>
             {items.length} entries shown · Latest 200 matching entries ·{" "}
-            {Intl.DateTimeFormat().resolvedOptions().timeZone}
+            {timeZone}
           </footer>
         </div>
       </div>
@@ -1004,6 +1003,14 @@ export function MonitorWorkspace({
         </section>
       )}
     </section>
+  );
+}
+
+function sameLog(selected: StudioLogEntry | null, item: StudioLogEntry) {
+  return (
+    selected?.timestamp === item.timestamp &&
+    selected?.message === item.message &&
+    selected?.source === item.source
   );
 }
 
