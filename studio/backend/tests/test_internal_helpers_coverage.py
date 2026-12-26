@@ -1467,8 +1467,9 @@ async def test_federation_join_resolution_warning_and_empty_edges(monkeypatch: p
         return [], [federation.FederatedError(detail="offline", code="offline")]
 
     monkeypatch.setattr(federation.StudioFederationService, "_find_task_matches", with_error)
+    peers = [make_event_record(service_id="peer")]
     match, warning = await service._resolve_join_candidate(
-        [], source_task_ref=source_ref, join_kind="correlation_id", matched_value="corr"
+        peers, source_task_ref=source_ref, join_kind="correlation_id", matched_value="corr"
     )
     assert match is None and warning is not None and warning.code == "incomplete_join_candidate_scan"
 
@@ -1478,7 +1479,7 @@ async def test_federation_join_resolution_warning_and_empty_edges(monkeypatch: p
 
     monkeypatch.setattr(federation.StudioFederationService, "_find_task_matches", empty)
     assert await service._resolve_join_candidate(
-        [], source_task_ref=source_ref, join_kind="correlation_id", matched_value="corr"
+        peers, source_task_ref=source_ref, join_kind="correlation_id", matched_value="corr"
     ) == (None, None)
 
 

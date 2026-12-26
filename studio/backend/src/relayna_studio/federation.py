@@ -799,17 +799,15 @@ class StudioFederationService:
         join_kind: JoinKind,
         matched_value: str,
     ) -> tuple[_SearchTaskMatch | None, StudioJoinWarning | None]:
-        candidate_matches, candidate_errors = await self._find_task_matches(
+        other_services = [service for service in services if service.service_id != source_task_ref.service_id]
+        if not other_services:
+            return None, None
+
+        cross_service_matches, candidate_errors = await self._find_task_matches(
             matched_value,
-            services,
+            other_services,
             include_errors=False,
         )
-        cross_service_matches = [
-            match
-            for match in candidate_matches
-            if match.item.service_id != source_task_ref.service_id
-            and (match.item.service_id, match.item.task_id) != (source_task_ref.service_id, source_task_ref.task_id)
-        ]
         if candidate_errors:
             return None, StudioJoinWarning(
                 code="incomplete_join_candidate_scan",
