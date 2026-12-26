@@ -376,13 +376,35 @@ export function orderTracePathNodes(nodes: StudioTracePathNode[], edges: StudioT
     if (!indexById.has(edge.source) || !indexById.has(edge.target)) {
       return;
     }
-    outgoing.set(edge.source, [...(outgoing.get(edge.source) || []), edge.target]);
+    const targets = outgoing.get(edge.source) ?? [];
+    targets.push(edge.target);
+    outgoing.set(edge.source, targets);
     incomingCount.set(edge.target, (incomingCount.get(edge.target) || 0) + 1);
   });
 
-  const queue = nodes
-    .filter((node) => (incomingCount.get(node.id) || 0) === 0)
-    .sort((left, right) => traceNodeKindRank(left.kind) - traceNodeKindRank(right.kind) || indexById.get(left.id)! - indexById.get(right.id)!);
+  const compare = (left: StudioTracePathNode, right: StudioTracePathNode) =>
+    traceNodeKindRank(left.kind) - traceNodeKindRank(right.kind) || indexById.get(left.id)! - indexById.get(right.id)!;
+  const queue = nodes.filter((node) => incomingCount.get(node.id) === 0).sort(compare);
+
+  function enqueue(target: StudioTracePathNode) {
+    if (!queue.length || compare(queue[queue.length - 1], target) <= 0) {
+      queue.push(target);
+      return;
+    }
+    // Insert after equal entries to preserve stable order without re-sorting the queue.
+    let low = 0;
+    let high = queue.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (compare(queue[mid], target) <= 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    queue.splice(low, 0, target);
+  }
+
   const ordered: StudioTracePathNode[] = [];
   const seen = new Set<string>();
 
@@ -397,12 +419,7 @@ export function orderTracePathNodes(nodes: StudioTracePathNode[], edges: StudioT
       const nextCount = (incomingCount.get(targetId) || 0) - 1;
       incomingCount.set(targetId, nextCount);
       if (nextCount === 0) {
-        const target = nodes[indexById.get(targetId)!];
-        queue.push(target);
-        queue.sort(
-          (left, right) =>
-            traceNodeKindRank(left.kind) - traceNodeKindRank(right.kind) || indexById.get(left.id)! - indexById.get(right.id)!,
-        );
+        enqueue(nodes[indexById.get(targetId)!]);
       }
     });
   }
