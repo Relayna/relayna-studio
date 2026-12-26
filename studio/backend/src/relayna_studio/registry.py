@@ -257,6 +257,14 @@ class ServiceRecord(BaseModel):
             normalized.append(stripped)
         return normalized
 
+    def _parse_capabilities(self) -> CapabilityDocument | None:
+        if not self.capabilities:
+            return None
+        try:
+            return CapabilityDocument.model_validate(self.capabilities)
+        except ValidationError:
+            return None
+
 
 class CreateServiceRequest(BaseModel):
     service_id: str = Field(min_length=1)

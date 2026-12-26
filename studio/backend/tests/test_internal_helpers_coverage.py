@@ -43,7 +43,9 @@ def test_federation_cursor_string_collection_and_payload_helpers() -> None:
     assert federation._normalize_string(3) == "3"
     assert federation._first_distinct_string([None, "", "a", "b"], exclude="a") == "b"
     assert federation._first_distinct_string([], exclude=None) is None
-    assert [item.task_id for item in federation._pointers_for_task_ids("svc", ["a", "a", None, " b "])] == ["a", "b"]
+    pointers = federation._pointers_for_task_ids("svc", ["a", "a", None, " b "])
+    ref = federation.build_task_ref(service_id="svc", task_id="task", parent_refs=pointers)
+    assert [item.task_id for item in ref.parent_refs] == ["a", "b"]
     assert federation._task_ref_from_payload(None) is None
     assert federation._task_ref_from_payload({}) is None
     task_ref = federation._task_ref_from_payload(
@@ -62,9 +64,6 @@ def test_federation_cursor_string_collection_and_payload_helpers() -> None:
         {"task_ref": {"service_id": "svc", "task_id": "task", "correlation_id": "corr"}}
     )
     assert task_ref is not None and task_ref.correlation_id == "corr"
-    assert federation._payload_task_id({"task_ref": {"task_id": "nested"}}) is None
-    assert federation._payload_task_id({"task_id": "direct"}) == "direct"
-    assert federation._payload_task_id(None) is None
     assert federation._history_events(None) == []
     assert federation._history_events({"events": [None, {"task_id": "one"}, "bad"]}) == [{"task_id": "one"}]
     assert federation._graph_related_task_ids(None) == []
@@ -1211,8 +1210,6 @@ async def test_federation_search_join_builder_materializes_joined_items(monkeypa
         detail_path="/joined/corr",
     )
     bundle = federation._TaskDetailBundle(
-        service=source_service,
-        task_id="task",
         task_ref=source_ref,
         latest_status=None,
         history=None,

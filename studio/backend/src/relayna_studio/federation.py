@@ -52,6 +52,9 @@ from .registry import (
     ServiceStatus,
     StudioOutboundUrlPolicy,
 )
+from .registry import (
+    _default_async_client_factory as _default_async_client_factory,
+)
 
 if TYPE_CHECKING:
     from ._ecosystem_evidence import _SpooltailEvidence
@@ -71,13 +74,8 @@ SERVICE_FAILED_TASK_RETRY_PATH = "/failed-tasks/{failure_id}/retry"
 SERVICE_BROKER_DLQ_MESSAGES_PATH = "/broker/dlq/messages"
 SERVICE_EXECUTION_GRAPH_PATH = "/executions/{task_id}/graph"
 SERVICE_RUNTIME_BACKPRESSURE_PATH = "/relayna/runtime/backpressure"
-TASK_SEARCH_QUERY = Query(min_length=1)
 JOIN_MODE_QUERY = Query(default=JoinMode.NONE)
 JSON_BODY = Body(default_factory=dict)
-
-
-def _default_async_client_factory(timeout_seconds: float) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout_seconds)
 
 
 def _decode_failed_task_cursor(cursor: str) -> int:
@@ -155,8 +153,6 @@ class _SearchTaskMatch:
 
 @dataclass(slots=True)
 class _TaskDetailBundle:
-    service: ServiceRecord
-    task_id: str
     task_ref: StudioTaskRef
     latest_status: dict[str, Any] | None
     history: dict[str, Any] | None
@@ -628,7 +624,7 @@ class StudioFederationService:
                 if latest_status is None:
                     return None, None
                 task_ref = _task_ref_from_payload(latest_status)
-                resolved_task_id = _payload_task_id(latest_status) or normalized_task_id
+                resolved_task_id = _normalize_string(latest_status.get("task_id")) or normalized_task_id
                 if task_ref is None:
                     task_ref = build_task_ref(service_id=service.service_id, task_id=resolved_task_id)
                 return (
@@ -654,18 +650,11 @@ class StudioFederationService:
 
     async def _build_task_detail_bundle(self, service: ServiceRecord, task_id: str) -> _TaskDetailBundle:
         normalized_task_id = task_id.strip()
-        latest_task = asyncio.create_task(self._capture(self._fetch_status(service, normalized_task_id)))
-        history_task = asyncio.create_task(self._capture(self._fetch_history(service, task_id=normalized_task_id)))
-        dlq_task = asyncio.create_task(
-            self._capture(self._fetch_dlq_messages(service, task_id=normalized_task_id, limit=50))
-        )
-        graph_task = asyncio.create_task(self._capture(self._fetch_execution_graph(service, normalized_task_id)))
-
         latest_result, history_result, dlq_result, graph_result = await asyncio.gather(
-            latest_task,
-            history_task,
-            dlq_task,
-            graph_task,
+            self._capture(self._fetch_status(service, normalized_task_id)),
+            self._capture(self._fetch_history(service, task_id=normalized_task_id)),
+            self._capture(self._fetch_dlq_messages(service, task_id=normalized_task_id, limit=50)),
+            self._capture(self._fetch_execution_graph(service, normalized_task_id)),
         )
 
         errors: list[FederatedError] = []
@@ -713,8 +702,6 @@ class StudioFederationService:
             execution_graph = dict(execution_graph) | {"task_ref": task_ref.model_dump(mode="json")}
 
         return _TaskDetailBundle(
-            service=service,
-            task_id=normalized_task_id,
             task_ref=task_ref,
             latest_status=latest_status,
             history=history,
@@ -730,35 +717,11 @@ class StudioFederationService:
         *,
         join: JoinMode,
     ) -> tuple[list[StudioTaskJoin], list[StudioJoinWarning]]:
-        joined_refs: list[StudioTaskJoin] = []
-        join_warnings: list[StudioJoinWarning] = []
-        seen: set[tuple[str, str, str, str]] = set()
-
-        for join_kind, matched_value in self._collect_join_candidates(
-            bundle.task_ref, bundle.execution_graph, join=join
-        ):
-            match, warning = await self._resolve_join_candidate(
-                services,
-                source_task_ref=bundle.task_ref,
-                join_kind=join_kind,
-                matched_value=matched_value,
-            )
-            if warning is not None:
-                join_warnings.append(warning)
-            if match is None:
-                continue
-            key = (match.item.service_id, match.item.task_id, join_kind, matched_value)
-            if key in seen:
-                continue
-            seen.add(key)
-            joined_refs.append(
-                StudioTaskJoin(
-                    task_ref=match.item.task_ref,
-                    join_kind=join_kind,
-                    matched_value=matched_value,
-                )
-            )
-        return joined_refs, _dedupe_join_warnings(join_warnings)
+        items, warnings = await self._resolve_joins([bundle], services, join=join)
+        return [
+            StudioTaskJoin(task_ref=item.task_ref, join_kind=item.join_kind, matched_value=item.matched_value)
+            for item in items
+        ], warnings
 
     async def _build_search_joins(
         self,
@@ -770,6 +733,15 @@ class StudioFederationService:
         bundles = await asyncio.gather(
             *(self._build_task_detail_bundle(match.service, match.item.task_id) for match in exact_matches)
         )
+        return await self._resolve_joins(bundles, services, join=join)
+
+    async def _resolve_joins(
+        self,
+        bundles: Iterable[_TaskDetailBundle],
+        services: list[ServiceRecord],
+        *,
+        join: JoinMode,
+    ) -> tuple[list[StudioJoinedTaskSearchItem], list[StudioJoinWarning]]:
         joined_items: list[StudioJoinedTaskSearchItem] = []
         join_warnings: list[StudioJoinWarning] = []
         seen: set[tuple[str, str, str, str]] = set()
@@ -1210,8 +1182,8 @@ class StudioFederationService:
                 items.append(item)
                 continue
             normalized_item = dict(item) | {"service_id": service.service_id}
-            task_id = self._payload_value(service, item, "task_id") or _normalize_string(item.get("correlation_id"))
             correlation_id = _normalize_string(item.get("correlation_id"))
+            task_id = self._payload_value(service, item, "task_id") or correlation_id
             if task_id is not None:
                 normalized_item["task_id"] = task_id
                 normalized_item["task_ref"] = build_task_ref(
@@ -1223,22 +1195,7 @@ class StudioFederationService:
         return dict(payload) | {"service_id": service.service_id, "items": items}
 
     def _normalize_broker_dlq_messages_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:
-        items: list[Any] = []
-        for item in payload.get("items", []):
-            if not isinstance(item, dict):
-                items.append(item)
-                continue
-            normalized_item = dict(item) | {"service_id": service.service_id}
-            task_id = self._payload_value(service, item, "task_id") or _normalize_string(item.get("correlation_id"))
-            correlation_id = _normalize_string(item.get("correlation_id"))
-            if task_id is not None:
-                normalized_item["task_id"] = task_id
-                normalized_item["task_ref"] = build_task_ref(
-                    service_id=service.service_id,
-                    task_id=task_id,
-                    correlation_id=correlation_id,
-                ).model_dump(mode="json")
-            items.append(normalized_item)
+        items = self._normalize_dlq_messages_payload(service, payload)["items"]
         return {"service_id": service.service_id, "items": items}
 
     def _normalize_failed_tasks_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1568,12 +1525,7 @@ class StudioFederationService:
         return capability_document.service_metadata.compatibility != "capabilities_v1"
 
     def _capability_document(self, service: ServiceRecord) -> CapabilityDocument | None:
-        if not service.capabilities:
-            return None
-        try:
-            return CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            return None
+        return service._parse_capabilities()
 
     def _map_query_params(self, service: ServiceRecord, params: Mapping[str, Any] | None) -> dict[str, Any]:
         if params is None:
@@ -1856,7 +1808,6 @@ def _latest_history_event(events: list[Any]) -> dict[str, Any]:
             status_code=502,
             detail="Relayna history response returned an invalid event shape.",
             code="invalid_response_shape",
-            retryable=False,
         )
     return latest
 
@@ -1885,18 +1836,7 @@ def _first_distinct_string(values: Iterable[str | None], *, exclude: str | None 
 
 
 def _pointers_for_task_ids(service_id: str, task_ids: Iterable[str | None]) -> list[StudioTaskPointer]:
-    pointers: list[StudioTaskPointer] = []
-    seen: set[tuple[str, str]] = set()
-    for task_id in task_ids:
-        normalized = _normalize_string(task_id)
-        if normalized is None:
-            continue
-        key = (service_id, normalized)
-        if key in seen:
-            continue
-        seen.add(key)
-        pointers.append(build_task_pointer(service_id, normalized))
-    return pointers
+    return [build_task_pointer(service_id, value) for task_id in task_ids if (value := _normalize_string(task_id))]
 
 
 def _task_ref_from_payload(payload: Mapping[str, Any] | None) -> StudioTaskRef | None:
@@ -1911,21 +1851,10 @@ def _task_ref_from_payload(payload: Mapping[str, Any] | None) -> StudioTaskRef |
         return None
 
 
-def _payload_task_id(payload: Mapping[str, Any] | None) -> str | None:
-    if payload is None:
-        return None
-    return _normalize_string(payload.get("task_id"))
-
-
 def _event_correlation_id(service: ServiceRecord, event: Any) -> str | None:
     if not isinstance(event, Mapping):
         return None
-    capability_document = None
-    if service.capabilities:
-        try:
-            capability_document = CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            capability_document = None
+    capability_document = service._parse_capabilities()
     if capability_document is not None:
         alias = capability_document.alias_config_summary.payload_aliases.get("correlation_id")
         if isinstance(alias, str):
@@ -1941,12 +1870,7 @@ def _event_parent_task_ids(service: ServiceRecord, event: Any) -> list[str]:
     meta = event.get("meta")
     if not isinstance(meta, Mapping):
         return []
-    capability_document = None
-    if service.capabilities:
-        try:
-            capability_document = CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            capability_document = None
+    capability_document = service._parse_capabilities()
     if capability_document is not None:
         alias = capability_document.alias_config_summary.payload_aliases.get("parent_task_id")
         if isinstance(alias, str):
