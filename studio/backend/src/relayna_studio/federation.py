@@ -41,6 +41,7 @@ from .identity import (
     StudioTaskJoin,
     StudioTaskPointer,
     StudioTaskRef,
+    _task_detail_path,
     build_task_pointer,
     build_task_ref,
 )
@@ -51,6 +52,9 @@ from .registry import (
     ServiceRegistryService,
     ServiceStatus,
     StudioOutboundUrlPolicy,
+)
+from .registry import (
+    _default_async_client_factory as _default_async_client_factory,
 )
 
 if TYPE_CHECKING:
@@ -71,18 +75,8 @@ SERVICE_FAILED_TASK_RETRY_PATH = "/failed-tasks/{failure_id}/retry"
 SERVICE_BROKER_DLQ_MESSAGES_PATH = "/broker/dlq/messages"
 SERVICE_EXECUTION_GRAPH_PATH = "/executions/{task_id}/graph"
 SERVICE_RUNTIME_BACKPRESSURE_PATH = "/relayna/runtime/backpressure"
-TASK_SEARCH_QUERY = Query(min_length=1)
 JOIN_MODE_QUERY = Query(default=JoinMode.NONE)
 JSON_BODY = Body(default_factory=dict)
-
-
-def _default_async_client_factory(timeout_seconds: float) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout_seconds)
-
-
-def _encode_failed_task_cursor(offset: int) -> str:
-    raw = json.dumps({"offset": str(offset)}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
 
 
 def _decode_failed_task_cursor(cursor: str) -> int:
@@ -160,8 +154,6 @@ class _SearchTaskMatch:
 
 @dataclass(slots=True)
 class _TaskDetailBundle:
-    service: ServiceRecord
-    task_id: str
     task_ref: StudioTaskRef
     latest_status: dict[str, Any] | None
     history: dict[str, Any] | None
@@ -327,8 +319,9 @@ class StudioFederationService:
                     positions = decoded["positions"]
                     if not isinstance(positions, dict) or any(
                         not isinstance(value, dict)
-                        or not isinstance(value.get("skip", 0), int)
-                        or value.get("skip", 0) < 0
+                        or type(value.get("skip")) is not int
+                        or value["skip"] < 0
+                        or not isinstance(value.get("done", False), bool)
                         or value.get("cursor") is not None
                         and not isinstance(value["cursor"], str)
                         for value in positions.values()
@@ -338,17 +331,52 @@ class StudioFederationService:
                     legacy_offset = _decode_failed_task_cursor(cursor)
             except (ValueError, KeyError, TypeError, binascii.Error) as exc:
                 raise StudioFederationError(status_code=400, detail="Invalid cursor.", code="invalid_cursor") from exc
-        services = [
-            service
-            for service in await self.registry_service.list_services()
-            if service.status != ServiceStatus.DISABLED
-        ]
+        services = await self._list_queryable_services()
         semaphore = asyncio.Semaphore(max(1, self.search_max_concurrency))
         pages: dict[str, list[dict[str, Any]]] = {}
         following: dict[str, str | None] = {}
         errors: list[dict[str, Any]] = []
         scanned: set[str] = set()
         unavailable: set[str] = set()
+
+        visited: set[tuple[str, str | None]] = set()
+
+        async def read_until_item(service: ServiceRecord, position: dict[str, Any]) -> None:
+            sid = service.service_id
+            while True:
+                visited.add((sid, position.get("cursor")))
+                payload = await self._fetch_failed_tasks(
+                    service,
+                    service_name=service_name,
+                    queue_name=queue_name,
+                    dlq_name=dlq_name,
+                    error_type=error_type,
+                    status=status,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    investigation_status=investigation_status,
+                    failed_from=failed_from,
+                    failed_to=failed_to,
+                    cursor=position.get("cursor"),
+                    limit=50,
+                )
+                next_cursor = payload.get("next_cursor")
+                if next_cursor and (sid, next_cursor) in visited:
+                    raise StudioFederationError(
+                        status_code=502,
+                        detail="Repeated failed task cursor.",
+                        code="invalid_response_shape",
+                        service_id=sid,
+                    )
+                items = payload["items"][position["skip"] :]
+                if items or not next_cursor:
+                    pages[sid] = items
+                    following[sid] = next_cursor
+                    position["done"] = not items
+                    scanned.add(sid)
+                    return
+                # A filtered page cannot compete in the merge until we find its next item.
+                position.update(cursor=next_cursor, skip=0)
 
         async def fetch_page(service: ServiceRecord) -> None:
             sid = service.service_id
@@ -358,21 +386,7 @@ class StudioFederationService:
             async with semaphore:
                 try:
                     async with asyncio.timeout(10):
-                        payload = await self._fetch_failed_tasks(
-                            service,
-                            service_name=service_name,
-                            queue_name=queue_name,
-                            dlq_name=dlq_name,
-                            error_type=error_type,
-                            status=status,
-                            task_id=task_id,
-                            worker_id=worker_id,
-                            investigation_status=investigation_status,
-                            failed_from=failed_from,
-                            failed_to=failed_to,
-                            cursor=position.get("cursor"),
-                            limit=50,
-                        )
+                        await read_until_item(service, position)
                 except (StudioFederationError, TimeoutError) as exc:
                     error = (
                         exc
@@ -388,16 +402,6 @@ class StudioFederationService:
                     errors.append(error.to_model().model_dump(mode="json"))
                     unavailable.add(sid)
                     return
-            scanned.add(sid)
-            pages[sid] = [item for item in payload.get("items", []) if isinstance(item, dict)][position["skip"] :]
-            following[sid] = payload.get("next_cursor")
-            if not pages[sid]:
-                # Filtered upstream pages can be empty but still have continuation.
-                following_cursor = following[sid]
-                if following_cursor and following_cursor != position.get("cursor"):
-                    positions[sid] = {"cursor": following_cursor, "skip": 0}
-                else:
-                    position["done"] = True
 
         await asyncio.gather(*(fetch_page(service) for service in services))
         by_id = {service.service_id: service for service in services}
@@ -418,7 +422,7 @@ class StudioFederationService:
                 page.append(item)
             if not pages[sid]:
                 next_upstream = following[sid]
-                if next_upstream and next_upstream != positions[sid].get("cursor"):
+                if next_upstream:
                     positions[sid] = {"cursor": next_upstream, "skip": 0}
                     if len(page) < limit:
                         await fetch_page(by_id[sid])
@@ -529,6 +533,8 @@ class StudioFederationService:
         join: JoinMode = JoinMode.NONE,
     ) -> StudioTaskDetailResponse:
         normalized_task_id = task_id.strip()
+        if not normalized_task_id:
+            raise StudioFederationError(status_code=422, detail="A task ID is required.", code="invalid_task_id")
         service = await self._get_proxyable_service(service_id)
         bundle = await self._build_task_detail_bundle(service, normalized_task_id)
         document = self._capability_document(service)
@@ -574,7 +580,10 @@ class StudioFederationService:
         except StudioFederationError as exc:
             if exc.code != "unsupported_route":
                 raise
-        history = await self._fetch_history(service, task_id=task_id, start_offset="last", max_scan=1)
+        if self._has_task_history(service):
+            history = await self._fetch_history(service, task_id=task_id)
+        else:
+            history = await self._fetch_history(service, task_id=task_id, start_offset="last", max_scan=1)
         events = history.get("events")
         if not isinstance(events, list) or not events:
             return None
@@ -618,7 +627,7 @@ class StudioFederationService:
                 if latest_status is None:
                     return None, None
                 task_ref = _task_ref_from_payload(latest_status)
-                resolved_task_id = _payload_task_id(latest_status) or normalized_task_id
+                resolved_task_id = _normalize_string(latest_status.get("task_id")) or normalized_task_id
                 if task_ref is None:
                     task_ref = build_task_ref(service_id=service.service_id, task_id=resolved_task_id)
                 return (
@@ -631,7 +640,7 @@ class StudioFederationService:
                             service_name=service.name,
                             environment=service.environment,
                             latest_status=latest_status,
-                            detail_path=f"/studio/tasks/{service.service_id}/{resolved_task_id}",
+                            detail_path=_task_detail_path(service.service_id, resolved_task_id),
                         ),
                     ),
                     None,
@@ -644,18 +653,11 @@ class StudioFederationService:
 
     async def _build_task_detail_bundle(self, service: ServiceRecord, task_id: str) -> _TaskDetailBundle:
         normalized_task_id = task_id.strip()
-        latest_task = asyncio.create_task(self._capture(self._fetch_status(service, normalized_task_id)))
-        history_task = asyncio.create_task(self._capture(self._fetch_history(service, task_id=normalized_task_id)))
-        dlq_task = asyncio.create_task(
-            self._capture(self._fetch_dlq_messages(service, task_id=normalized_task_id, limit=50))
-        )
-        graph_task = asyncio.create_task(self._capture(self._fetch_execution_graph(service, normalized_task_id)))
-
         latest_result, history_result, dlq_result, graph_result = await asyncio.gather(
-            latest_task,
-            history_task,
-            dlq_task,
-            graph_task,
+            self._capture(self._fetch_status(service, normalized_task_id)),
+            self._capture(self._fetch_history(service, task_id=normalized_task_id)),
+            self._capture(self._fetch_dlq_messages(service, task_id=normalized_task_id, limit=50)),
+            self._capture(self._fetch_execution_graph(service, normalized_task_id)),
         )
 
         errors: list[FederatedError] = []
@@ -703,8 +705,6 @@ class StudioFederationService:
             execution_graph = dict(execution_graph) | {"task_ref": task_ref.model_dump(mode="json")}
 
         return _TaskDetailBundle(
-            service=service,
-            task_id=normalized_task_id,
             task_ref=task_ref,
             latest_status=latest_status,
             history=history,
@@ -720,35 +720,11 @@ class StudioFederationService:
         *,
         join: JoinMode,
     ) -> tuple[list[StudioTaskJoin], list[StudioJoinWarning]]:
-        joined_refs: list[StudioTaskJoin] = []
-        join_warnings: list[StudioJoinWarning] = []
-        seen: set[tuple[str, str, str, str]] = set()
-
-        for join_kind, matched_value in self._collect_join_candidates(
-            bundle.task_ref, bundle.execution_graph, join=join
-        ):
-            match, warning = await self._resolve_join_candidate(
-                services,
-                source_task_ref=bundle.task_ref,
-                join_kind=join_kind,
-                matched_value=matched_value,
-            )
-            if warning is not None:
-                join_warnings.append(warning)
-            if match is None:
-                continue
-            key = (match.item.service_id, match.item.task_id, join_kind, matched_value)
-            if key in seen:
-                continue
-            seen.add(key)
-            joined_refs.append(
-                StudioTaskJoin(
-                    task_ref=match.item.task_ref,
-                    join_kind=join_kind,
-                    matched_value=matched_value,
-                )
-            )
-        return joined_refs, _dedupe_join_warnings(join_warnings)
+        items, warnings = await self._resolve_joins([bundle], services, join=join)
+        return [
+            StudioTaskJoin(task_ref=item.task_ref, join_kind=item.join_kind, matched_value=item.matched_value)
+            for item in items
+        ], warnings
 
     async def _build_search_joins(
         self,
@@ -760,6 +736,15 @@ class StudioFederationService:
         bundles = await asyncio.gather(
             *(self._build_task_detail_bundle(match.service, match.item.task_id) for match in exact_matches)
         )
+        return await self._resolve_joins(bundles, services, join=join)
+
+    async def _resolve_joins(
+        self,
+        bundles: Iterable[_TaskDetailBundle],
+        services: list[ServiceRecord],
+        *,
+        join: JoinMode,
+    ) -> tuple[list[StudioJoinedTaskSearchItem], list[StudioJoinWarning]]:
         joined_items: list[StudioJoinedTaskSearchItem] = []
         join_warnings: list[StudioJoinWarning] = []
         seen: set[tuple[str, str, str, str]] = set()
@@ -1200,8 +1185,8 @@ class StudioFederationService:
                 items.append(item)
                 continue
             normalized_item = dict(item) | {"service_id": service.service_id}
-            task_id = self._payload_value(service, item, "task_id") or _normalize_string(item.get("correlation_id"))
             correlation_id = _normalize_string(item.get("correlation_id"))
+            task_id = self._payload_value(service, item, "task_id") or correlation_id
             if task_id is not None:
                 normalized_item["task_id"] = task_id
                 normalized_item["task_ref"] = build_task_ref(
@@ -1213,31 +1198,24 @@ class StudioFederationService:
         return dict(payload) | {"service_id": service.service_id, "items": items}
 
     def _normalize_broker_dlq_messages_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:
-        items: list[Any] = []
-        for item in payload.get("items", []):
-            if not isinstance(item, dict):
-                items.append(item)
-                continue
-            normalized_item = dict(item) | {"service_id": service.service_id}
-            task_id = self._payload_value(service, item, "task_id") or _normalize_string(item.get("correlation_id"))
-            correlation_id = _normalize_string(item.get("correlation_id"))
-            if task_id is not None:
-                normalized_item["task_id"] = task_id
-                normalized_item["task_ref"] = build_task_ref(
-                    service_id=service.service_id,
-                    task_id=task_id,
-                    correlation_id=correlation_id,
-                ).model_dump(mode="json")
-            items.append(normalized_item)
+        items = self._normalize_dlq_messages_payload(service, payload)["items"]
         return {"service_id": service.service_id, "items": items}
 
     def _normalize_failed_tasks_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:
-        items: list[Any] = []
-        for item in payload.get("items", []):
-            if not isinstance(item, dict):
-                items.append(item)
-                continue
-            items.append(self._normalize_failed_task_payload(service, item))
+        rows = payload.get("items")
+        cursor = payload.get("next_cursor")
+        if (
+            not isinstance(rows, list)
+            or not all(isinstance(row, dict) for row in rows)
+            or (cursor is not None and not isinstance(cursor, str))
+        ):
+            raise StudioFederationError(
+                status_code=502,
+                detail="Invalid failed task page.",
+                code="invalid_response_shape",
+                service_id=service.service_id,
+            )
+        items = [self._normalize_failed_task_payload(service, row) for row in rows]
         return dict(payload) | {"service_id": service.service_id, "items": items}
 
     def _normalize_failed_task_payload(self, service: ServiceRecord, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1549,12 +1527,7 @@ class StudioFederationService:
         return capability_document.service_metadata.compatibility != "capabilities_v1"
 
     def _capability_document(self, service: ServiceRecord) -> CapabilityDocument | None:
-        if not service.capabilities:
-            return None
-        try:
-            return CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            return None
+        return service._parse_capabilities()
 
     def _map_query_params(self, service: ServiceRecord, params: Mapping[str, Any] | None) -> dict[str, Any]:
         if params is None:
@@ -1816,6 +1789,7 @@ def create_federation_router(
             return exc.to_response()
         return JSONResponse(payload)
 
+    @router.get(f"{prefix}/tasks/detail", response_model=StudioTaskDetailResponse)
     @router.get(f"{prefix}/tasks/{{service_id}}/{{task_id}}", response_model=StudioTaskDetailResponse)
     async def task_detail(
         service_id: str,
@@ -1837,13 +1811,13 @@ def _latest_history_event(events: list[Any]) -> dict[str, Any]:
             status_code=502,
             detail="Relayna history response returned an invalid event shape.",
             code="invalid_response_shape",
-            retryable=False,
         )
     return latest
 
 
 def _quote_path_segment(value: str) -> str:
-    return quote(value.strip(), safe="")
+    segment = quote(value.strip(), safe="")
+    return segment.replace(".", "%2E") if segment in {".", ".."} else segment
 
 
 def _normalize_string(value: Any) -> str | None:
@@ -1866,18 +1840,7 @@ def _first_distinct_string(values: Iterable[str | None], *, exclude: str | None 
 
 
 def _pointers_for_task_ids(service_id: str, task_ids: Iterable[str | None]) -> list[StudioTaskPointer]:
-    pointers: list[StudioTaskPointer] = []
-    seen: set[tuple[str, str]] = set()
-    for task_id in task_ids:
-        normalized = _normalize_string(task_id)
-        if normalized is None:
-            continue
-        key = (service_id, normalized)
-        if key in seen:
-            continue
-        seen.add(key)
-        pointers.append(build_task_pointer(service_id, normalized))
-    return pointers
+    return [build_task_pointer(service_id, value) for task_id in task_ids if (value := _normalize_string(task_id))]
 
 
 def _task_ref_from_payload(payload: Mapping[str, Any] | None) -> StudioTaskRef | None:
@@ -1892,21 +1855,10 @@ def _task_ref_from_payload(payload: Mapping[str, Any] | None) -> StudioTaskRef |
         return None
 
 
-def _payload_task_id(payload: Mapping[str, Any] | None) -> str | None:
-    if payload is None:
-        return None
-    return _normalize_string(payload.get("task_id"))
-
-
 def _event_correlation_id(service: ServiceRecord, event: Any) -> str | None:
     if not isinstance(event, Mapping):
         return None
-    capability_document = None
-    if service.capabilities:
-        try:
-            capability_document = CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            capability_document = None
+    capability_document = service._parse_capabilities()
     if capability_document is not None:
         alias = capability_document.alias_config_summary.payload_aliases.get("correlation_id")
         if isinstance(alias, str):
@@ -1922,12 +1874,7 @@ def _event_parent_task_ids(service: ServiceRecord, event: Any) -> list[str]:
     meta = event.get("meta")
     if not isinstance(meta, Mapping):
         return []
-    capability_document = None
-    if service.capabilities:
-        try:
-            capability_document = CapabilityDocument.model_validate(service.capabilities)
-        except ValidationError:
-            capability_document = None
+    capability_document = service._parse_capabilities()
     if capability_document is not None:
         alias = capability_document.alias_config_summary.payload_aliases.get("parent_task_id")
         if isinstance(alias, str):
