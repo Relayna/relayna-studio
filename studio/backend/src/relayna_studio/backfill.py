@@ -4,9 +4,9 @@ import argparse
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -15,6 +15,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .auth import StudioMember
+from .config import _env_str
 from .database import (
     StudioDatabase,
     _dt,
@@ -22,6 +23,7 @@ from .database import (
     _service_projection_values,
     _service_values,
     _task_values,
+    _utcnow,
     audit_log,
     events,
     health_current,
@@ -35,15 +37,11 @@ from .database import (
     services,
     task_projections,
 )
-from .events import StudioControlPlaneEvent
+from .events import StudioControlPlaneEvent, _timestamp_key
 from .failed_task_notifications import NOTIFIED_PAIR_NAMESPACE, _normalize_batch_wait_seconds
 from .health import StudioServiceHealthDocument
 from .registry import ServiceRecord
 from .search import StudioServiceSearchDocument, StudioTaskSearchDocument
-
-
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
 
 
 def _decode(value: str | bytes) -> str:
@@ -89,6 +87,16 @@ class BackfillPrefixes:
     auth: str = "studio:auth"
     notifications: str = "studio:failed_task_email"
 
+    @classmethod
+    def from_env(cls) -> BackfillPrefixes:
+        defaults = cls()
+        return cls(
+            registry=_env_str("RELAYNA_STUDIO_REGISTRY_PREFIX", defaults.registry),
+            events=_env_str("RELAYNA_STUDIO_EVENT_STORE_PREFIX", defaults.events),
+            health=_env_str("RELAYNA_STUDIO_HEALTH_STORE_PREFIX", defaults.health),
+            search=_env_str("RELAYNA_STUDIO_TASK_SEARCH_INDEX_PREFIX", defaults.search),
+        )
+
 
 @dataclass(slots=True)
 class RedisBackfillSnapshot:
@@ -102,7 +110,9 @@ class RedisBackfillSnapshot:
     service_projections: list[StudioServiceSearchDocument]
     notification_settings: dict[str, Any] | None
     notification_deliveries: list[tuple[str, str, str]]
+    delivery_expires_at: dict[tuple[str, str], datetime]
     notification_batch: dict[str, Any] | None
+    stale_history_references: list[str]
     invalid: list[str]
 
     def tombstone_service_ids(self) -> set[str]:
@@ -185,6 +195,12 @@ class RedisStudioBackfill:
         }
         return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
 
+    async def _scan_keys(self, prefix: str, pattern: str = "*") -> AsyncIterator[str]:
+        # MATCH interprets Redis glob syntax. Only our suffix may contain wildcards.
+        literal = prefix.translate(str.maketrans({ch: "\\" + ch for ch in "\\*?[]"}))
+        async for raw_key in self.redis.scan_iter(match=literal + pattern):
+            yield _decode(raw_key)
+
     async def snapshot(self) -> RedisBackfillSnapshot:
         invalid: list[str] = []
         service_items = await self._models_from_set(
@@ -200,25 +216,23 @@ class RedisStudioBackfill:
             invalid,
         )
         event_items, event_expires_at = await self._scan_events(invalid)
-        task_items = await self._scan_models(f"{self.prefixes.search}:task:doc:*", StudioTaskSearchDocument, invalid)
+        task_items = await self._scan_models(f"{self.prefixes.search}:task:doc:", StudioTaskSearchDocument, invalid)
         service_projection_items = await self._scan_models(
-            f"{self.prefixes.search}:service:doc:*", StudioServiceSearchDocument, invalid
+            f"{self.prefixes.search}:service:doc:", StudioServiceSearchDocument, invalid
         )
         self._validate_snapshot_invariants(service_items, member_items, event_items, invalid)
-        await self._validate_event_history(invalid)
+        stale_history_references = await self._stale_history_references()
 
         cursors: dict[str, str] = {}
         cursor_prefix = f"{self.prefixes.events}:pull-cursor:"
-        async for raw_key in self.redis.scan_iter(match=f"{cursor_prefix}*"):
-            key = _decode(raw_key)
+        async for key in self._scan_keys(cursor_prefix):
             value = await self.redis.get(key)
             if value is not None:
                 cursors[key.removeprefix(cursor_prefix)] = _decode(value)
 
         health_items: dict[str, StudioServiceHealthDocument] = {}
         health_prefix = f"{self.prefixes.health}:"
-        async for raw_key in self.redis.scan_iter(match=f"{health_prefix}*"):
-            key = _decode(raw_key)
+        async for key in self._scan_keys(health_prefix):
             payload = await self.redis.get(key)
             if payload is None:
                 continue
@@ -239,11 +253,17 @@ class RedisStudioBackfill:
             | {item.service_id for item in task_items}
             | {item.service_id for item in service_projection_items}
         )
-        # Read exact pairs last so a retained legacy marker cannot overwrite them.
+        # Read exact pairs last so they replace both the legacy timestamp and its expiry.
         deliveries: dict[tuple[str, str], str] = {}
+        delivery_expires_at: dict[tuple[str, str], datetime] = {}
         for prefix in (notified_prefix, pair_prefix):
-            async for raw_key in self.redis.scan_iter(match=f"{prefix}*"):
-                key = _decode(raw_key)
+            async for key in self._scan_keys(prefix):
+                value = await self.redis.get(key)
+                if value is None:
+                    continue
+                remaining_ms = await self.redis.pttl(key)
+                if remaining_ms == -2:
+                    continue
                 identity = key.removeprefix(prefix)
                 pair = (
                     _decode_notification_pair(identity)
@@ -253,9 +273,11 @@ class RedisStudioBackfill:
                 if pair is None:
                     invalid.append(key)
                     continue
-                value = await self.redis.get(key)
-                if value is not None:
-                    deliveries[pair] = _decode(value)
+                deliveries[pair] = _decode(value)
+                if remaining_ms >= 0:
+                    delivery_expires_at[pair] = _utcnow() + timedelta(milliseconds=remaining_ms)
+                else:
+                    delivery_expires_at.pop(pair, None)
 
         return RedisBackfillSnapshot(
             services=service_items,
@@ -268,7 +290,9 @@ class RedisStudioBackfill:
             service_projections=service_projection_items,
             notification_settings=settings,
             notification_deliveries=[(s, f, at) for (s, f), at in deliveries.items()],
+            delivery_expires_at=delivery_expires_at,
             notification_batch=pending,
+            stale_history_references=stale_history_references,
             invalid=sorted(invalid),
         )
 
@@ -280,52 +304,40 @@ class RedisStudioBackfill:
             raise RuntimeError("Redis backfill validation found malformed records: " + ", ".join(snapshot.invalid[:20]))
         checksum = snapshot.checksum()
         counts = snapshot.counts()
+        fingerprint = self.source_fingerprint
+        result: dict[str, Any] = {
+            "source_fingerprint": fingerprint,
+            "checksum": checksum,
+            "counts": counts,
+            "invalid_keys": snapshot.invalid,
+        }
+        if snapshot.stale_history_references:
+            result["stale_history_references"] = snapshot.stale_history_references
         if validate_only:
-            return {
-                "status": "validated",
-                "source_fingerprint": self.source_fingerprint,
-                "checksum": checksum,
-                "counts": counts,
-                "invalid_keys": snapshot.invalid,
-            }
+            return {**result, "status": "validated"}
 
         async with self.database.transaction() as session:
-            prior = (
-                (
-                    await session.execute(
-                        select(migration_imports).where(
-                            migration_imports.c.source_fingerprint == self.source_fingerprint
-                        )
-                    )
-                )
-                .mappings()
-                .one_or_none()
+            # The unique index serializes competing importers. Never reset a completed import.
+            claim = pg_insert(migration_imports).values(
+                source_fingerprint=fingerprint, started_at=_utcnow(), counts=counts
             )
-            if prior and prior["completed_at"] is not None:
-                if prior["checksum"] != checksum:
+            claimed = await session.execute(
+                claim.on_conflict_do_update(
+                    index_elements=[migration_imports.c.source_fingerprint],
+                    set_={"started_at": claim.excluded.started_at, "counts": claim.excluded.counts},
+                    where=migration_imports.c.completed_at.is_(None),
+                ).returning(migration_imports.c.source_fingerprint)
+            )
+            if claimed.scalar_one_or_none() is None:
+                prior_checksum = await session.scalar(
+                    select(migration_imports.c.checksum).where(migration_imports.c.source_fingerprint == fingerprint)
+                )
+                if prior_checksum != checksum:
                     raise RuntimeError(
                         "Redis source changed after its completed import; stop writers and restore the "
                         "cutover snapshot."
                     )
-                return {
-                    "status": "already_imported",
-                    "source_fingerprint": self.source_fingerprint,
-                    "checksum": checksum,
-                    "counts": counts,
-                    "invalid_keys": snapshot.invalid,
-                }
-            await session.execute(
-                pg_insert(migration_imports)
-                .values(
-                    source_fingerprint=self.source_fingerprint,
-                    started_at=_utcnow(),
-                    counts=counts,
-                )
-                .on_conflict_do_update(
-                    index_elements=[migration_imports.c.source_fingerprint],
-                    set_={"started_at": _utcnow(), "counts": counts, "completed_at": None, "checksum": None},
-                )
-            )
+                return {**result, "status": "already_imported"}
             for record in snapshot.services:
                 values = _service_values(record)
                 await session.execute(
@@ -369,7 +381,8 @@ class RedisStudioBackfill:
                     .values(**values)
                     .on_conflict_do_update(index_elements=[members.c.user_id], set_=values)
                 )
-            for item in snapshot.events:
+            # PostgreSQL caps service and task histories by insertion ID, not Redis SCAN order.
+            for item in sorted(snapshot.events, key=lambda item: (_timestamp_key(item.ingested_at), item.dedupe_key)):
                 if item.service_id not in service_ids:
                     continue
                 payload = item.payload or {}
@@ -464,7 +477,9 @@ class RedisStudioBackfill:
                     "state": "delivered",
                     "attempt_count": 1,
                     "delivered_at": delivered,
-                    "dedupe_expires_at": now + timedelta(seconds=self.notification_dedupe_ttl_seconds),
+                    "dedupe_expires_at": snapshot.delivery_expires_at.get(
+                        (service_id, failure_id), now + timedelta(seconds=self.notification_dedupe_ttl_seconds)
+                    ),
                 }
                 await session.execute(
                     pg_insert(notification_deliveries)
@@ -492,22 +507,16 @@ class RedisStudioBackfill:
                     actor_user_id="studio-redis-backfill",
                     action="migration.redis_backfill",
                     target_type="database",
-                    target_id=self.source_fingerprint,
+                    target_id=fingerprint,
                     details={"counts": counts, "checksum": checksum},
                 )
             )
             await session.execute(
                 update(migration_imports)
-                .where(migration_imports.c.source_fingerprint == self.source_fingerprint)
+                .where(migration_imports.c.source_fingerprint == fingerprint)
                 .values(completed_at=_utcnow(), counts=counts, checksum=checksum)
             )
-        return {
-            "status": "imported",
-            "source_fingerprint": self.source_fingerprint,
-            "checksum": checksum,
-            "counts": counts,
-            "invalid_keys": snapshot.invalid,
-        }
+        return {**result, "status": "imported"}
 
     async def _models_from_set(self, set_key: str, key_builder: Any, model: Any, invalid: list[str]) -> list[Any]:
         members_raw = await cast(Awaitable[set[str | bytes]], self.redis.smembers(set_key))
@@ -552,25 +561,21 @@ class RedisStudioBackfill:
         ):
             invalid.append("studio:auth:active-admin-invariant")
 
-    async def _validate_event_history(self, invalid: list[str]) -> None:
-        patterns = (
-            f"{self.prefixes.events}:service:*:history",
-            f"{self.prefixes.events}:task:*:history",
-        )
-        for pattern in patterns:
-            async for raw_key in self.redis.scan_iter(match=pattern):
-                key = _decode(raw_key)
+    async def _stale_history_references(self) -> list[str]:
+        stale: list[str] = []
+        for family in ("service", "task"):
+            async for key in self._scan_keys(f"{self.prefixes.events}:{family}:", "*:history"):
                 dedupe_keys = await cast(Awaitable[list[str | bytes]], self.redis.lrange(key, 0, -1))
                 for raw_dedupe in dedupe_keys:
                     dedupe_key = _decode(raw_dedupe)
                     event_key = f"{self.prefixes.events}:event:{dedupe_key}"
                     if not await self.redis.exists(event_key):
-                        invalid.append(f"{key}->missing:{dedupe_key}")
+                        stale.append(f"{key}->missing:{dedupe_key}")
+        return sorted(stale)
 
-    async def _scan_models(self, pattern: str, model: Any, invalid: list[str]) -> list[Any]:
+    async def _scan_models(self, prefix: str, model: Any, invalid: list[str]) -> list[Any]:
         items: list[Any] = []
-        async for raw_key in self.redis.scan_iter(match=pattern):
-            key = _decode(raw_key)
+        async for key in self._scan_keys(prefix):
             payload = await self.redis.get(key)
             if payload is None:
                 continue
@@ -585,9 +590,7 @@ class RedisStudioBackfill:
     ) -> tuple[list[StudioControlPlaneEvent], dict[str, datetime | None]]:
         items: list[StudioControlPlaneEvent] = []
         expires_at: dict[str, datetime | None] = {}
-        snapshot_time = _utcnow()
-        async for raw_key in self.redis.scan_iter(match=f"{self.prefixes.events}:event:*"):
-            key = _decode(raw_key)
+        async for key in self._scan_keys(f"{self.prefixes.events}:event:"):
             payload = await self.redis.get(key)
             if payload is None:
                 continue
@@ -596,13 +599,13 @@ class RedisStudioBackfill:
             except Exception:
                 invalid.append(key)
                 continue
-            remaining_ttl = int(await self.redis.ttl(key))
-            if remaining_ttl == -2:
+            remaining_ms = await self.redis.pttl(key)
+            if remaining_ms == -2:
                 invalid.append(key)
                 continue
             items.append(item)
             expires_at[item.dedupe_key] = (
-                None if remaining_ttl == -1 else snapshot_time + timedelta(seconds=max(0, remaining_ttl))
+                None if remaining_ms == -1 else _utcnow() + timedelta(milliseconds=remaining_ms)
             )
         return items, expires_at
 
@@ -634,9 +637,10 @@ async def _main_async(args: argparse.Namespace) -> int:
     redis = Redis.from_url(args.redis_url)
     database = StudioDatabase(args.database_url)
     try:
-        result = await RedisStudioBackfill(redis=redis, database=database, redis_url=args.redis_url).run(
-            validate_only=args.validate_only, allow_invalid=args.allow_invalid
+        backfill = RedisStudioBackfill(
+            redis=redis, database=database, redis_url=args.redis_url, prefixes=BackfillPrefixes.from_env()
         )
+        result = await backfill.run(validate_only=args.validate_only, allow_invalid=args.allow_invalid)
         print(json.dumps(result, sort_keys=True))
         return 0
     finally:
