@@ -92,11 +92,13 @@
 
 .conversation-text del {
   color: var(--studio-danger);
-  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 .conversation-text ins {
   color: var(--studio-success);
+}
+
+.conversation-text :is(del, ins) {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
