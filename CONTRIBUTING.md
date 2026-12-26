@@ -16,6 +16,10 @@ make -C apps/studio coverage
 make -C apps/studio build
 ```
 
+Frontend tests use at most two workers by default. When several worktrees
+share the host, run `VITEST_MAX_WORKERS=1 make -C apps/studio coverage`.
+Set a higher positive worker count on a dedicated machine if needed.
+
 Frontend formatting checks indentation, line endings, and whitespace using
 EditorConfig. Oxlint enforces correctness rules. Five rules with existing
 violations are configured as warnings.

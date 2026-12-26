@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { duration, isFresh, latestMetric } from "./cockpit-evidence";
 import { cockpitFixture } from "./test/cockpit-fixtures";

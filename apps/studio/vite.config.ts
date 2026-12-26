@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -12,6 +13,9 @@ export default defineConfig({
     },
   },
   test: {
+    // Leave room for other worktrees and local services on shared hosts.
+    pool: "threads",
+    maxWorkers: Math.min(2, Math.max(1, availableParallelism() - 1)),
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",
     coverage: {
