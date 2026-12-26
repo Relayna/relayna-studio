@@ -48,6 +48,9 @@ describe("shared UI helpers", () => {
       {(["healthy", "degraded", "stale", "unreachable", "disabled", "unknown"] as const).map((status) => <HealthBadge key={status} status={status} />)}
     </div>);
     expect(screen.getAllByText("healthy")).toHaveLength(2);
+    expect(screen.getByText("unavailable")).toHaveStyle({ color: "var(--rn-color-warning)" });
+    expect(screen.getByText("unreachable")).toHaveStyle({ color: "var(--rn-color-error)" });
+    expect(screen.getByText("unknown")).toHaveStyle({ color: "var(--rn-color-neutral)" });
   });
 
   it("covers limits, timestamps, labels, events, and capability checks", () => {
@@ -57,8 +60,10 @@ describe("shared UI helpers", () => {
     expect(parseLimit("25", 50)).toBe(25);
     expect(formatTimestamp()).toBe("Never");
     expect(formatTimestamp("2026-01-01T00:00:00Z")).not.toBe("Never");
+    expect(formatLogLevel("")).toBe("unlabeled");
     expect(formatLogLevel()).toBe("unlabeled");
     expect(formatLogLevel("error")).toBe("error");
+    expect(formatLogSource("")).toBe("unknown");
     expect(formatLogSource()).toBe("unknown");
     expect(formatLogSource("worker")).toBe("worker");
     expect(formatDuration(null)).toBe("n/a");

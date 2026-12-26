@@ -466,14 +466,16 @@ export function ConfirmationDialog({
   );
 }
 
-const statusPalette: Record<ServiceStatus, { background: string; border: string; color: string }> = {
+type BadgePalette = { background: string; border: string; color: string };
+
+const statusPalette: Record<ServiceStatus, BadgePalette> = {
   registered: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
   healthy: { background: "var(--rn-color-success-surface)", border: "var(--rn-color-success)", color: "var(--rn-color-success)" },
   unavailable: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
   disabled: { background: "var(--rn-color-neutral-surface)", border: "var(--rn-color-neutral)", color: "var(--rn-color-neutral)" },
 };
 
-const healthPalette: Record<HealthStatus, { background: string; border: string; color: string }> = {
+const healthPalette: Record<HealthStatus, BadgePalette> = {
   healthy: { background: "var(--rn-color-success-surface)", border: "var(--rn-color-success)", color: "var(--rn-color-success)" },
   degraded: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
   stale: { background: "var(--rn-color-warning-surface)", border: "var(--rn-color-warning)", color: "var(--rn-color-warning)" },
@@ -498,17 +500,11 @@ export function formatTimestamp(value?: string | null) {
 }
 
 export function formatLogLevel(value?: string | null) {
-  if (!value) {
-    return "unlabeled";
-  }
-  return value;
+  return value || "unlabeled";
 }
 
 export function formatLogSource(value?: string | null) {
-  if (!value) {
-    return "unknown";
-  }
-  return value;
+  return value || "unknown";
 }
 
 export function supportsCapability(capabilities: Record<string, unknown> | null | undefined, capabilityId: string) {
@@ -604,8 +600,7 @@ export function buildMermaid(graph: ExecutionGraph) {
   return lines.join("\n");
 }
 
-export function StatusBadge({ status }: { status: ServiceStatus }) {
-  const palette = statusPalette[status];
+function Badge({ status, palette }: { status: ServiceStatus | HealthStatus; palette: BadgePalette }) {
   return (
     <span
       style={{
@@ -628,28 +623,12 @@ export function StatusBadge({ status }: { status: ServiceStatus }) {
   );
 }
 
+export function StatusBadge({ status }: { status: ServiceStatus }) {
+  return <Badge status={status} palette={statusPalette[status]} />;
+}
+
 export function HealthBadge({ status }: { status: HealthStatus }) {
-  const palette = healthPalette[status];
-  return (
-    <span
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        borderRadius: 999,
-        padding: "6px 10px",
-        border: `1px solid ${palette.border}`,
-        background: palette.background,
-        color: palette.color,
-        fontSize: 12,
-        fontWeight: 500,
-        textTransform: "uppercase",
-        letterSpacing: 0.9,
-      }}
-    >
-      {status}
-    </span>
-  );
+  return <Badge status={status} palette={healthPalette[status]} />;
 }
 
 export function LogSourceBadge({ source }: { source?: string | null }) {
@@ -917,7 +896,6 @@ export function InlineCodeBox({ value, minHeight = 180, label }: { value: string
         resize: "vertical",
         fontFamily: "var(--rn-font-family-mono)",
         fontSize: 12,
-        background: "var(--studio-surface-strong)",
       }}
     />
   );
