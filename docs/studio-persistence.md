@@ -165,7 +165,10 @@ exercise `upgrade head`, the supported downgrade, and `upgrade head` again on
 real PostgreSQL. Never edit a revision after it has shipped.
 
 The initial downgrade removes every Studio PostgreSQL table and is therefore
-destructive. `make db-migration-cycle` is reserved for disposable databases.
+destructive. For `make db-migration-cycle`, set `RELAYNA_STUDIO_TEST_DATABASE_URL`
+to a disposable database. All three steps use that URL even when
+`RELAYNA_STUDIO_DATABASE_URL` points elsewhere. Direct Alembic commands require
+`RELAYNA_STUDIO_DATABASE_URL` and no longer default to a local database.
 
 ## Release 1.12.0 schema upgrade and rollback
 
