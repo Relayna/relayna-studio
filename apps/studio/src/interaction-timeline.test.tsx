@@ -354,6 +354,47 @@ describe("conversation history", () => {
     expect(container).not.toHaveTextContent("hidden");
   });
 
+  it("reuses unchanged text across refreshes but updates labels and either side of a revision", () => {
+    const segment = vi.spyOn(Intl.Segmenter.prototype, "segment");
+    try {
+      const { container, rerender } = render(timeline([published(1, "early"), published(2, "late", 1)]));
+      expect(segment).toHaveBeenCalledWith("early");
+      segment.mockClear();
+      rerender(timeline([published(2, "early"), published(3, "late", 2)]));
+      expect(segment).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText("Compare content revisions (2)"));
+      expect(Array.from(container.querySelectorAll("details strong"), (node) => node.textContent))
+        .toEqual(["Content 2", "Content 3"]);
+      rerender(timeline([published(2, "first"), published(3, "late", 2)]));
+      expect(container.querySelector("del")).toHaveTextContent("first");
+      rerender(timeline([published(2, "first"), published(3, "last", 2)]));
+      expect(container.querySelector("ins")).toHaveTextContent("last");
+      expect(container).not.toHaveTextContent(/early|late/);
+    } finally {
+      segment.mockRestore();
+    }
+  });
+
+  it("drops an open comparison when approval gates content and rebuilds it from available revisions", () => {
+    const history = [published(1, "draft"), published(2, "edit", 1), published(3, "final", 2)];
+    const { container, rerender } = render(timeline(history));
+    fireEvent.click(screen.getByText("Compare content revisions (3)"));
+    fireEvent.change(screen.getByRole("combobox", { name: "From" }), { target: { value: "1" } });
+    expect(container.querySelector("del")).toHaveTextContent("draft");
+    rerender(timeline(history, approval));
+    expect(screen.getByText("Publish?")).toBeVisible();
+    expect(container.querySelector("details")).toBeNull();
+    expect(container).not.toHaveTextContent(/draft|edit|final/);
+    rerender(timeline([history[2]]));
+    fireEvent.click(screen.getByText("View content revision 3"));
+    expect(screen.getByText("final")).toBeVisible();
+    expect(container).not.toHaveTextContent(/draft|edit/);
+    rerender(timeline(history));
+    expect(screen.getByRole("combobox", { name: "From" })).toHaveValue("1");
+    expect(container.querySelector("del")).toHaveTextContent("draft");
+    expect(container.querySelector("ins")).toHaveTextContent("final");
+  });
+
   it("marks separate word edits while preserving whitespace, punctuation and unchanged text", () => {
     const before = "Revenue increased 8% in March.\nCosts held steady. 😀";
     const after = "Revenue rose 8% in March.\nCosts were unchanged. 😀";
