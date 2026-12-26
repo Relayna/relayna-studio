@@ -33,7 +33,6 @@ export function MonitorResourceChart({
     .flatMap((item) => item.points)
     .filter(
       (point) =>
-        point.value !== null &&
         Number.isFinite(point.value) &&
         Number.isFinite(Date.parse(point.timestamp)),
     );
@@ -58,12 +57,13 @@ export function MonitorResourceChart({
     48 + ((time - start) / (end - start)) * (width - 70);
   const y = (value: number) => 100 - (value / maximum) * 70;
   const selected = Date.parse(selectedTime);
+  const marked = Number.isFinite(selected) && selected >= start && selected <= end;
   return (
     <div ref={frame} className="monitor-resource-chart">
       <svg
         viewBox={`0 0 ${width} 140`}
         role="img"
-        aria-label={`Pod ${name} in ${unit}${selectedTime ? "; selected event marked" : ""}`}
+        aria-label={`Pod ${name} in ${unit}${marked ? "; selected event marked" : ""}`}
       >
         {[0, maximum / 2, maximum].map((value) => (
           <g key={value}>
@@ -109,40 +109,26 @@ export function MonitorResourceChart({
             </g>
           );
         })}
-        {resources.map((item, index) => (
-          <path
-            key={index}
-            d={(() => {
-              let segmentStart = true;
-              return item.points
-                .map((point) => {
-                  const time = Date.parse(point.timestamp);
-                  if (
-                    point.value === null ||
-                    !Number.isFinite(point.value) ||
-                    !Number.isFinite(time)
-                  ) {
-                    segmentStart = true;
-                    return "";
-                  }
-                  const command = segmentStart ? "M" : "L";
-                  segmentStart = false;
-                  return `${command}${x(time)},${y(point.value / scale)}`;
-                })
-                .join(" ");
-            })()}
-            fill="none"
-            stroke={
-              [
-                "var(--rn-color-chart-1)",
-                "var(--rn-color-chart-2)",
-                "var(--rn-color-chart-3)",
-              ][index % 3]
-            }
-            strokeWidth={2}
-          />
-        ))}
-        {Number.isFinite(selected) && selected >= start && selected <= end && (
+        {resources.map((item, index) => {
+          const color = `var(--rn-color-chart-${(index % 3) + 1})`;
+          const points = item.points.map((point) => {
+            const time = Date.parse(point.timestamp);
+            if (point.value === null || !Number.isFinite(point.value) || !Number.isFinite(time)) return null;
+            return { x: x(time), y: y(point.value / scale) };
+          });
+          const path = points.map((point, i) =>
+            point ? `${points[i - 1] ? "L" : "M"}${point.x},${point.y}` : "",
+          ).join(" ");
+          return (
+            <g key={index}>
+              <path d={path} fill="none" stroke={color} strokeWidth={2} />
+              {points.map((point, i) => point && !points[i - 1] && !points[i + 1] && (
+                <circle key={i} cx={point.x} cy={point.y} r={3} fill={color} />
+              ))}
+            </g>
+          );
+        })}
+        {marked && (
           <g aria-label="Selected event">
             <line
               x1={x(selected)}
