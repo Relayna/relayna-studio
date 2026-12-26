@@ -181,11 +181,30 @@ class _Session:
         return cls(**payload)
 
 
-class StudioAuthStore:
+class _RedisSessions:
     def __init__(self, redis: Redis, *, prefix: str) -> None:
         self.redis = redis
         self.prefix = prefix.rstrip(":")
 
+    async def save_login(self, raw_token: str, transaction: _LoginTransaction, ttl: int) -> None:
+        await self.redis.set(f"{self.prefix}:login:{_token_digest(raw_token)}", transaction.dump(), ex=ttl, nx=True)
+
+    async def consume_login(self, raw_token: str) -> _LoginTransaction | None:
+        raw = await self.redis.getdel(f"{self.prefix}:login:{_token_digest(raw_token)}")
+        return _LoginTransaction.load(raw) if raw else None
+
+    async def save_session(self, raw_token: str, session: _Session, ttl: int) -> None:
+        await self.redis.set(f"{self.prefix}:session:{_token_digest(raw_token)}", session.dump(), ex=ttl)
+
+    async def get_session(self, raw_token: str) -> _Session | None:
+        raw = await self.redis.get(f"{self.prefix}:session:{_token_digest(raw_token)}")
+        return _Session.load(raw) if raw else None
+
+    async def delete_session(self, raw_token: str) -> None:
+        await self.redis.delete(f"{self.prefix}:session:{_token_digest(raw_token)}")
+
+
+class StudioAuthStore(_RedisSessions):
     def _member_key(self, user_id: str) -> str:
         return f"{self.prefix}:member:{user_id.lower()}"
 
@@ -301,23 +320,6 @@ class StudioAuthStore:
             return current.model_copy(update={"role": role, "status": status, "updated_at": _iso(_now())})
 
         return await self._write_member(user_id, patch)
-
-    async def save_login(self, raw_token: str, transaction: _LoginTransaction, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:login:{_token_digest(raw_token)}", transaction.dump(), ex=ttl, nx=True)
-
-    async def consume_login(self, raw_token: str) -> _LoginTransaction | None:
-        raw = await self.redis.getdel(f"{self.prefix}:login:{_token_digest(raw_token)}")
-        return _LoginTransaction.load(raw) if raw else None
-
-    async def save_session(self, raw_token: str, session: _Session, ttl: int) -> None:
-        await self.redis.set(f"{self.prefix}:session:{_token_digest(raw_token)}", session.dump(), ex=ttl)
-
-    async def get_session(self, raw_token: str) -> _Session | None:
-        raw = await self.redis.get(f"{self.prefix}:session:{_token_digest(raw_token)}")
-        return _Session.load(raw) if raw else None
-
-    async def delete_session(self, raw_token: str) -> None:
-        await self.redis.delete(f"{self.prefix}:session:{_token_digest(raw_token)}")
 
 
 class StudioAuthService:
@@ -544,6 +546,7 @@ class StudioAuthMiddleware:
             return
         session, member = context
         scope.setdefault("state", {})["studio_member"] = member
+        mutating = method not in {"GET", "HEAD"}
         if session_limited:
             if method not in {"GET", "HEAD", "POST"}:
                 await JSONResponse({"detail": "Method not allowed."}, status_code=405)(scope, receive, send)
@@ -552,15 +555,11 @@ class StudioAuthMiddleware:
             response = JSONResponse({"detail": f"Studio account is {member.status.value}."}, status_code=403)
             await response(scope, receive, send)
             return
-        elif path.startswith("/studio/admin/") and member.role is not StudioRole.ADMIN:
+        elif (path.startswith("/studio/admin/") or mutating) and member.role is not StudioRole.ADMIN:
             response = JSONResponse({"detail": "Studio administrator access is required."}, status_code=403)
             await response(scope, receive, send)
             return
-        elif method not in {"GET", "HEAD", "OPTIONS"} and member.role is not StudioRole.ADMIN:
-            response = JSONResponse({"detail": "Studio administrator access is required."}, status_code=403)
-            await response(scope, receive, send)
-            return
-        if method not in {"GET", "HEAD", "OPTIONS"}:
+        if mutating:
             supplied = request.headers.get(CSRF_HEADER, "")
             if not supplied or not secrets.compare_digest(supplied, session.csrf_token):
                 await JSONResponse({"detail": "The Studio CSRF token is missing or invalid."}, status_code=403)(
