@@ -87,3 +87,25 @@ test("fails closed when npm audit omits vulnerability data", () => {
     /must contain a vulnerabilities object/,
   );
 });
+
+test("an active exception cannot cover an unresolved branch of a finding", () => {
+  for (const unknown of [{ url: "https://example.test/advisory" }, "missing", "empty"]) {
+    const mixed = structuredClone(audit);
+    mixed.vulnerabilities.empty = { severity: "low", via: [] };
+    mixed.vulnerabilities["react-router"].via.push(unknown);
+    const result = evaluateAudit(mixed, configuration, new Date("2026-08-28T23:59:59.999Z"));
+    assert.deepEqual(result.allowed, []);
+    assert.deepEqual(
+      result.blocked.map((finding) => finding.packageName),
+      ["react-router", "react-router-dom"],
+    );
+  }
+});
+
+test("exception expiration must be a real calendar date", () => {
+  const policy = structuredClone(configuration);
+  policy.exceptions[0].expires_on = "2027-02-30";
+  assert.throws(() => evaluateAudit(audit, policy, new Date("2027-03-02T00:00:00Z")), /Invalid expiration date/);
+  policy.exceptions[0].expires_on = "2028-02-29";
+  assert.equal(evaluateAudit(audit, policy, new Date("2028-02-29T23:59:59.999Z")).allowed.length, 2);
+});
