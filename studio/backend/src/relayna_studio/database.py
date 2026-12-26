@@ -1509,6 +1509,7 @@ class PostgresStudioSearchStore:
                 func.lower(service_projections.c.service_id).like(pattern),
                 func.lower(service_projections.c.environment).like(pattern),
                 func.lower(service_projections.c.base_url).like(pattern),
+                func.lower(sql_cast(service_projections.c.tags, Text)).like(pattern),
             )
         )
 

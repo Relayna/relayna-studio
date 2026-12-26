@@ -505,7 +505,13 @@ async def test_postgres_service_pages_match_legacy_search(database: StudioDataba
     for field in ("environment", "status", "health", "tag"):
         assert (await service.search_services(filters.model_copy(update={field: "missing"}))).count == 0
     text_page = await service.search_services(StudioServiceSearchQuery(query="pay", tag=" "))
-    assert text_page.items[0].matched_fields == ["name", "tags"]
+    assert text_page.count == 8
+    for item in text_page.items:
+        assert item.matched_fields == (["name", "tags"] if item.service_id == "f" else ["tags"])
+    tag_page = await service.search_services(StudioServiceSearchQuery(query="CRI pay"))
+    assert tag_page.count == 8
+    assert all(item.matched_fields == ["tags"] for item in tag_page.items)
+    assert (await service.search_services(StudioServiceSearchQuery(query="ritical"))).count == 0
 
     for cursor in (
         _encode_cursor({"name": "stale", "service_id": first.items[-1].service_id}),
