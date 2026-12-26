@@ -12,7 +12,7 @@ import { useStudioAuth } from "../auth-context";
 import { useStudioServices } from "../services-context";
 import { Link } from "../scoped-link";
 import { initialInput, RequestField, terminalLoadStates, type LoadProfile, type LoadRun } from "../load-testing";
-import { LogMessage, NoticeBanner, SectionCard, formatTimestamp, inputStyle, primaryButtonStyle, secondaryButtonStyle } from "../ui";
+import { LogMessage, NoticeBanner, SectionCard, formatLogLevel, formatTimestamp, inputStyle, primaryButtonStyle, secondaryButtonStyle } from "../ui";
 import { MetricLineChart, metricLabel, seriesLabel, podMetricLineColor } from "./ServiceDetailPage";
 import type { ServiceRecord, StudioLogListResponse, StudioMetricsResponse } from "../types";
 
@@ -237,16 +237,16 @@ function RunTelemetry({ service, run, active }: { service: ServiceRecord; run: L
         service.metrics_config ? fetchServiceMetrics(service.service_id, { ...window, split_by_pod: true, groups: ["cpu_usage", "memory_usage", "restarts", "oom_killed", "readiness"] }) : Promise.resolve(null),
       ]);
       if (!alive) return;
-      if (logResult.status === "fulfilled") { setLogs(logResult.value); setLogsError(""); setLogsUpdated(new Date().toISOString()); } else { setLogsError(message(logResult.reason)); }
-      if (metricResult.status === "fulfilled") { setMetrics(metricResult.value); setMetricsError(""); setMetricsUpdated(new Date().toISOString()); } else { setMetricsError(message(metricResult.reason)); }
-      if (!run.finished_at) timer = setTimeout(refresh, 10000);
+      if (logResult.status === "fulfilled") { setLogs(logResult.value); setLogsError(""); setLogsUpdated(logResult.value ? new Date().toISOString() : ""); } else { setLogsError(message(logResult.reason)); }
+      if (metricResult.status === "fulfilled") { setMetrics(metricResult.value); setMetricsError(""); setMetricsUpdated(metricResult.value ? new Date().toISOString() : ""); } else { setMetricsError(message(metricResult.reason)); }
+      if (!run.finished_at && (service.log_config || service.metrics_config)) timer = setTimeout(refresh, 10000);
     }
     void refresh();
     return () => { alive = false; clearTimeout(timer); };
   }, [service.service_id, service.log_config, service.metrics_config, run.started_at, run.created_at, run.finished_at, filter, revision, active]);
   const groups = Array.from(new Set(metrics?.series.map((item) => item.metric) || []));
   return <>
-    <SectionCard title="Kubernetes pod metrics" subtitle={`Service pods during this run · ${metricsUpdated ? `last successful query ${formatTimestamp(metricsUpdated)}` : "Loading telemetry…"}`}>
+    <SectionCard title="Kubernetes pod metrics" subtitle={service.metrics_config ? `Service pods during this run · ${metricsUpdated ? `last successful query ${formatTimestamp(metricsUpdated)}` : "No successful query yet."}` : undefined}>
       <button style={secondaryButtonStyle} onClick={() => setRevision((old) => old + 1)}>Refresh telemetry</button>
       {!service.metrics_config && <p>No metrics provider configured. <Link to={`/services/${encodeURIComponent(service.service_id)}`}>Configure this service's Prometheus connection</Link> to view pod metrics.</p>}
       {metricsError && <NoticeBanner tone="error">{metricsError}{metrics && " · Showing stale samples from the last successful query."}</NoticeBanner>}
@@ -257,12 +257,17 @@ function RunTelemetry({ service, run, active }: { service: ServiceRecord; run: L
         return <div key={group}><h3>{metricLabel(group)}</h3><MetricLineChart series={series} stepSeconds={metrics!.step_seconds} podLabel={service.metrics_config?.pod_label} label={`${metricLabel(group)} graph`} /><div className="studio-chart-legend" aria-label={`${metricLabel(group)} legend`}>{series.map((item, index) => <span className="studio-chart-legend__item" key={index}><span className="studio-chart-legend__swatch" style={{ backgroundColor: podMetricLineColor(index) }} aria-hidden="true" />{seriesLabel(item, service.metrics_config?.pod_label)}</span>)}</div><details><summary>{metricLabel(group)} sample values</summary><pre tabIndex={0}>{series.map((item) => `${seriesLabel(item, service.metrics_config?.pod_label)}: ${item.points.map((point) => `${formatTimestamp(point.timestamp)} = ${point.value ?? "Missing"} ${item.unit}`).join("; ")}`).join("\n")}</pre></details></div>;
       })}</div>
     </SectionCard>
-    <SectionCard title="Service and task logs" subtitle={`Latest 50 matching log entries in the run window. These may include other traffic to the same service. ${logsUpdated ? `Last successful query ${formatTimestamp(logsUpdated)}` : "No successful query yet."}`}>
+    <SectionCard title="Service and task logs" subtitle={service.log_config ? `Latest 50 matching log entries in the run window. These may include other traffic to the same service. ${logsUpdated ? `Last successful query ${formatTimestamp(logsUpdated)}` : "No successful query yet."}` : undefined}>
       {!service.log_config ? <p>No log provider configured. <Link to={`/services/${encodeURIComponent(service.service_id)}`}>Configure Loki for this service</Link> to view logs.</p> : <>
-        <form className="load-log-filter" onSubmit={(event) => { event.preventDefault(); setFilter(query); }}><label htmlFor="load-log-query">Filter logs<input id="load-log-query" style={inputStyle} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Task ID or message" /></label><button style={secondaryButtonStyle}>Apply filter</button></form>
-        {logsError && <NoticeBanner tone="error">{logsError}{logs && " · Showing stale entries from the last successful query."}</NoticeBanner>}
-        {logs && !logs.items.length && <p>No logs matched this run window and filter.</p>}
-        <div className="load-log-list">{logs?.items.map((item, index) => <article key={`${item.timestamp}-${index}`}><div><time>{formatTimestamp(item.timestamp)}</time><span>{item.level || "INFO"} · {item.source}</span>{item.task_id && <Link to={`/tasks/${encodeURIComponent(service.service_id)}/${encodeURIComponent(item.task_id)}`}>{item.task_id}</Link>}</div><LogMessage message={item.message} /></article>)}</div>
+        <form className="load-log-filter" onSubmit={(event) => {
+          event.preventDefault();
+          if (query !== filter) {
+            setFilter(query); setLogs(null); setLogsUpdated(""); setLogsError("");
+          }
+        }}><label htmlFor="load-log-query">Filter logs<input id="load-log-query" style={inputStyle} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Task ID or message" /></label><button style={secondaryButtonStyle}>Apply filter</button></form>
+        {logsError && <NoticeBanner tone="error">{logsError}{!!logs?.items.length && " · Showing stale entries from the last successful query."}</NoticeBanner>}
+        {logs && !logsError && !logs.items.length && <p>No logs matched this run window and filter.</p>}
+        <div className="load-log-list">{logs?.items.map((item, index) => <article key={`${item.timestamp}-${index}`}><div><time>{formatTimestamp(item.timestamp)}</time><span>{formatLogLevel(item.level)} · {item.source}</span>{item.task_id && <Link to={`/tasks/${encodeURIComponent(service.service_id)}/${encodeURIComponent(item.task_id)}`}>{item.task_id}</Link>}</div><LogMessage message={item.message} /></article>)}</div>
       </>}
     </SectionCard>
   </>;

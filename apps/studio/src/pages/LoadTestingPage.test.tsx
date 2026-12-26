@@ -238,11 +238,12 @@ it("shows provider setup links when telemetry is not configured", async () => {
   mocks.telemetry = false; current = { ...planned, state: "completed" }; show("/services/svc/load-tests?run=plan-1");
   await screen.findByRole("link", { name: "Configure Loki for this service" }); expect(screen.getByRole("link", { name: "Configure this service's Prometheus connection" })).toHaveAttribute("href", "/services/svc");
   expect(mocks.fetchServiceLogs).not.toHaveBeenCalled(); expect(mocks.fetchServiceMetrics).not.toHaveBeenCalled();
+  expect(screen.queryAllByText(/last successful query|loading telemetry/i)).toHaveLength(0);
 });
 
 it("shows empty telemetry samples and optional log fields without inventing task links", async () => {
   current = { ...planned, state: "completed" }; mocks.fetchServiceLogs.mockResolvedValue({ items: [{ timestamp: planned.created_at, source: "worker", message: "Unattributed" }] }); mocks.fetchServiceMetrics.mockResolvedValue({ warnings: [], series: [] });
-  show("/services/svc/load-tests?run=plan-1"); await screen.findByText("Unattributed"); await screen.findByText("No pod samples were reported for this run window.");
+  show("/services/svc/load-tests?run=plan-1"); await screen.findByText("Unattributed"); expect(screen.getByText("unlabeled · worker")).toBeInTheDocument(); await screen.findByText("No pod samples were reported for this run window.");
   mocks.fetchServiceLogs.mockResolvedValue({ items: [] }); fireEvent.click(screen.getByRole("button", { name: "Refresh telemetry" })); await screen.findByText("No logs matched this run window and filter.");
 });
 
@@ -333,4 +334,20 @@ it("updates recent runs in creation order and never inserts an older bookmark", 
   await screen.findByText("Updated");
   expect(screen.getByRole("button", { name: /Recent 19 completed/ })).toBeInTheDocument();
   expect(names()).toEqual(expected);
+});
+
+it("does not report an earlier empty log result for a pending or failed filter", async () => {
+  current = { ...planned, state: "completed", finished_at: planned.created_at };
+  mocks.fetchServiceLogs.mockResolvedValue({ items: [] });
+  show("/services/svc/load-tests?run=plan-1");
+  await screen.findByText(/No logs matched/);
+  mocks.fetchServiceLogs.mockRejectedValueOnce(new Error("Filter failed"));
+  fireEvent.change(screen.getByLabelText("Filter logs"), { target: { value: "new" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply filter" }));
+  expect(screen.queryByText(/No logs matched/)).not.toBeInTheDocument();
+  await screen.findByText(/Filter failed/);
+  expect(screen.queryByText(/No logs matched/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh telemetry" }));
+  await screen.findByText(/No logs matched/);
+  expect(mocks.fetchServiceLogs).toHaveBeenLastCalledWith("svc", expect.objectContaining({ query: "new" }));
 });
