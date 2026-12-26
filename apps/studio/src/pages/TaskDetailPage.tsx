@@ -1,12 +1,13 @@
 import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Link } from "../scoped-link";
+import "./task-trace.css";
 import { bridgeProgress, BridgeProgress } from "../bridge-progress";
 import { usePortableUpdates } from "../portable-updates";
 import { TaskActions } from "../task-actions";
 import { InteractionTimeline } from "../interaction-timeline";
 import { serviceProfile } from "../conversation-capability";
-import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, normalizeStatusValue, parseTimestamp, TASK_TERMINAL_STATUSES } from "../task-history";
+import { completedText, estimatedCost, extractRecordTimestamp, hasConversationEvidence, normalizeStatusValue, parseTimestamp, scopedTaskEvents, TASK_TERMINAL_STATUSES } from "../task-history";
 import { MonitorWorkspace, WorkspaceNavigation, useWorkspaceView } from "../monitor-workspace";
 
 import { fetchTaskDetail, fetchTaskEvents, fetchTaskLogs, fetchTaskMetrics, fetchTaskTracePath } from "../api";
@@ -38,6 +39,7 @@ import type {
   StudioControlPlaneEvent,
   StudioEventListResponse,
   StudioLogListResponse,
+  StudioMetricGroup,
   StudioMetricsResponse,
   StudioTaskDetail,
   StudioTracePathNode,
@@ -56,6 +58,10 @@ const GraphSurface = lazy(() =>
   import("../graph-surface").then((module) => ({ default: module.GraphSurface })),
 );
 
+const taskMetricGroups: StudioMetricGroup[] = [
+  "cpu_usage", "memory_usage", "restarts", "oom_killed", "pod_phase", "readiness", "network_receive", "network_transmit",
+];
+
 const TASK_QUEUED_STATUSES = new Set(["queued"]);
 const TASK_FAILURE_STATUSES = new Set([
   "dead_lettered",
@@ -63,6 +69,10 @@ const TASK_FAILURE_STATUSES = new Set([
   "error",
   "errored",
   "failed",
+  "failure",
+  "dlq",
+  "retry_exhausted",
+  "terminal_failed",
   "timeout",
   "timed_out",
   "timed-out",
@@ -104,8 +114,16 @@ export function describeTaskLogWindow(mode: TaskLogWindowMode, from: string, to:
 }
 
 export function describeTaskMetricWindow(mode: TaskLogWindowMode, from: string, to: string, warning?: string | null) {
-  const description = describeTaskLogWindow(mode, from, to, warning);
+  if (mode === "auto" && warning) {
+    return "Metrics auto window could not be determined here. Studio will derive a bounded range on the server.";
+  }
+  const description = describeTaskLogWindow(mode, from, to);
   return description.startsWith("Auto window:") ? description.replace("Auto window:", "Metrics auto window:") : description;
+}
+
+function resourceValue(value: unknown) {
+  if (typeof value === "string" && value.trim()) value = Number(value);
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 export function extractTaskResourceDelta(taskDetail: StudioTaskDetail | null) {
@@ -114,21 +132,20 @@ export function extractTaskResourceDelta(taskDetail: StudioTaskDetail | null) {
     .filter((node) => node.kind === "resource_sample" && (!taskId || node.task_id === taskId))
     .map((node) => ({
       sampleKind: String(node.annotations?.sample_kind || ""),
-      cpu: Number(node.annotations?.cpu_process_seconds),
-      rss: Number(node.annotations?.memory_rss_bytes),
+      cpu: resourceValue(node.annotations?.cpu_process_seconds),
+      rss: resourceValue(node.annotations?.memory_rss_bytes),
       timestamp: node.timestamp || "",
     }))
-    .filter((sample) => sample.sampleKind && !Number.isNaN(sample.cpu))
     .sort((left, right) => left.timestamp.localeCompare(right.timestamp));
   const start = samples.find((sample) => sample.sampleKind === "start");
   const end = [...samples].reverse().find((sample) => sample.sampleKind === "end");
-  if (!start || !end) {
+  if (start?.cpu == null || end?.cpu == null) {
     return null;
   }
   return {
     cpuSeconds: Math.max(0, end.cpu - start.cpu),
-    rssDeltaBytes: Number.isNaN(end.rss) || Number.isNaN(start.rss) ? null : end.rss - start.rss,
-    endRssBytes: Number.isNaN(end.rss) ? null : end.rss,
+    rssDeltaBytes: end.rss === null || start.rss === null ? null : end.rss - start.rss,
+    endRssBytes: end.rss,
   };
 }
 
@@ -149,29 +166,16 @@ export function statusFromTimelineEvent(item: StudioControlPlaneEvent) {
 export function deriveTaskLogWindow(taskDetail: StudioTaskDetail, taskTimeline: StudioEventListResponse | null, fallbackNow: string) {
   const taskId = taskDetail.task_id;
   const timelineItems = (taskTimeline?.items || [])
-    .filter((item) => item.task_id === taskId)
+    .filter((item) => item.task_id === taskId && item.service_id === taskDetail.service_id)
     .map((item) => ({ item, timestamp: item.timestamp || item.ingested_at || null }))
     .filter((item): item is { item: StudioControlPlaneEvent; timestamp: string } => Boolean(item.timestamp))
     .sort((left, right) => new Date(left.timestamp).getTime() - new Date(right.timestamp).getTime());
 
   const queuedTimeline = timelineItems.find(({ item }) => TASK_QUEUED_STATUSES.has(statusFromTimelineEvent(item)))?.timestamp || null;
   const earliestTimeline = timelineItems[0]?.timestamp || null;
-  const terminalTimeline =
-    timelineItems.find(
-      ({ item, timestamp }) =>
-        TASK_TERMINAL_STATUSES.has(statusFromTimelineEvent(item)) &&
-        (!queuedTimeline || new Date(timestamp).getTime() >= new Date(queuedTimeline).getTime()),
-    )?.timestamp || null;
-
-  const historyEvents = (taskDetail.history?.events || []).filter(
-    (event): event is Record<string, unknown> => Boolean(event) && typeof event === "object",
-  );
-  const queuedHistory =
-    historyEvents.find(
-      (event) =>
-        String(event.task_id || taskId) === taskId && TASK_QUEUED_STATUSES.has(normalizeStatusValue(event.status)),
-    ) || null;
-  const earliestHistory = historyEvents.find((event) => String(event.task_id || taskId) === taskId) || null;
+  const { history } = scopedTaskEvents(taskDetail);
+  const queuedHistory = history.find((event) => TASK_QUEUED_STATUSES.has(normalizeStatusValue(event.status)));
+  const earliestHistory = history[0];
 
   const start =
     queuedTimeline ||
@@ -189,9 +193,15 @@ export function deriveTaskLogWindow(taskDetail: StudioTaskDetail, taskTimeline: 
     };
   }
 
-  const endedAt = taskDetail.execution_graph?.summary.ended_at || null;
-  const candidateEnd = terminalTimeline || endedAt || fallbackNow;
-  const end = new Date(candidateEnd).getTime() >= new Date(start).getTime() ? candidateEnd : fallbackNow;
+  const startMs = Date.parse(start);
+  const isEnd = (status: string, timestamp: string | null) =>
+    (TASK_TERMINAL_STATUSES.has(status) || TASK_FAILURE_STATUSES.has(status)) &&
+    timestamp !== null && Date.parse(timestamp) >= startMs;
+  const terminalTimeline = timelineItems.find(({ item, timestamp }) => isEnd(statusFromTimelineEvent(item), timestamp));
+  const terminalHistory = history.find(event => isEnd(normalizeStatusValue(event.status), extractRecordTimestamp(event)));
+  const endedAt = taskDetail.execution_graph?.summary.ended_at;
+  const end = terminalTimeline?.timestamp || extractRecordTimestamp(terminalHistory) ||
+    (endedAt && Date.parse(endedAt) >= startMs ? endedAt : fallbackNow);
   return {
     from: start,
     to: end,
@@ -338,7 +348,7 @@ function TracePathExplorer({
   showTaskSpans: boolean;
   onSelectNode: (node: StudioTracePathNode) => void;
   onSelectSpan: (span: StudioTraceSpan) => void;
-  onFilterLogs: (traceId: string) => void;
+  onFilterLogs?: (traceId: string) => void;
 }) {
   const displayNodes = orderTracePathNodes(tracePath.nodes, tracePath.edges);
   const activeNode = selectedNode || displayNodes[0] || null;
@@ -355,7 +365,7 @@ function TracePathExplorer({
         <MetricCard label="DLQ Evidence" value={String(tracePath.summary.dlq_count)} />
       </div>
 
-      <div className="studio-stack-sm">
+      <div className="studio-stack-sm task-trace-nodes">
         {displayNodes.map((node) => {
           const palette = traceNodePalette(node.state);
           const selected = activeNode?.id === node.id;
@@ -367,7 +377,6 @@ function TracePathExplorer({
               className="studio-subcard"
               style={{
                 display: "grid",
-                gridTemplateColumns: "minmax(150px, 0.7fr) minmax(180px, 1fr) auto",
                 alignItems: "center",
                 gap: 12,
                 padding: 12,
@@ -430,7 +439,7 @@ function TracePathExplorer({
             <MetadataRow label="Started" value={formatTimestamp(activeNode.started_at || null)} />
             <MetadataRow label="Duration" value={formatDuration(activeNode.duration_ms ?? null)} />
           </dl>
-          {activeNode.trace_id ? (
+          {activeNode.trace_id && onFilterLogs ? (
             <div className="studio-action-row">
               <button type="button" onClick={() => onFilterLogs(activeNode.trace_id || "")} style={secondaryButtonStyle}>
                 Filter Logs
@@ -594,7 +603,7 @@ export function TaskDetailPage() {
     void loadTaskDetail();
   }, [serviceId, taskId]);
 
-  const detailSnapshot = portableHistory ? !!taskDetail : taskDetail;
+  const hasDetail = !!taskDetail;
   useEffect(() => {
     setTaskLogSource("");
     setTaskLogWindowMode("auto");
@@ -605,7 +614,7 @@ export function TaskDetailPage() {
     setTaskMetricManualFrom("");
     setTaskMetricManualTo("");
     setShowGraph(false);
-    if (!taskDetail || taskDetail.service_id !== serviceId || taskDetail.task_id !== taskId) {
+    if (!hasDetail) {
       setTaskTimeline(null);
       setTaskLogs(null);
       setTaskLogsError(null);
@@ -615,8 +624,12 @@ export function TaskDetailPage() {
       setTaskTracePathError(null);
       setSelectedTracePathNodeId(null);
       setSelectedTraceSpan(null);
-      return;
     }
+  }, [hasDetail, serviceId, taskId]);
+
+  const detailSnapshot = portableHistory ? hasDetail : taskDetail;
+  useEffect(() => {
+    if (!detailSnapshot) return;
     setTaskTimeline(null);
     if (!usesTaskHistory) {
       void loadTaskTimeline(serviceId, taskId);
@@ -779,7 +792,7 @@ export function TaskDetailPage() {
     const version = (requestVersions.current["loadTaskMetrics"] || 0) + 1;
     requestVersions.current["loadTaskMetrics"] = version;
     try {
-      const payload = await fetchTaskMetrics(targetServiceId, targetTaskId, window);
+      const payload = await fetchTaskMetrics(targetServiceId, targetTaskId, { ...window, groups: taskMetricGroups });
       if (requestVersions.current["loadTaskMetrics"] !== version) return;
       setTaskMetrics(payload);
     } catch (fetchError) {
@@ -816,9 +829,6 @@ export function TaskDetailPage() {
   }
 
   async function copyMermaidToClipboard() {
-    if (!mermaid) {
-      return;
-    }
     const selectVisibleMermaid = () => {
       const visibleTarget = document.querySelector<HTMLTextAreaElement>(".studio-mermaid-export-card textarea");
       if (!visibleTarget) {
@@ -837,13 +847,13 @@ export function TaskDetailPage() {
       clipboardTarget.style.left = "-9999px";
       clipboardTarget.style.top = "0";
       document.body.appendChild(clipboardTarget);
-      clipboardTarget.focus();
-      clipboardTarget.select();
-      clipboardTarget.setSelectionRange(0, clipboardTarget.value.length);
-      const copied = document.execCommand("copy");
-      document.body.removeChild(clipboardTarget);
-      if (!copied) {
-        throw new Error("Clipboard copy was blocked.");
+      try {
+        clipboardTarget.focus();
+        clipboardTarget.select();
+        clipboardTarget.setSelectionRange(0, clipboardTarget.value.length);
+        if (!document.execCommand("copy")) throw new Error("Clipboard copy was blocked.");
+      } finally {
+        clipboardTarget.remove();
       }
     };
 
@@ -872,6 +882,7 @@ export function TaskDetailPage() {
   const dlqCount = taskDetail?.dlq_messages?.items.length ?? 0;
   const dlqLabel = taskDetail?.dlq_messages ? String(dlqCount) : "Unavailable";
   const taskTimelineItems = taskTimeline?.items || [];
+  const timelineCount = taskTimeline ? taskTimelineItems.length : taskTimelineLoading ? "Loading" : "Unavailable";
   const historyEvents = usesTaskHistory ? taskDetail?.history?.events || [] : [];
   const componentEvents = taskDetail?.history?.component_events || [];
   const brokerStats = taskDetail?.history?.broker_stats;
@@ -897,7 +908,7 @@ export function TaskDetailPage() {
       (usesTaskHistory && !conversation && !profile ? statusEvent.message : undefined) ||
       "No failure reason was reported.",
   );
-  const failedTask = TASK_FAILURE_STATUSES.has(latestStatusValue.toLowerCase()) || dlqCount > 0;
+  const failedTask = TASK_FAILURE_STATUSES.has(normalizeStatusValue(latestStatusValue)) || dlqCount > 0;
 
   const traceCard = (
     <SectionCard
@@ -927,7 +938,7 @@ export function TaskDetailPage() {
           showTaskSpans={showExecutionPath}
           onSelectNode={(node) => setSelectedTracePathNodeId(node.id)}
           onSelectSpan={setSelectedTraceSpan}
-          onFilterLogs={applyTraceLogFilter}
+          onFilterLogs={taskDetail?.service.log_config ? applyTraceLogFilter : undefined}
         />
       ) : null}
     </SectionCard>
@@ -1012,7 +1023,7 @@ export function TaskDetailPage() {
             <div className="studio-metrics-grid">
               <MetricCard label="Status" value={latestStatusValue} />
               <MetricCard label="History Events" value={String(historyCount)} />
-              <MetricCard label="Timeline Events" value={String(usesTaskHistory ? historyCount : taskTimelineItems.length)} />
+              <MetricCard label="Timeline Events" value={String(usesTaskHistory ? historyCount : timelineCount)} />
               <MetricCard label="DLQ Messages" value={dlqLabel} />
               {showExecutionPath ? (
                 <MetricCard
@@ -1085,7 +1096,7 @@ export function TaskDetailPage() {
                     <>
                       {taskTimelineLoading ? <p style={mutedTextStyle}>Loading task timeline...</p> : null}
                       {taskTimelineError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{taskTimelineError}</p> : null}
-                      {!taskTimelineLoading && !taskTimelineItems.length ? (
+                      {taskTimeline && !taskTimelineLoading && !taskTimelineError && !taskTimelineItems.length ? (
                         <p style={mutedTextStyle}>No Studio-ingested task events yet.</p>
                       ) : null}
                       {taskTimelineItems.length ? (
@@ -1187,7 +1198,7 @@ export function TaskDetailPage() {
                   {brokerDlqSupported && dlqCount === 0 ? (
                     <div style={{ marginTop: 14 }}>
                       <NoticeBanner>
-                        Indexed DLQ data is empty for this task.{" "}
+                        {taskDetail.dlq_messages ? "Indexed DLQ data is empty for this task." : "Indexed DLQ data is unavailable for this task."}{" "}
                         <Link
                           to={`/services/${encodeURIComponent(taskDetail.service_id)}/dlq?mode=broker&task_id=${encodeURIComponent(taskDetail.task_id)}`}
                         >
@@ -1198,30 +1209,17 @@ export function TaskDetailPage() {
                       </NoticeBanner>
                     </div>
                   ) : null}
-                  {identityRef?.parent_refs.length ? (
-                    <div className="studio-action-row">
-                      {identityRef.parent_refs.map((pointer) => (
-                        <TaskRefLink
-                          key={`${pointer.service_id}-${pointer.task_id}`}
-                          taskRef={pointer}
-                        >
-                          Parent: {pointer.service_id}/{pointer.task_id}
-                        </TaskRefLink>
-                      ))}
-                    </div>
-                  ) : null}
-                  {identityRef?.child_refs.length ? (
-                    <div className="studio-action-row">
-                      {identityRef.child_refs.map((pointer) => (
-                        <TaskRefLink
-                          key={`${pointer.service_id}-${pointer.task_id}`}
-                          taskRef={pointer}
-                        >
-                          Child: {pointer.service_id}/{pointer.task_id}
-                        </TaskRefLink>
-                      ))}
-                    </div>
-                  ) : null}
+                  {([["Parent", identityRef?.parent_refs], ["Child", identityRef?.child_refs]] as const).map(([label, refs]) =>
+                    refs?.length ? (
+                      <div className="studio-action-row" key={label}>
+                        {refs.map((pointer) => (
+                          <TaskRefLink key={`${pointer.service_id}-${pointer.task_id}`} taskRef={pointer}>
+                            {label}: {pointer.service_id}/{pointer.task_id}
+                          </TaskRefLink>
+                        ))}
+                      </div>
+                    ) : null,
+                  )}
                 </SectionCard>
 
                 <details onToggle={(event) => { if (event.currentTarget.open && !taskLogs && taskDetail.service.log_config) { void loadTaskLogs(taskDetail.service_id, taskDetail.task_id, taskDetail.task_ref.correlation_id || null, getTaskLogWindow()); } }}><summary>Task Logs</summary><p style={mutedTextStyle}><Link to="?view=monitor&layout=logs">Open full logs workspace</Link></p>{taskDetail.service.log_config ? <SectionCard title="Task Logs" action={
@@ -1391,21 +1389,12 @@ export function TaskDetailPage() {
                   ) : null}
                   {taskMetricsLoading ? <p style={mutedTextStyle}>Loading task metrics...</p> : null}
                   {taskMetricsError ? <p style={{ ...mutedTextStyle, color: "var(--studio-danger)" }}>{taskMetricsError}</p> : null}
-                  {!taskMetricsLoading && !taskMetricsError && taskMetrics && !taskMetrics.series.length ? (
+                  {!taskMetricsLoading && !taskMetricsError && taskMetrics && !taskMetrics.series.some(series => taskMetricGroups.includes(series.metric)) ? (
                     <p style={mutedTextStyle}>No task metrics matched the current window.</p>
                   ) : null}
                   {taskMetrics ? (
                     <div className="studio-metrics-grid studio-metrics-grid--4">
-                      {[
-                        "cpu_usage",
-                        "memory_usage",
-                        "restarts",
-                        "oom_killed",
-                        "pod_phase",
-                        "readiness",
-                        "network_receive",
-                        "network_transmit",
-                      ].map((metric) => (
+                      {taskMetricGroups.map((metric) => (
                         <div key={metric} className="studio-subcard" style={{ borderRadius: 14, padding: 14 }}>
                           <span className="studio-inline-meta">{metricLabel(metric)}</span>
                           <strong style={{ display: "block", marginTop: 6 }}>{metricLatestValue(taskMetrics, metric)}</strong>
@@ -1422,22 +1411,8 @@ export function TaskDetailPage() {
                   {resourceDelta ? (
                     <div className="studio-metrics-grid studio-metrics-grid--3">
                       <MetricCard label="CPU Process Delta" value={`${resourceDelta.cpuSeconds.toFixed(3)}s`} />
-                      <MetricCard
-                        label="RSS Delta"
-                        value={
-                          resourceDelta.rssDeltaBytes === null
-                            ? "n/a"
-                            : formatMetricValue(resourceDelta.rssDeltaBytes, "bytes")
-                        }
-                      />
-                      <MetricCard
-                        label="End RSS"
-                        value={
-                          resourceDelta.endRssBytes === null
-                            ? "n/a"
-                            : formatMetricValue(resourceDelta.endRssBytes, "bytes")
-                        }
-                      />
+                      <MetricCard label="RSS Delta" value={formatMetricValue(resourceDelta.rssDeltaBytes, "bytes")} />
+                      <MetricCard label="End RSS" value={formatMetricValue(resourceDelta.endRssBytes, "bytes")} />
                     </div>
                   ) : (
                     <p style={mutedTextStyle}>

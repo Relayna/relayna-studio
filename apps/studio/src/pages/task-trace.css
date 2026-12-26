@@ -1,0 +1,13 @@
+.task-trace-nodes {
+  container-type: inline-size;
+}
+
+.task-trace-nodes > button {
+  grid-template-columns: minmax(0, 0.7fr) minmax(0, 1fr) auto;
+}
+
+@container (max-width: 520px) {
+  .task-trace-nodes > button {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
